@@ -2,5 +2,26 @@
 name = "mesh-chat"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "Offline-first causal messaging, group authorization, and sync primitives."
+repository = "https://github.com/afstanton/mesh-chat"
+readme = "README.md"
+keywords = ["messaging", "dag", "cbor", "ed25519", "offline-first"]
+categories = ["cryptography", "network-programming"]
+
+[features]
+default = []
+test-support = []
 
 [dependencies]
+cbor2 = "1.2"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+mesh-identity = { version = "0.2.1", features = ["groups"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+rand = "0.8"
