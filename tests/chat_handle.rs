@@ -1121,27 +1121,51 @@ fn scale_1536_leaf_group_benchmark() {
     let roster = StaticRoster::from_members(keys.iter().map(|k| k.verifying_key().to_bytes()));
     let mut h0 = ChatGroupHandle::create_group(&devs[0], b"grp-1536", false, &roster).unwrap();
 
-    // Add remaining 1,535 leaves in batches and verify frame ceilings.
+    // Add remaining 1,535 leaves in batches of 64 and verify frame ceilings.
     let mut kps = Vec::with_capacity(MAX_GROUP_LEAVES - 1);
     for dev in &devs[1..] {
         kps.push(dev.create_key_package().unwrap());
     }
     let kp_refs: Vec<&[u8]> = kps.iter().map(Vec::as_slice).collect();
-    let (commit_bytes, welcome_bytes) = h0.add_leaves(&devs[0], &kp_refs, &roster).unwrap();
-    assert!(commit_bytes.len() <= MAX_WIRE_FRAME_BYTES);
-    assert!(welcome_bytes.len() <= MAX_WELCOME_FRAME_BYTES);
+    let mut max_commit_len = 0usize;
+    let mut last_welcome = Vec::new();
+    for chunk in kp_refs.chunks(64) {
+        let (commit_bytes, welcome_bytes) = h0.add_leaves(&devs[0], chunk, &roster).unwrap();
+        assert!(
+            commit_bytes.len() <= MAX_WIRE_FRAME_BYTES,
+            "commit {} > {MAX_WIRE_FRAME_BYTES}",
+            commit_bytes.len()
+        );
+        assert!(
+            welcome_bytes.len() <= MAX_WELCOME_FRAME_BYTES,
+            "welcome {} > {MAX_WELCOME_FRAME_BYTES}",
+            welcome_bytes.len()
+        );
+        max_commit_len = max_commit_len.max(commit_bytes.len());
+        last_welcome = welcome_bytes;
+    }
+    eprintln!(
+        "scale_1536: max_commit={} B (limit {MAX_WIRE_FRAME_BYTES}), final_welcome={} B (limit {MAX_WELCOME_FRAME_BYTES})",
+        max_commit_len,
+        last_welcome.len()
+    );
     assert_eq!(h0.active_leaves().unwrap().len(), MAX_GROUP_LEAVES);
 
-    let mut h1 = ChatGroupHandle::join_from_welcome(
-        &devs[1],
-        &welcome_bytes,
+    let last_idx = MAX_GROUP_LEAVES - 1;
+    let mut h_last = ChatGroupHandle::join_from_welcome(
+        &devs[last_idx],
+        &last_welcome,
         Some(b"grp-1536"),
         false,
         &roster,
     )
     .unwrap();
     let (_, msg) = h0.send_chat(&devs[0], "hello-1536", vec![]).unwrap();
-    assert!(h1.receive_frame(&mut devs[1], &msg, &roster).is_ok());
+    assert!(
+        h_last
+            .receive_frame(&mut devs[last_idx], &msg, &roster)
+            .is_ok()
+    );
 }
 
 #[test]

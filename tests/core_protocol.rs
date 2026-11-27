@@ -675,8 +675,21 @@ fn public_repo_hygiene_has_no_private_references() {
         "p-006",
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files_to_scan = vec![root.join("Cargo.toml"), root.join("README.md")];
-    for dir in ["src", "src/storage", "tests", ".github/workflows"] {
+    let mut files_to_scan = vec![
+        root.join("Cargo.toml"),
+        root.join("README.md"),
+        root.join("AGENTS.md"),
+    ];
+    for dir in [
+        "src",
+        "src/storage",
+        "src/blobs",
+        "src/transport",
+        "src/qol",
+        "tests",
+        "tests/support",
+        ".github/workflows",
+    ] {
         let dir_path = root.join(dir);
         if dir_path.exists() {
             for entry in fs::read_dir(dir_path).unwrap() {
@@ -701,6 +714,10 @@ fn public_repo_hygiene_has_no_private_references() {
             assert!(
                 !trimmed.contains("path =") && !trimmed.contains("path="),
                 "forbidden path dependency found in Cargo.toml: {trimmed}"
+            );
+            assert!(
+                !trimmed.contains("git =") && !trimmed.contains("git="),
+                "forbidden git dependency found in Cargo.toml: {trimmed}"
             );
         }
     }

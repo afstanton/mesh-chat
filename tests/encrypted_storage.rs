@@ -446,7 +446,7 @@ fn multi_opener_lock_no_tx_guard_and_tx_caps() {
     {
         let tx = s1.begin_tx().unwrap();
         let one_mb = vec![0x11u8; 1024 * 1024];
-        for i in 0..8u8 {
+        for i in 0..32u8 {
             s1.put_group_meta(&[i], one_mb.clone()).unwrap();
         }
         assert!(matches!(
@@ -455,7 +455,7 @@ fn multi_opener_lock_no_tx_guard_and_tx_caps() {
         ));
         s1.put_group_meta(&[0], vec![0x22; 100]).unwrap();
         s1.put_group_meta(b"fits-now", vec![0x33; 1024]).unwrap();
-        assert_eq!(MAX_TX_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_TX_BYTES, 32 * 1024 * 1024);
         tx.rollback();
     }
 

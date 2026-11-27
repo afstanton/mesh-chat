@@ -45,11 +45,14 @@ pub const MAX_STORAGE_KEY_BYTES: usize = 1_024;
 /// Maximum byte length of a single encrypted storage value.
 pub const MAX_STORAGE_VALUE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum byte length of a single encrypted OpenMLS key-value entry (supports 1,536-leaf trees).
+pub const MAX_MLS_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum number of staged operations in a single storage transaction.
 pub const MAX_TX_OPS: usize = 4_096;
 
 /// Maximum total staged value bytes in a single storage transaction.
-pub const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum byte length of a single ciphertext chunk file on disk.
 pub const MAX_CHUNK_FILE_BYTES: usize = 16_384;

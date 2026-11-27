@@ -18,8 +18,8 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::limits::{
-    MAX_CHUNK_FILE_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES, MAX_TX_BYTES, MAX_TX_OPS,
-    SCHEMA_VERSION,
+    MAX_CHUNK_FILE_BYTES, MAX_MLS_VALUE_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
+    MAX_TX_BYTES, MAX_TX_OPS, SCHEMA_VERSION,
 };
 use crate::storage::crypto::{
     MasterKey, VaultKeys, canary_aad, commit_seq_aad, decrypt_aead, encrypt_aead, hmac_key_tag,
@@ -260,7 +260,12 @@ impl StagedOverlay {
         if raw_key.len() > MAX_STORAGE_KEY_BYTES && table_id != TABLE_APP_MESSAGES {
             return Err(StorageError::KeyTooLarge(raw_key.len()));
         }
-        if value.len() > MAX_STORAGE_VALUE_BYTES {
+        let max_val = if table_id == TABLE_MLS_KV {
+            MAX_MLS_VALUE_BYTES
+        } else {
+            MAX_STORAGE_VALUE_BYTES
+        };
+        if value.len() > max_val {
             return Err(StorageError::ValueTooLarge(value.len()));
         }
         let k = (table_id, raw_key);
