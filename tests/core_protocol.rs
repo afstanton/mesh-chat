@@ -36,8 +36,11 @@ fn device_auth_and_revocation_lifecycle() {
     assert_eq!(tampered.verify(), Err(AuthError::InvalidSignature));
 
     let rev = DeviceRevocation::sign(&persona, device_pk, 3).unwrap();
+    let roster = StaticRoster::from_members([persona.verifying_key().to_bytes()]);
     let mut registry = RevocationRegistry::new();
-    registry.record_revocation(&rev).unwrap();
+    registry
+        .record_revocation_for_roster(&rev, &roster)
+        .unwrap();
 
     assert!(registry.is_revoked(&auth_v1));
     assert!(!registry.is_revoked(&auth_v2));
@@ -670,16 +673,35 @@ fn public_repo_hygiene_has_no_private_references() {
         "notion",
         "m-016",
         "p-006",
-        "path =",
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files_to_scan = vec![root.join("Cargo.toml"), root.join("README.md")];
-    for dir in ["src", "tests", ".github/workflows"] {
+    for dir in ["src", "src/storage", "tests", ".github/workflows"] {
         let dir_path = root.join(dir);
         if dir_path.exists() {
             for entry in fs::read_dir(dir_path).unwrap() {
                 files_to_scan.push(entry.unwrap().path());
             }
+        }
+    }
+
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .unwrap()
+        .to_lowercase();
+    let mut in_deps = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_deps = trimmed.starts_with("[dependencies")
+                || trimmed.starts_with("[dev-dependencies")
+                || trimmed.starts_with("[build-dependencies");
+            continue;
+        }
+        if in_deps {
+            assert!(
+                !trimmed.contains("path =") && !trimmed.contains("path="),
+                "forbidden path dependency found in Cargo.toml: {trimmed}"
+            );
         }
     }
 

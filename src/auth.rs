@@ -219,7 +219,7 @@ impl RevocationRegistry {
     }
 
     /// Verify and record a [`DeviceRevocation`], keeping the highest `revoked_seq`.
-    pub fn record_revocation(&mut self, rev: &DeviceRevocation) -> Result<(), AuthError> {
+    pub(crate) fn record_revocation(&mut self, rev: &DeviceRevocation) -> Result<(), AuthError> {
         rev.verify()?;
         let key = (rev.persona_pk, rev.revoked_device_mls_pk);
         if let Some(seq) = self.revoked.get_mut(&key) {

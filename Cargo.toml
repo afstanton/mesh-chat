@@ -16,12 +16,28 @@ test-support = []
 
 [dependencies]
 cbor2 = "1.2"
+chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hkdf = "0.12"
+hmac = "0.12"
 mesh-identity = { version = "0.2.1", features = ["groups"] }
+openmls_rust_crypto = "=0.6.0"
+openmls_traits = "=0.6.0"
+rand = "0.8"
+redb = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
+serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
-rand = "0.8"
+openmls = { version = "=0.9.2", features = ["fork-resolution"] }
+openmls_basic_credential = "=0.6.0"
+tempfile = "3"
+
+[[test]]
+name = "encrypted_storage_faults"
+path = "tests/encrypted_storage_faults.rs"
+required-features = ["test-support"]

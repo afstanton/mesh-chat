@@ -1,4 +1,4 @@
-//! `mesh-chat`: Offline-first causal messaging, group authorization, and sync primitives.
+//! `mesh-chat`: Offline-first causal messaging, group authorization, and encrypted storage.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -9,6 +9,7 @@ pub mod dag;
 pub mod envelope;
 pub mod fork;
 pub mod limits;
+pub mod storage;
 
 pub use auth::{
     AuthError, CertifiedRoster, DEVICE_AUTH_DOMAIN, DEVICE_REVOKE_DOMAIN, DeviceAuthorization,
@@ -25,3 +26,10 @@ pub use envelope::{
 };
 pub use fork::{ForkComparison, ForkSnapshotRing, compare_frontier_heads};
 pub use limits::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use storage::CommitFault;
+pub use storage::{
+    AnchorProvider, BaoHashPair, CommitReceipt, EncryptedOpenMlsProvider, EncryptedRedbStorage,
+    EvictedBlobs, FsChunkStore, MasterKey, MemoryAnchor, StorageError, TrackedGroupHandle, TxGuard,
+    VaultKeys,
+};

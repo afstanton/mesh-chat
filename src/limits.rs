@@ -1,5 +1,8 @@
 //! Resource ceilings and protocol bounds for `mesh-chat`.
 
+/// Current encrypted storage vault schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
 /// Maximum CBOR recursion depth accepted during untrusted decoding.
 pub const MAX_CBOR_DEPTH: usize = 8;
 
@@ -35,3 +38,21 @@ pub const MAX_FORK_SNAPSHOTS: usize = 8;
 
 /// Maximum number of records included in a single [`crate::envelope::SyncControl::ReplayBatch`].
 pub const MAX_REPLAY_BATCH_RECORDS: usize = 256;
+
+/// Maximum byte length of an unhashed storage key (except composite message keys).
+pub const MAX_STORAGE_KEY_BYTES: usize = 1_024;
+
+/// Maximum byte length of a single encrypted storage value.
+pub const MAX_STORAGE_VALUE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of staged operations in a single storage transaction.
+pub const MAX_TX_OPS: usize = 4_096;
+
+/// Maximum total staged value bytes in a single storage transaction.
+pub const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum byte length of a single ciphertext chunk file on disk.
+pub const MAX_CHUNK_FILE_BYTES: usize = 16_384;
+
+/// Default maximum disk cache size for [`crate::storage::FsChunkStore`].
+pub const DEFAULT_MAX_BLOB_CACHE_BYTES: usize = 256 * 1024 * 1024;
