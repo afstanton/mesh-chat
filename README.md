@@ -13,11 +13,14 @@ Offline-first causal messaging, group authorization, and sync primitives built o
 - `storage`: Encrypted `redb` vault, `OpenMlsProvider`, and crash-safe `FsChunkStore`.
 - `handle`: Transactional `ChatDevice` and `ChatGroupHandle` binding OpenMLS to `EncryptedRedbStorage`.
 - `blobs` *(feature `blobs`, enabled by default)*: Chunked `bao-tree` + ChaCha20Poly1305 lazy blobs (`BlobEncoder`, `BlobPuller`, `PullManager`, `VaultChunkStore`) and HPKE multi-device history backfill (`BackfillExporter`, `PendingBackfillRequest`, `import_history_bundle`).
+- `transport` *(features `transport-protocol` / `transport-client`)*: Relay wire protocol (`ContactCard`, `AuthProof`, `TokenKind`, `PostFrameReq`, `OutboxTracker`, `verify_claimed_key_package`) and async `RelayClient` / `WsMailboxSession` / `ChatTransportDriver`.
 
 ## Features
 
 - `default = ["blobs"]`: Core protocol, encrypted storage, transactional handle, and chunked blob/backfill support.
 - `blobs`: Enables `bao-tree`, `blake3`, and `hpke` for chunked lazy blobs and HPKE history backfill.
+- `transport-protocol`: Enables `ContactCard`, `AuthProof`, capability/mailbox wire types, and `OutboxTracker`.
+- `transport-client`: Enables `transport-protocol` plus async `RelayClient`, `WsMailboxSession`, and `ChatTransportDriver`.
 - `test-support`: Enables storage fault-injection and tamper hooks for integration tests.
 
 ## Security & Non-Claims

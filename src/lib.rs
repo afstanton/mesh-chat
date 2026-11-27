@@ -13,6 +13,8 @@ pub mod fork;
 pub mod handle;
 pub mod limits;
 pub mod storage;
+#[cfg(feature = "transport-protocol")]
+pub mod transport;
 
 pub use auth::{
     AuthError, CertifiedRoster, DEVICE_AUTH_DOMAIN, DEVICE_REVOKE_DOMAIN, DeviceAuthorization,
@@ -52,4 +54,16 @@ pub use storage::{
     AnchorProvider, BaoHashPair, CommitReceipt, EncryptedOpenMlsProvider, EncryptedRedbStorage,
     EvictedBlobs, FsChunkStore, MasterKey, MemoryAnchor, StorageError, TrackedGroupHandle, TxGuard,
     VaultKeys,
+};
+#[cfg(feature = "transport-protocol")]
+pub use transport::{
+    AuthProof, ChallengeResponse, ClaimKeyPackageReq, ClaimKeyPackageResp, ContactCard,
+    EnqueuedResp, FrameKind, OUTBOX_ROUTES_META_KEY, OutboxDeliveryState, OutboxDestination,
+    OutboxFrameClass, OutboxObligation, OutboxTracker, PendingOutboxDestination, PostFrameReq,
+    ProtocolError, RegisterTokenReq, RevokeTokenReq, TokenKind, UploadKeyPackagesReq, WsClientMsg,
+    WsServerMsg, from_hex_32, mailbox_id, to_hex, token_hash, verify_claimed_key_package,
+};
+#[cfg(feature = "transport-client")]
+pub use transport::{
+    ChatTransportDriver, ClientError, PendingDispatch, RelayClient, WsMailboxSession,
 };

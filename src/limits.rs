@@ -102,6 +102,95 @@ pub const MAX_SEEN_REQUESTS: usize = 10_000;
 /// Maximum TTL accepted on a `BackfillRequest` (`1` hour) to bound replay-cache retention.
 pub const MAX_BACKFILL_REQUEST_TTL_SECS: u64 = 3_600;
 
+/// Maximum serialized byte length of a standard relay mailbox frame (`256 KiB`).
+pub const MAX_STD_FRAME_BYTES: usize = MAX_WIRE_FRAME_BYTES;
+
+/// Maximum canonical CBOR byte length of a `ContactCard` (`768` bytes).
+pub const MAX_CONTACT_CARD_BYTES: usize = 768;
+
+/// Maximum number of relay hints carried in a `ContactCard`.
+pub const MAX_RELAY_HINTS: usize = 4;
+
+/// Maximum UTF-8 byte length of a `ContactCard` display hint.
+pub const MAX_DISPLAY_HINT_BYTES: usize = 64;
+
+/// Maximum number of parked `KeyPackage`s per device mailbox on a relay.
+pub const MAX_KEY_PACKAGES_PER_DEVICE: usize = 16;
+
+/// Maximum byte length of a single serialized MLS `KeyPackage`.
+pub const MAX_KEY_PACKAGE_BYTES: usize = 4 * 1024;
+
+/// Maximum number of active capability tokens registered per mailbox.
+pub const MAX_TOKENS_PER_MAILBOX: usize = 64;
+
+/// Maximum number of buffered frames per relay mailbox.
+pub const MAX_MAILBOX_FRAMES: usize = 1_000;
+
+/// Maximum total buffered frame bytes per relay mailbox (`16 MiB`).
+pub const MAX_MAILBOX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum total mailboxes hosted by a single relay instance.
+pub const MAX_TOTAL_MAILBOXES: usize = 10_000;
+
+/// Maximum total buffered bytes across all mailboxes on a relay (`256 MiB`).
+pub const MAX_TOTAL_RELAY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum concurrent active WebSocket connections on a relay.
+pub const MAX_ACTIVE_WS_CONNECTIONS: usize = 1_024;
+
+/// Maximum queued live frames per WebSocket subscriber before disconnecting slow consumers.
+pub const MAX_WS_OUTBOUND_QUEUE: usize = 64;
+
+/// Maximum queued outbound bytes per WebSocket subscriber (`4 MiB`).
+pub const MAX_WS_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum byte length of a single Bao range HTTP response.
+pub const MAX_RANGE_RESPONSE_BYTES: usize = (MAX_RANGE_CHUNKS as usize) * CIPHERTEXT_CHUNK_BYTES
+    + ((MAX_RANGE_CHUNKS as usize) - 1) * 64
+    + MAX_BAO_PROOF_BYTES;
+
+/// Maximum total encrypted blob bytes cached on a relay (`256 MiB`).
+pub const MAX_BLOBS_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum encrypted blob bytes cached per device on a relay (`32 MiB`).
+pub const MAX_PER_DEVICE_BLOBS_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum byte length of a single blob upload to a relay (`64 MiB`).
+pub const MAX_SINGLE_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Relay authentication challenge TTL in seconds.
+pub const CHALLENGE_TTL_SECS: u64 = 30;
+
+/// Maximum pending authentication challenges per source IP address.
+pub const MAX_PENDING_CHALLENGES_PER_IP: usize = 32;
+
+/// Maximum tolerated clock skew in seconds for relay challenge verification.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
+
+/// Default relay mailbox frame retention TTL (`7` days).
+pub const DEFAULT_MAILBOX_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Default relay blob retention TTL (`7` days).
+pub const DEFAULT_BLOB_TTL_SECS: u64 = 7 * 24 * 3600;
+
+/// Maximum `frame_id` deduplication entries retained per mailbox.
+pub const MAX_DEDUP_ENTRIES_PER_MAILBOX: usize = 2_000;
+
+/// Default WebSocket handshake timeout in milliseconds.
+pub const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
+
+/// Default WebSocket send deadline in milliseconds.
+pub const DEFAULT_WS_SEND_TIMEOUT_MS: u64 = 5_000;
+
+/// Maximum canonical CBOR byte length of an `AuthProof`.
+pub const MAX_AUTH_WIRE_BYTES: usize = 1_024;
+
+/// Maximum canonical CBOR byte length of a WebSocket control message.
+pub const MAX_WS_CONTROL_BYTES: usize = 8 * 1024;
+
+/// Maximum byte length of a relay HTTP JSON control request.
+pub const MAX_HTTP_JSON_BYTES: usize = 4 * 1024;
+
 /// Default maximum disk cache size for [`crate::storage::FsChunkStore`].
 pub const DEFAULT_MAX_BLOB_CACHE_BYTES: usize = 256 * 1024 * 1024;
 

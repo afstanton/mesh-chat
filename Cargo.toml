@@ -13,14 +13,24 @@ categories = ["cryptography", "network-programming"]
 [features]
 default = ["blobs"]
 blobs = ["dep:bao-tree", "dep:blake3", "dep:hpke"]
+transport-protocol = ["dep:base64"]
+transport-client = [
+    "transport-protocol",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+]
 test-support = []
 
 [dependencies]
 bao-tree = { version = "0.17.0", default-features = false, features = ["validate"], optional = true }
+base64 = { version = "0.22", optional = true }
 blake3 = { version = "1.8", optional = true }
 cbor2 = "1.2"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+futures-util = { version = "0.3", optional = true }
 hkdf = "0.12"
 hmac = "0.12"
 hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"], optional = true }
@@ -31,15 +41,23 @@ openmls_rust_crypto = "=0.6.0"
 openmls_traits = "=0.6.0"
 rand = "0.8"
 redb = "5.0"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"], optional = true }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 
 [[test]]
 name = "encrypted_storage_faults"
@@ -55,3 +73,8 @@ required-features = ["test-support"]
 name = "blobs_and_backfill"
 path = "tests/blobs_and_backfill.rs"
 required-features = ["blobs"]
+
+[[test]]
+name = "transport_client"
+path = "tests/transport_client.rs"
+required-features = ["transport-client", "blobs"]
