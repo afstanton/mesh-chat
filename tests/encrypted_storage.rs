@@ -377,9 +377,14 @@ fn scale_compaction_and_bao_checkpoint_helpers() {
         tx.commit().unwrap();
     }
     let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 50.0;
+    let max_avg_ms = if cfg!(debug_assertions) {
+        2_000.0
+    } else {
+        200.0
+    };
     assert!(
-        avg_ms < 200.0,
-        "unexpectedly slow 600KB commit: {avg_ms:.2} ms"
+        avg_ms < max_avg_ms,
+        "unexpectedly slow 600KB commit: {avg_ms:.2} ms (limit {max_avg_ms:.0} ms)"
     );
 
     let blob_hash = [0x99u8; 32];
