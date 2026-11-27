@@ -1,1 +1,7 @@
 /target
+*.local.toml
+.env
+.env.*
+*.redb
+*.meshbak
+*.key
