@@ -12,10 +12,12 @@ Offline-first causal messaging, group authorization, and sync primitives built o
 - `fork`: Frontier head comparison, deterministic commit selection, and bounded `ForkSnapshotRing`.
 - `storage`: Encrypted `redb` vault, `OpenMlsProvider`, and crash-safe `FsChunkStore`.
 - `handle`: Transactional `ChatDevice` and `ChatGroupHandle` binding OpenMLS to `EncryptedRedbStorage`.
+- `blobs` *(feature `blobs`, enabled by default)*: Chunked `bao-tree` + ChaCha20Poly1305 lazy blobs (`BlobEncoder`, `BlobPuller`, `PullManager`, `VaultChunkStore`) and HPKE multi-device history backfill (`BackfillExporter`, `PendingBackfillRequest`, `import_history_bundle`).
 
 ## Features
 
-- `default = []`: Core protocol and encrypted storage primitives.
+- `default = ["blobs"]`: Core protocol, encrypted storage, transactional handle, and chunked blob/backfill support.
+- `blobs`: Enables `bao-tree`, `blake3`, and `hpke` for chunked lazy blobs and HPKE history backfill.
 - `test-support`: Enables storage fault-injection and tamper hooks for integration tests.
 
 ## Security & Non-Claims

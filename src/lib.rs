@@ -4,6 +4,8 @@
 #![warn(missing_docs)]
 
 pub mod auth;
+#[cfg(feature = "blobs")]
+pub mod blobs;
 pub mod cbor;
 pub mod dag;
 pub mod envelope;
@@ -15,6 +17,16 @@ pub mod storage;
 pub use auth::{
     AuthError, CertifiedRoster, DEVICE_AUTH_DOMAIN, DEVICE_REVOKE_DOMAIN, DeviceAuthorization,
     DeviceRevocation, MeshIdentityRoster, RevocationRegistry, StaticRoster,
+};
+#[cfg(feature = "blobs")]
+pub use blobs::{
+    BAO_BLOCK_SIZE, BackfillError, BackfillExporter, BackfillRequest, BlobEncoder, BlobError,
+    BlobKey, BlobPointer, BlobPuller, ChunkSource, ChunkStore, EncodedBlob, GroupAdmissionProvider,
+    HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle, HistoryOffer,
+    InMemoryAdmissionProvider, InMemoryChunkSource, PendingBackfillRequest, PullManager,
+    SparseMemoryStore, VaultChunkStore, VerifiedBaoParents, chunk_aad, chunk_nonce,
+    expected_chunk_ciphertext_len, import_history_bundle, verify_bao_range,
+    verify_bao_range_with_parents,
 };
 pub use cbor::{CborError, from_det_slice, to_det_vec};
 pub use dag::{

@@ -31,8 +31,9 @@ use crate::envelope::{AppArtifact, Channel, Envelope, EnvelopeError};
 use crate::fork::{EpochRollbackSnapshot, ForkSnapshotRing};
 use crate::limits::{
     MAX_DEVICES_PER_PERSONA, MAX_ENVELOPE_BYTES, MAX_FORK_ROLLBACK_EPOCHS, MAX_GROUP_LEAVES,
-    MAX_SYNC_BATCH_MESSAGES, MAX_WELCOME_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
-    OPENMLS_MAX_FORWARD_DISTANCE, OPENMLS_MAX_PAST_EPOCHS, OPENMLS_OUT_OF_ORDER_TOLERANCE,
+    MAX_STORAGE_VALUE_BYTES, MAX_SYNC_BATCH_MESSAGES, MAX_WELCOME_FRAME_BYTES,
+    MAX_WIRE_FRAME_BYTES, OPENMLS_MAX_FORWARD_DISTANCE, OPENMLS_MAX_PAST_EPOCHS,
+    OPENMLS_OUT_OF_ORDER_TOLERANCE,
 };
 use crate::storage::{
     AnchorProvider, EncryptedOpenMlsProvider, EncryptedRedbStorage, MasterKey, StorageError,
@@ -84,6 +85,18 @@ pub enum HandleError {
     /// Causal DAG insertion error.
     #[error("DAG error: {0}")]
     Dag(#[from] DagError),
+    /// History backfill import or validation error.
+    #[cfg(feature = "blobs")]
+    #[error("backfill error: {0}")]
+    Backfill(#[from] crate::blobs::BackfillError),
+    /// Rollback reload from committed storage failed after an inbound frame error.
+    #[error("inbound frame failed ({original}) and rollback reload failed ({reload})")]
+    RollbackReloadFailed {
+        /// Error that triggered rollback.
+        original: String,
+        /// Error while reloading committed state from storage.
+        reload: String,
+    },
     /// `AppArtifact` namespace did not match the enclosing `Channel::AppState`.
     #[error("AppState artifact namespace {artifact_ns} does not match channel {channel_ns}")]
     NamespaceMismatch {
@@ -276,6 +289,7 @@ pub struct ChatDevice {
 }
 
 const DEVICE_META_KEY: &[u8] = b"mesh/chat/device-meta/v1";
+const REVOCATIONS_META_KEY: &[u8] = b"mesh/chat/revocations-meta/v1";
 
 impl ChatDevice {
     /// Open (or create) an encrypted vault at `path` and initialize or reload a [`ChatDevice`].
@@ -337,6 +351,13 @@ impl ChatDevice {
             (signer, auth)
         };
 
+        let revocations =
+            if let Some(bytes) = provider.storage().get_group_meta(REVOCATIONS_META_KEY)? {
+                from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
+            } else {
+                RevocationRegistry::new()
+            };
+
         let cred_bytes = auth.to_credential_bytes()?;
         let credential = BasicCredential::new(cred_bytes);
         let credential_with_key = CredentialWithKey {
@@ -349,8 +370,21 @@ impl ChatDevice {
             signer,
             auth,
             credential_with_key,
-            revocations: RevocationRegistry::new(),
+            revocations,
         })
+    }
+
+    fn stage_revocation_in_tx(
+        &self,
+        rev: &DeviceRevocation,
+        roster: &impl CertifiedRoster,
+    ) -> Result<RevocationRegistry, HandleError> {
+        let next = self.revocations.with_recorded_for_roster(rev, roster)?;
+        let bytes = to_det_vec(&next)?;
+        self.provider
+            .storage()
+            .put_group_meta(REVOCATIONS_META_KEY, bytes)?;
+        Ok(next)
     }
 
     /// Borrow the underlying [`EncryptedRedbStorage`].
@@ -373,13 +407,16 @@ impl ChatDevice {
         self.auth.device_mls_pk
     }
 
-    /// Verify and record a [`DeviceRevocation`] gated by `roster`.
+    /// Verify, persist, and record a [`DeviceRevocation`] gated by `roster`.
     pub fn record_revocation(
         &mut self,
         rev: &DeviceRevocation,
         roster: &impl CertifiedRoster,
     ) -> Result<(), HandleError> {
-        self.revocations.record_revocation_for_roster(rev, roster)?;
+        let tx = self.provider.storage().begin_tx()?;
+        let next = self.stage_revocation_in_tx(rev, roster)?;
+        tx.commit()?;
+        self.revocations = next;
         Ok(())
     }
 
@@ -666,8 +703,26 @@ struct PersistedGroupState {
     archived: bool,
     join_epoch: u64,
     removed_leaves: BTreeMap<[u8; 32], u64>,
+    #[serde(default)]
+    admitted_leaves: BTreeMap<[u8; 32], u64>,
     join_frontier: Vec<[u8; 32]>,
-    history: PersistedCausalHistory,
+    pruned_parents: Vec<[u8; 32]>,
+    released_count: u64,
+    next_pending_seq: u64,
+    pending_seqs: BTreeMap<[u8; 32], u64>,
+}
+
+type LoadedHistoryState = (
+    CausalHistory,
+    Vec<RecordProvenance>,
+    BTreeMap<[u8; 32], (u64, RecordProvenance)>,
+    u64,
+);
+
+struct StagedHistoryDelta {
+    released_provenance: Vec<RecordProvenance>,
+    pending_persisted: BTreeMap<[u8; 32], (u64, RecordProvenance)>,
+    next_pending_seq: u64,
 }
 
 /// Transactional encrypted group handle backed by [`EncryptedRedbStorage`].
@@ -680,9 +735,13 @@ pub struct ChatGroupHandle {
     chat_archive: Vec<Envelope>,
     app_artifacts: Vec<AppArtifact>,
     removed_leaves: BTreeMap<[u8; 32], u64>,
+    admitted_leaves: BTreeMap<[u8; 32], u64>,
     join_frontier: BTreeSet<[u8; 32]>,
     pending_sync_requests: BTreeSet<[u8; 32]>,
     history: CausalHistory,
+    persisted_released_provenance: Vec<RecordProvenance>,
+    persisted_pending: BTreeMap<[u8; 32], (u64, RecordProvenance)>,
+    next_pending_seq: u64,
     ciphertext_cache: CiphertextCache,
     rollback_snapshots: ForkSnapshotRing<EpochRollbackSnapshot>,
     local_branch_envelopes: BTreeMap<u64, Vec<Envelope>>,
@@ -690,21 +749,167 @@ pub struct ChatGroupHandle {
 }
 
 impl ChatGroupHandle {
-    fn export_persisted_state(&self) -> PersistedGroupState {
-        PersistedGroupState {
-            is_one_to_one: self.is_one_to_one,
-            archived: self.archived,
-            join_epoch: self.join_epoch,
-            removed_leaves: self.removed_leaves.clone(),
-            join_frontier: self.join_frontier.iter().copied().collect(),
-            history: self.history.export_persisted(),
+    #[allow(clippy::too_many_arguments)]
+    fn stage_persisted_state_for(
+        &self,
+        storage: &EncryptedRedbStorage,
+        history: &CausalHistory,
+        is_one_to_one: bool,
+        archived: bool,
+        join_epoch: u64,
+        removed_leaves: &BTreeMap<[u8; 32], u64>,
+        admitted_leaves: &BTreeMap<[u8; 32], u64>,
+        join_frontier: &BTreeSet<[u8; 32]>,
+    ) -> Result<StagedHistoryDelta, HandleError> {
+        let group_id = history.group_id();
+        let released_ids = history.released_order();
+        let mut next_released_prov = Vec::with_capacity(released_ids.len());
+        for (idx, msg_id) in released_ids.iter().enumerate() {
+            let stored = history.get(msg_id).ok_or_else(|| {
+                HandleError::OpenMls("released record missing from history".into())
+            })?;
+            let needs_write = match self.persisted_released_provenance.get(idx) {
+                Some(&prev_prov) => prev_prov != stored.provenance,
+                None => true,
+            };
+            if needs_write {
+                let val = to_det_vec(&(stored.envelope.clone(), stored.provenance))?;
+                storage.append_message(group_id, 0, idx as u64 + 1, val)?;
+            }
+            next_released_prov.push(stored.provenance);
         }
+
+        let current_pending = history.pending_entries();
+        let current_pending_ids: BTreeSet<[u8; 32]> =
+            current_pending.iter().map(|(e, _)| e.msg_id).collect();
+        for (msg_id, (seq, _)) in &self.persisted_pending {
+            if !current_pending_ids.contains(msg_id) {
+                storage.delete_message(group_id, u64::MAX, *seq)?;
+            }
+        }
+        let mut next_pending = BTreeMap::new();
+        let mut next_pending_seq = self.next_pending_seq.max(1);
+        for (env, prov) in current_pending {
+            let (seq, needs_write) = match self.persisted_pending.get(&env.msg_id) {
+                Some(&(existing_seq, existing_prov)) => (existing_seq, existing_prov != prov),
+                None => {
+                    let s = next_pending_seq;
+                    next_pending_seq += 1;
+                    (s, true)
+                }
+            };
+            if needs_write {
+                let val = to_det_vec(&(env.clone(), prov))?;
+                storage.append_message(group_id, u64::MAX, seq, val)?;
+            }
+            next_pending.insert(env.msg_id, (seq, prov));
+        }
+
+        let state = PersistedGroupState {
+            is_one_to_one,
+            archived,
+            join_epoch,
+            removed_leaves: removed_leaves.clone(),
+            admitted_leaves: admitted_leaves.clone(),
+            join_frontier: join_frontier.iter().copied().collect(),
+            pruned_parents: history.pruned_parents().iter().copied().collect(),
+            released_count: released_ids.len() as u64,
+            next_pending_seq,
+            pending_seqs: next_pending.iter().map(|(k, (s, _))| (*k, *s)).collect(),
+        };
+        let bytes = to_det_vec(&state)?;
+        storage.put_group_meta(group_id, bytes)?;
+
+        Ok(StagedHistoryDelta {
+            released_provenance: next_released_prov,
+            pending_persisted: next_pending,
+            next_pending_seq,
+        })
     }
 
-    fn stage_persisted_state(&self, storage: &EncryptedRedbStorage) -> Result<(), HandleError> {
-        let bytes = to_det_vec(&self.export_persisted_state())?;
-        storage.put_group_meta(self.group_id(), bytes)?;
-        Ok(())
+    fn stage_persisted_state(
+        &self,
+        storage: &EncryptedRedbStorage,
+    ) -> Result<StagedHistoryDelta, HandleError> {
+        self.stage_persisted_state_for(
+            storage,
+            &self.history,
+            self.is_one_to_one,
+            self.archived,
+            self.join_epoch,
+            &self.removed_leaves,
+            &self.admitted_leaves,
+            &self.join_frontier,
+        )
+    }
+
+    fn apply_staged_delta(&mut self, delta: StagedHistoryDelta) {
+        self.persisted_released_provenance = delta.released_provenance;
+        self.persisted_pending = delta.pending_persisted;
+        self.next_pending_seq = delta.next_pending_seq;
+    }
+
+    fn load_history_from_storage(
+        storage: &EncryptedRedbStorage,
+        group_id: &[u8],
+        state: &PersistedGroupState,
+    ) -> Result<LoadedHistoryState, HandleError> {
+        let mut released = Vec::new();
+        let mut released_prov = Vec::new();
+        let mut next_seq = 1u64;
+        loop {
+            let rows = storage.list_messages_paginated(group_id, 0, next_seq, 256)?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut saw_released = false;
+            for (epoch, seq, val) in rows {
+                if epoch != 0 {
+                    break;
+                }
+                saw_released = true;
+                let (env, prov): (Envelope, RecordProvenance) =
+                    from_det_slice(&val, MAX_STORAGE_VALUE_BYTES)?;
+                released.push((env, prov));
+                released_prov.push(prov);
+                next_seq = seq + 1;
+            }
+            if !saw_released {
+                break;
+            }
+        }
+
+        let mut pending = Vec::new();
+        let mut pending_persisted = BTreeMap::new();
+        let mut next_p_seq = 1u64;
+        loop {
+            let rows = storage.list_messages_paginated(group_id, u64::MAX, next_p_seq, 256)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (_epoch, seq, val) in rows {
+                let (env, prov): (Envelope, RecordProvenance) =
+                    from_det_slice(&val, MAX_STORAGE_VALUE_BYTES)?;
+                pending_persisted.insert(env.msg_id, (seq, prov));
+                pending.push((env, prov));
+                next_p_seq = seq + 1;
+            }
+        }
+
+        let history = CausalHistory::from_persisted(
+            group_id.to_vec(),
+            PersistedCausalHistory {
+                pruned_parents: state.pruned_parents.clone(),
+                released,
+                pending,
+            },
+        )?;
+        Ok((
+            history,
+            released_prov,
+            pending_persisted,
+            state.next_pending_seq.max(1),
+        ))
     }
 
     fn record_commit_leaves(
@@ -715,9 +920,11 @@ impl ChatGroupHandle {
     ) {
         for pk in removed_leaf_pks {
             self.removed_leaves.insert(pk, merged_epoch);
+            self.admitted_leaves.remove(&pk);
         }
         for pk in added_leaf_pks {
             self.removed_leaves.remove(&pk);
+            self.admitted_leaves.insert(pk, merged_epoch);
         }
     }
 
@@ -748,16 +955,21 @@ impl ChatGroupHandle {
             .map_err(|e| HandleError::OpenMls(format!("MlsGroup::load: {e:?}")))?
             .ok_or_else(|| HandleError::OpenMls("group missing from committed storage".into()))?;
         if let Some(bytes) = device.storage().get_group_meta(self.group_id())? {
-            let state: PersistedGroupState = from_det_slice(&bytes, MAX_WIRE_FRAME_BYTES)?;
-            let history = CausalHistory::from_persisted(self.group_id().to_vec(), state.history)?;
+            let state: PersistedGroupState = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+            let (history, released_prov, pending_persisted, next_pending_seq) =
+                Self::load_history_from_storage(device.storage(), self.group_id(), &state)?;
             let (chat_archive, app_artifacts) =
                 Self::rebuild_archives_from_history(self.group_id(), &history)?;
             self.is_one_to_one = state.is_one_to_one;
             self.archived = state.archived;
             self.join_epoch = state.join_epoch;
             self.removed_leaves = state.removed_leaves;
+            self.admitted_leaves = state.admitted_leaves;
             self.join_frontier = state.join_frontier.into_iter().collect();
             self.history = history;
+            self.persisted_released_provenance = released_prov;
+            self.persisted_pending = pending_persisted;
+            self.next_pending_seq = next_pending_seq;
             self.chat_archive = chat_archive;
             self.app_artifacts = app_artifacts;
         }
@@ -789,7 +1001,9 @@ impl ChatGroupHandle {
         )
         .map_err(|e| HandleError::OpenMls(format!("MlsGroup::new_with_group_id: {e:?}")))?;
         let tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
-        let handle = Self {
+        let mut admitted_leaves = BTreeMap::new();
+        admitted_leaves.insert(device.device_mls_pk(), 0);
+        let mut handle = Self {
             group,
             tracked,
             is_one_to_one,
@@ -798,17 +1012,21 @@ impl ChatGroupHandle {
             chat_archive: Vec::new(),
             app_artifacts: Vec::new(),
             removed_leaves: BTreeMap::new(),
+            admitted_leaves,
             join_frontier: BTreeSet::new(),
             pending_sync_requests: BTreeSet::new(),
             history: CausalHistory::new(group_id_bytes.to_vec(), BTreeSet::new()),
+            persisted_released_provenance: Vec::new(),
+            persisted_pending: BTreeMap::new(),
+            next_pending_seq: 1,
             ciphertext_cache: CiphertextCache::new(),
             rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
             local_branch_envelopes: BTreeMap::new(),
             pending_events: VecDeque::new(),
         };
-        handle.stage_persisted_state(device.storage())?;
+        let delta = handle.stage_persisted_state(device.storage())?;
         tx.commit()?;
-        let mut handle = handle;
+        handle.apply_staged_delta(delta);
         handle.tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
         Ok(handle)
     }
@@ -864,8 +1082,9 @@ impl ChatGroupHandle {
         };
         let tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
         if let Some(bytes) = device.storage().get_group_meta(group_id_bytes)? {
-            let state: PersistedGroupState = from_det_slice(&bytes, MAX_WIRE_FRAME_BYTES)?;
-            let history = CausalHistory::from_persisted(group_id_bytes.to_vec(), state.history)?;
+            let state: PersistedGroupState = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+            let (history, released_prov, pending_persisted, next_pending_seq) =
+                Self::load_history_from_storage(device.storage(), group_id_bytes, &state)?;
             let (chat_archive, app_artifacts) =
                 Self::rebuild_archives_from_history(group_id_bytes, &history)?;
             Ok(Some(Self {
@@ -877,9 +1096,13 @@ impl ChatGroupHandle {
                 chat_archive,
                 app_artifacts,
                 removed_leaves: state.removed_leaves,
+                admitted_leaves: state.admitted_leaves,
                 join_frontier: state.join_frontier.into_iter().collect(),
                 pending_sync_requests: BTreeSet::new(),
                 history,
+                persisted_released_provenance: released_prov,
+                persisted_pending: pending_persisted,
+                next_pending_seq,
                 ciphertext_cache: CiphertextCache::new(),
                 rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
                 local_branch_envelopes: BTreeMap::new(),
@@ -896,9 +1119,13 @@ impl ChatGroupHandle {
                 chat_archive: Vec::new(),
                 app_artifacts: Vec::new(),
                 removed_leaves: BTreeMap::new(),
+                admitted_leaves: BTreeMap::new(),
                 join_frontier: BTreeSet::new(),
                 pending_sync_requests: BTreeSet::new(),
                 history: CausalHistory::new(group_id_bytes.to_vec(), BTreeSet::new()),
+                persisted_released_provenance: Vec::new(),
+                persisted_pending: BTreeMap::new(),
+                next_pending_seq: 1,
                 ciphertext_cache: CiphertextCache::new(),
                 rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
                 local_branch_envelopes: BTreeMap::new(),
@@ -949,6 +1176,7 @@ impl ChatGroupHandle {
         }
 
         let mut persona_counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        let mut welcome_leaves = Vec::new();
         let mut total_leaves = 0usize;
         for member in staged.members() {
             let auth = parse_credential_auth(
@@ -963,6 +1191,7 @@ impl ChatGroupHandle {
                     "welcome includes persona not in roster".into(),
                 ));
             }
+            welcome_leaves.push(auth.device_mls_pk);
             let cnt = persona_counts.entry(auth.persona_pk).or_insert(0);
             *cnt += 1;
             if *cnt > MAX_DEVICES_PER_PERSONA {
@@ -982,8 +1211,12 @@ impl ChatGroupHandle {
         let join_epoch = group.epoch().as_u64();
         let gid_bytes = group.group_id().as_slice().to_vec();
         let tracked = device.storage().bind_group_handle(gid_bytes.clone());
+        let admitted_leaves = welcome_leaves
+            .into_iter()
+            .map(|pk| (pk, join_epoch))
+            .collect();
 
-        let handle = Self {
+        let mut handle = Self {
             group,
             tracked,
             is_one_to_one,
@@ -992,17 +1225,21 @@ impl ChatGroupHandle {
             chat_archive: Vec::new(),
             app_artifacts: Vec::new(),
             removed_leaves: BTreeMap::new(),
+            admitted_leaves,
             join_frontier: BTreeSet::new(),
             pending_sync_requests: BTreeSet::new(),
             history: CausalHistory::new(gid_bytes.clone(), BTreeSet::new()),
+            persisted_released_provenance: Vec::new(),
+            persisted_pending: BTreeMap::new(),
+            next_pending_seq: 1,
             ciphertext_cache: CiphertextCache::new(),
             rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
             local_branch_envelopes: BTreeMap::new(),
             pending_events: VecDeque::new(),
         };
-        handle.stage_persisted_state(device.storage())?;
+        let delta = handle.stage_persisted_state(device.storage())?;
         tx.commit()?;
-        let mut handle = handle;
+        handle.apply_staged_delta(delta);
         handle.tracked = device.storage().bind_group_handle(gid_bytes);
         Ok(handle)
     }
@@ -1055,6 +1292,37 @@ impl ChatGroupHandle {
     /// Return all active MLS leaf indices paired with their verified [`DeviceAuthorization`].
     pub fn active_leaves(&self) -> Result<Vec<(LeafNodeIndex, DeviceAuthorization)>, HandleError> {
         active_leaves_of(&self.group)
+    }
+
+    /// Look up the admitted join epoch for `(persona_pk, device_pk)` in this group.
+    ///
+    /// Returns `None` unless `group_id` matches, `persona_pk` is currently certified in `roster`,
+    /// `device_pk` is an active leaf belonging to `persona_pk`, and its join epoch was recorded.
+    pub fn admitted_device_join_epoch(
+        &self,
+        group_id: &[u8],
+        persona_pk: &[u8; 32],
+        device_pk: &[u8; 32],
+        roster: &impl CertifiedRoster,
+    ) -> Option<u64> {
+        if group_id != self.group_id() || !roster.is_certified_member(persona_pk) {
+            return None;
+        }
+        let is_active = self.group.members().any(|member| {
+            let Ok(basic) = BasicCredential::try_from(member.credential.clone()) else {
+                return false;
+            };
+            let Ok(auth) = DeviceAuthorization::from_credential_bytes(basic.identity()) else {
+                return false;
+            };
+            auth.persona_pk == *persona_pk
+                && auth.device_mls_pk == *device_pk
+                && auth.device_mls_pk.as_slice() == member.signature_key.as_slice()
+        });
+        if !is_active {
+            return None;
+        }
+        self.admitted_leaves.get(device_pk).copied()
     }
 
     fn capture_rollback_snapshot(&mut self, device: &ChatDevice) -> Result<(), HandleError> {
@@ -1172,10 +1440,11 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, None)?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_commit.clone())?;
         device.storage().stage_outbox_frame(welcome_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok((wire_commit, welcome_bytes))
     }
@@ -1238,11 +1507,13 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, Some(revocation))?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let next_revocations = device.stage_revocation_in_tx(revocation, target_roster)?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
-        device.record_revocation(revocation, target_roster)?;
+        device.revocations = next_revocations;
         Ok(wire_bytes)
     }
 
@@ -1299,9 +1570,10 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, None)?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok(wire_bytes)
     }
@@ -1341,9 +1613,10 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, None)?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok(wire_bytes)
     }
@@ -1389,9 +1662,10 @@ impl ChatGroupHandle {
             .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
         let wire_bytes = WireFrame::Mls(mls_bytes).encode_bounded()?;
         self.archived = true;
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok(wire_bytes)
     }
@@ -1455,7 +1729,7 @@ impl ChatGroupHandle {
             .tls_serialize_detached()
             .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
         let wire_bytes = WireFrame::Mls(mls_bytes).encode_bounded()?;
-        if !matches!(env.channel, Channel::Control) {
+        let delta = if !matches!(env.channel, Channel::Control) {
             self.ciphertext_cache
                 .insert(env.msg_id, epoch, wire_bytes.clone());
             let _ = self
@@ -1465,10 +1739,15 @@ impl ChatGroupHandle {
                 .entry(epoch)
                 .or_default()
                 .push(env.clone());
-            self.stage_persisted_state(device.storage())?;
-        }
+            Some(self.stage_persisted_state(device.storage())?)
+        } else {
+            None
+        };
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        if let Some(delta) = delta {
+            self.apply_staged_delta(delta);
+        }
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok((env, wire_bytes))
     }
@@ -1511,9 +1790,10 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, None)?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok(wire_bytes)
     }
@@ -1561,7 +1841,15 @@ impl ChatGroupHandle {
             .map_err(|e| HandleError::OpenMls(format!("try_into_protocol_message: {e:?}")))?;
 
         let tx = device.storage().begin_tx()?;
-        let pre_merge_res: Result<(MlsGroup, ValidatedCommitRoster, bool), HandleError> = (|| {
+        let pre_merge_res: Result<
+            (
+                MlsGroup,
+                ValidatedCommitRoster,
+                bool,
+                Option<RevocationRegistry>,
+            ),
+            HandleError,
+        > = (|| {
             snap.restore_into(device.storage())?;
             let gid = GroupId::from_slice(self.group_id());
             let mut temp_group = MlsGroup::load(device.storage(), &gid)
@@ -1585,14 +1873,18 @@ impl ChatGroupHandle {
                     temp_group
                         .merge_staged_commit(&device.provider, *staged)
                         .map_err(|e| HandleError::OpenMls(format!("merge_staged_commit: {e:?}")))?;
-                    Ok((temp_group, v, self_removed))
+                    let next_revocations = if let Some(ref rev) = pending_revocation {
+                        Some(device.stage_revocation_in_tx(rev, target_roster)?)
+                    } else {
+                        None
+                    };
+                    Ok((temp_group, v, self_removed, next_revocations))
                 }
                 _ => Err(HandleError::UnexpectedMessageType),
             }
-        })(
-        );
+        })();
 
-        let (temp_group, v, self_removed) = match pre_merge_res {
+        let (temp_group, v, self_removed, next_revocations) = match pre_merge_res {
             Ok(ok) => ok,
             Err(err) => {
                 tx.rollback();
@@ -1605,8 +1897,8 @@ impl ChatGroupHandle {
         tx.commit()?;
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
 
-        if let Some(rev) = pending_revocation {
-            device.record_revocation(&rev, target_roster)?;
+        if let Some(next) = next_revocations {
+            device.revocations = next;
         }
         self.group = temp_group;
         let _ = self.rollback_snapshots.take(snap.epoch);
@@ -1616,8 +1908,9 @@ impl ChatGroupHandle {
         self.record_commit_leaves(self.epoch(), v.removed_leaf_pks, v.added_leaf_pks);
         {
             let tx_state = device.storage().begin_tx()?;
-            self.stage_persisted_state(device.storage())?;
+            let delta = self.stage_persisted_state(device.storage())?;
             tx_state.commit()?;
+            self.apply_staged_delta(delta);
             self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         }
 
@@ -1740,10 +2033,11 @@ impl ChatGroupHandle {
         let (removed_leaf_pks, added_leaf_pks) =
             self.validate_and_merge_pending_commit(device, target_roster, None)?;
         self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         device.storage().stage_outbox_frame(wire_commit.clone())?;
         device.storage().stage_outbox_frame(welcome_bytes.clone())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok((wire_commit, welcome_bytes))
     }
@@ -1766,10 +2060,56 @@ impl ChatGroupHandle {
         device.storage().ensure_fresh_handle(&self.tracked)?;
         self.join_frontier = frontier;
         let tx = device.storage().begin_tx()?;
-        self.stage_persisted_state(device.storage())?;
+        let delta = self.stage_persisted_state(device.storage())?;
         tx.commit()?;
+        self.apply_staged_delta(delta);
         self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
         Ok(())
+    }
+
+    /// Import a verified [`HistoryBundle`](crate::blobs::HistoryBundle) page transactionally
+    /// into this group handle, updating [`CausalHistory`], archives, and persisted vault state.
+    #[cfg(feature = "blobs")]
+    pub fn import_history_bundle(
+        &mut self,
+        device: &ChatDevice,
+        persona_join_epoch: u64,
+        bundle_bytes: &[u8],
+    ) -> Result<crate::blobs::HistoryBackfillApplied, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let mut next_history = self.history.clone();
+        let applied = crate::blobs::import_history_bundle(
+            &mut next_history,
+            &device.persona_pk(),
+            persona_join_epoch,
+            self.join_epoch,
+            bundle_bytes,
+        )?;
+        let (next_chat_archive, next_app_artifacts) =
+            Self::rebuild_archives_from_history(self.group_id(), &next_history)?;
+
+        let tx = device.storage().begin_tx()?;
+        let delta = self.stage_persisted_state_for(
+            device.storage(),
+            &next_history,
+            self.is_one_to_one,
+            self.archived,
+            self.join_epoch,
+            &self.removed_leaves,
+            &self.admitted_leaves,
+            &self.join_frontier,
+        )?;
+        tx.commit()?;
+
+        self.apply_staged_delta(delta);
+        self.history = next_history;
+        self.chat_archive = next_chat_archive;
+        self.app_artifacts = next_app_artifacts;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(applied)
     }
 
     /// Send a [`ControlMessage::SyncRequest`] for `want_ids` over `Channel::Control`.
@@ -1862,8 +2202,9 @@ impl ChatGroupHandle {
             }
             if delivered_count > 0 {
                 let tx = device.storage().begin_tx()?;
-                self.stage_persisted_state(device.storage())?;
+                let delta = self.stage_persisted_state(device.storage())?;
                 tx.commit()?;
+                self.apply_staged_delta(delta);
                 self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
             }
         }
@@ -2179,12 +2520,22 @@ impl ChatGroupHandle {
 
         match res {
             Ok(ev) => {
-                if !matches!(ev, ChatEvent::ControlReceived(_)) {
-                    self.stage_persisted_state(device.storage())?;
-                }
+                let next_revocations = if let Some(ref rev) = pending_revocation {
+                    Some(device.stage_revocation_in_tx(rev, target_roster)?)
+                } else {
+                    None
+                };
+                let delta = if !matches!(ev, ChatEvent::ControlReceived(_)) {
+                    Some(self.stage_persisted_state(device.storage())?)
+                } else {
+                    None
+                };
                 tx.commit()?;
-                if let Some(rev) = pending_revocation {
-                    device.record_revocation(&rev, target_roster)?;
+                if let Some(delta) = delta {
+                    self.apply_staged_delta(delta);
+                }
+                if let Some(next) = next_revocations {
+                    device.revocations = next;
                 }
                 self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
                 Ok(ev)
@@ -2193,7 +2544,12 @@ impl ChatGroupHandle {
                 tx.rollback();
                 // Reload MlsGroup and persisted app state from committed storage so in-memory
                 // ratchets and epochs never diverge from disk after a rejected inbound frame.
-                let _ = self.reload_from_committed_storage(device);
+                if let Err(reload_err) = self.reload_from_committed_storage(device) {
+                    return Err(HandleError::RollbackReloadFailed {
+                        original: err.to_string(),
+                        reload: reload_err.to_string(),
+                    });
+                }
                 Err(err)
             }
         }

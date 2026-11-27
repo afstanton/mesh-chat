@@ -1143,3 +1143,105 @@ fn scale_1536_leaf_group_benchmark() {
     let (_, msg) = h0.send_chat(&devs[0], "hello-1536", vec![]).unwrap();
     assert!(h1.receive_frame(&mut devs[1], &msg, &roster).is_ok());
 }
+
+#[test]
+fn history_exceeding_two_mib_persists_and_continues_after_restart() {
+    let dir = TempDir::new().unwrap();
+    let alice_key = key_from_byte(0x51);
+    let bob_key = key_from_byte(0x52);
+    let alice_dev = open_device(&dir, "alice-2mb", &alice_key, 1);
+    let mut bob_dev = open_device(&dir, "bob-2mb", &bob_key, 1);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+    ]);
+
+    let group_id = b"grp-over-2mib";
+    let mut alice = ChatGroupHandle::create_group(&alice_dev, group_id, true, &roster).unwrap();
+    let bob_kp = bob_dev.create_key_package().unwrap();
+    let (_, welcome) = alice.add_leaves(&alice_dev, &[&bob_kp], &roster).unwrap();
+    let mut bob =
+        ChatGroupHandle::join_from_welcome(&bob_dev, &welcome, Some(group_id), true, &roster)
+            .unwrap();
+
+    // 60 messages * 40 KiB = 2.4 MiB > MAX_STORAGE_VALUE_BYTES (2 MiB).
+    let payload = "X".repeat(40 * 1024);
+    let mut parents = Vec::new();
+    for _ in 0..60 {
+        let (env, frame) = alice.send_chat(&alice_dev, &payload, parents).unwrap();
+        bob.receive_frame(&mut bob_dev, &frame, &roster).unwrap();
+        parents = vec![env.msg_id];
+    }
+    assert_eq!(alice.history().released_order().len(), 60);
+    assert_eq!(bob.chat_archive().len(), 60);
+
+    // Restart Alice's device and group handle from disk.
+    drop(alice);
+    drop(alice_dev);
+    let mut alice_reopened_dev = open_device(&dir, "alice-2mb", &alice_key, 1);
+    let mut alice_reopened =
+        ChatGroupHandle::load_from_storage(&alice_reopened_dev, group_id, true)
+            .unwrap()
+            .expect("persisted group");
+    assert_eq!(alice_reopened.history().released_order().len(), 60);
+    assert_eq!(alice_reopened.chat_archive().len(), 60);
+
+    // Continue exchanging messages after restart.
+    let (env_post, frame_post) = alice_reopened
+        .send_chat(&alice_reopened_dev, "after-2mb-restart", parents)
+        .unwrap();
+    bob.receive_frame(&mut bob_dev, &frame_post, &roster)
+        .unwrap();
+    let (_env_bob, frame_bob) = bob
+        .send_chat(&bob_dev, "bob-reply-after-restart", vec![env_post.msg_id])
+        .unwrap();
+    alice_reopened
+        .receive_frame(&mut alice_reopened_dev, &frame_bob, &roster)
+        .unwrap();
+    assert_eq!(alice_reopened.history().released_order().len(), 62);
+    assert_eq!(bob.history().released_order().len(), 62);
+}
+
+#[test]
+fn revocation_persists_across_restart_and_blocks_stale_auth() {
+    let dir = TempDir::new().unwrap();
+    let alice_key = key_from_byte(0x61);
+    let bob_key = key_from_byte(0x62);
+    let mut alice_d1 = open_device(&dir, "alice-rev-d1", &alice_key, 1);
+    let alice_d2 = open_device(&dir, "alice-rev-d2", &alice_key, 2);
+    let mut bob_dev = open_device(&dir, "bob-rev", &bob_key, 1);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+    ]);
+
+    let group_id = b"grp-rev-persist";
+    let mut h_a1 = ChatGroupHandle::create_group(&alice_d1, group_id, false, &roster).unwrap();
+    let kp_a2_stale = alice_d2.create_key_package().unwrap();
+    let kp_a2_join = alice_d2.create_key_package().unwrap();
+    let kp_bob = bob_dev.create_key_package().unwrap();
+    let (_, welcome) = h_a1
+        .add_leaves(&alice_d1, &[&kp_a2_join, &kp_bob], &roster)
+        .unwrap();
+    let mut h_bob =
+        ChatGroupHandle::join_from_welcome(&bob_dev, &welcome, Some(group_id), false, &roster)
+            .unwrap();
+
+    let rev = DeviceRevocation::sign(&alice_key, alice_d2.device_mls_pk(), 2).unwrap();
+    let rev_commit = h_a1.revoke_device(&mut alice_d1, &rev, &roster).unwrap();
+    h_bob
+        .receive_frame(&mut bob_dev, &rev_commit, &roster)
+        .unwrap();
+
+    // Restart Bob's device and group handle from disk and verify revocation persisted.
+    drop(h_bob);
+    drop(bob_dev);
+    let bob_reopened = open_device(&dir, "bob-rev", &bob_key, 1);
+    let mut h_bob_reopened = ChatGroupHandle::load_from_storage(&bob_reopened, group_id, false)
+        .unwrap()
+        .expect("persisted group");
+    assert!(matches!(
+        h_bob_reopened.add_leaves(&bob_reopened, &[&kp_a2_stale], &roster),
+        Err(HandleError::Auth(_))
+    ));
+}

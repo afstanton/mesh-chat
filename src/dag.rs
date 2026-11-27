@@ -2,8 +2,8 @@
 
 use crate::envelope::{Channel, Envelope, EnvelopeError, SyncControl};
 use crate::limits::{
-    MAX_CIPHERTEXT_CACHE_ENTRIES, MAX_PENDING_BYTES_PER_GROUP, MAX_PENDING_PER_GROUP,
-    MAX_PENDING_PER_SENDER, MAX_REPLAY_BATCH_RECORDS,
+    MAX_CIPHERTEXT_CACHE_ENTRIES, MAX_HISTORY_RECORDS, MAX_PENDING_BYTES_PER_GROUP,
+    MAX_PENDING_PER_GROUP, MAX_PENDING_PER_SENDER, MAX_REPLAY_BATCH_RECORDS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -354,10 +354,28 @@ impl CausalHistory {
         &mut self,
         records: Vec<Envelope>,
     ) -> Result<HistoryBackfillSummary, DagError> {
-        if records.len() > MAX_REPLAY_BATCH_RECORDS {
+        self.import_backfilled_with_limit(records, MAX_REPLAY_BATCH_RECORDS)
+    }
+
+    /// Validate and import a verified historical backfill page up to [`MAX_HISTORY_RECORDS`].
+    ///
+    /// Existing [`RecordProvenance::LiveMlsVerified`] records are never overwritten.
+    pub fn import_history_page(
+        &mut self,
+        records: Vec<Envelope>,
+    ) -> Result<HistoryBackfillSummary, DagError> {
+        self.import_backfilled_with_limit(records, MAX_HISTORY_RECORDS)
+    }
+
+    fn import_backfilled_with_limit(
+        &mut self,
+        records: Vec<Envelope>,
+        max_records: usize,
+    ) -> Result<HistoryBackfillSummary, DagError> {
+        if records.len() > max_records {
             return Err(DagError::BatchTooLarge {
                 actual: records.len(),
-                max: MAX_REPLAY_BATCH_RECORDS,
+                max: max_records,
             });
         }
 
@@ -475,6 +493,14 @@ impl CausalHistory {
         &self.released
     }
 
+    /// Return pending `(Envelope, RecordProvenance)` pairs in deterministic message ID order.
+    pub fn pending_entries(&self) -> Vec<(Envelope, RecordProvenance)> {
+        self.pending
+            .values()
+            .map(|s| (s.envelope.clone(), s.provenance))
+            .collect()
+    }
+
     /// Return the number of unattached pending records.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -493,6 +519,11 @@ impl CausalHistory {
     /// Return the set of all delivered message IDs.
     pub fn delivered_ids(&self) -> BTreeSet<[u8; 32]> {
         self.released_set.clone()
+    }
+
+    /// Return the set of parent message IDs currently marked as pruned/pre-join.
+    pub fn pruned_parents(&self) -> &BTreeSet<[u8; 32]> {
+        &self.pruned_parents
     }
 
     /// Mark a confirmed pre-join `parent_id` as pruned and cascade any newly unblocked records.

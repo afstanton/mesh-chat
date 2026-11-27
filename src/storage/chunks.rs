@@ -210,9 +210,9 @@ impl FsChunkStore {
         Ok(())
     }
 
-    fn evict_until_fits(
+    fn select_eviction_victims(
         &self,
-        state: &mut CacheState,
+        state: &CacheState,
         needed: usize,
         exclude_blob: &[u8; 32],
     ) -> Result<Vec<[u8; 32]>, StorageError> {
@@ -227,21 +227,26 @@ impl FsChunkStore {
             return Err(StorageError::CacheQuotaExceeded);
         }
 
-        let mut evicted = Vec::new();
-        while state.current_bytes + needed > self.max_cache_bytes {
+        let mut remaining_bytes = state.current_bytes;
+        let mut selected = BTreeSet::new();
+        let mut victims = Vec::new();
+        while remaining_bytes + needed > self.max_cache_bytes {
             let candidate = state
                 .blobs
                 .iter()
-                .filter(|(h, _)| *h != exclude_blob && !state.pinned.contains(*h))
+                .filter(|(h, _)| {
+                    *h != exclude_blob && !state.pinned.contains(*h) && !selected.contains(*h)
+                })
                 .min_by_key(|(_, meta)| meta.last_access)
-                .map(|(h, _)| *h);
-            let Some(victim) = candidate else {
+                .map(|(h, meta)| (*h, meta.bytes));
+            let Some((victim, victim_bytes)) = candidate else {
                 return Err(StorageError::CacheQuotaExceeded);
             };
-            self.delete_blob_locked(state, &victim)?;
-            evicted.push(victim);
+            selected.insert(victim);
+            victims.push(victim);
+            remaining_bytes = remaining_bytes.saturating_sub(victim_bytes);
         }
-        Ok(evicted)
+        Ok(victims)
     }
 
     /// Atomically write a verified ciphertext chunk to disk and return any evicted blob hashes.
@@ -255,6 +260,21 @@ impl FsChunkStore {
         chunk_index: u64,
         ct_chunk: &[u8],
     ) -> Result<EvictedBlobs, StorageError> {
+        self.write_verified_chunk_with_eviction_hook(blob_hash, chunk_index, ct_chunk, |_| Ok(()))
+    }
+
+    /// Atomically write a verified ciphertext chunk, invoking `on_before_evict` before unlinking
+    /// any victim blob directory so callers can delete vault metadata first.
+    pub fn write_verified_chunk_with_eviction_hook<F>(
+        &self,
+        blob_hash: &[u8; 32],
+        chunk_index: u64,
+        ct_chunk: &[u8],
+        mut on_before_evict: F,
+    ) -> Result<EvictedBlobs, StorageError>
+    where
+        F: FnMut(&[[u8; 32]]) -> Result<(), StorageError>,
+    {
         if ct_chunk.len() > MAX_CHUNK_FILE_BYTES {
             return Err(StorageError::ChunkTooLarge(ct_chunk.len()));
         }
@@ -268,11 +288,19 @@ impl FsChunkStore {
             0
         };
         let delta = ct_chunk.len().saturating_sub(old_len);
-        let evicted = if delta > 0 {
-            self.evict_until_fits(&mut state, delta, blob_hash)?
+        let victims = if delta > 0 {
+            self.select_eviction_victims(&state, delta, blob_hash)?
         } else {
             Vec::new()
         };
+        if !victims.is_empty() {
+            on_before_evict(&victims)?;
+        }
+        let mut evicted = Vec::with_capacity(victims.len());
+        for victim in victims {
+            self.delete_blob_locked(&mut state, &victim)?;
+            evicted.push(victim);
+        }
 
         let write_result: Result<(), StorageError> = (|| {
             let prefix_created = !prefix_dir.exists();

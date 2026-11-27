@@ -801,6 +801,35 @@ impl EncryptedRedbStorage {
         self.read_record(TABLE_GROUP_SNAPSHOTS, group_id)
     }
 
+    fn encode_bao_node_index(nodes: &std::collections::BTreeSet<u64>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(nodes.len() * 8);
+        for node in nodes {
+            out.extend_from_slice(&node.to_be_bytes());
+        }
+        out
+    }
+
+    fn decode_bao_node_index(
+        bytes: &[u8],
+    ) -> Result<std::collections::BTreeSet<u64>, StorageError> {
+        if !bytes.len().is_multiple_of(8) {
+            return Err(StorageError::AuthFailed);
+        }
+        let mut out = std::collections::BTreeSet::new();
+        for chunk in bytes.as_chunks::<8>().0 {
+            out.insert(u64::from_be_bytes(*chunk));
+        }
+        Ok(out)
+    }
+
+    /// Return the sorted list of persisted Bao parent node IDs for `blob_hash`.
+    pub fn list_bao_parent_nodes(&self, blob_hash: &[u8; 32]) -> Result<Vec<u64>, StorageError> {
+        match self.read_record(TABLE_BAO_PARENTS, blob_hash)? {
+            None => Ok(Vec::new()),
+            Some(bytes) => Ok(Self::decode_bao_node_index(&bytes)?.into_iter().collect()),
+        }
+    }
+
     /// Stage an encrypted Bao parent hash pair inside the active transaction.
     pub fn put_bao_parent(
         &self,
@@ -808,13 +837,37 @@ impl EncryptedRedbStorage {
         node: u64,
         pair: BaoHashPair,
     ) -> Result<(), StorageError> {
-        let mut key = Vec::with_capacity(40);
-        key.extend_from_slice(blob_hash);
-        key.extend_from_slice(&node.to_be_bytes());
-        let mut val = Vec::with_capacity(64);
-        val.extend_from_slice(&pair.0);
-        val.extend_from_slice(&pair.1);
-        self.write_record(TABLE_BAO_PARENTS, key, val)
+        self.put_bao_parents(blob_hash, &[(node, pair)])
+    }
+
+    /// Stage multiple encrypted Bao parent hash pairs for `blob_hash` and update its node index.
+    pub fn put_bao_parents(
+        &self,
+        blob_hash: &[u8; 32],
+        parents: &[(u64, BaoHashPair)],
+    ) -> Result<(), StorageError> {
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let mut nodes = match self.read_record(TABLE_BAO_PARENTS, blob_hash)? {
+            None => std::collections::BTreeSet::new(),
+            Some(bytes) => Self::decode_bao_node_index(&bytes)?,
+        };
+        for (node, pair) in parents {
+            let mut key = Vec::with_capacity(40);
+            key.extend_from_slice(blob_hash);
+            key.extend_from_slice(&node.to_be_bytes());
+            let mut val = Vec::with_capacity(64);
+            val.extend_from_slice(&pair.0);
+            val.extend_from_slice(&pair.1);
+            self.write_record(TABLE_BAO_PARENTS, key, val)?;
+            nodes.insert(*node);
+        }
+        self.write_record(
+            TABLE_BAO_PARENTS,
+            blob_hash.to_vec(),
+            Self::encode_bao_node_index(&nodes),
+        )
     }
 
     /// Read and decrypt a Bao parent hash pair.
@@ -846,7 +899,58 @@ impl EncryptedRedbStorage {
         let mut key = Vec::with_capacity(40);
         key.extend_from_slice(blob_hash);
         key.extend_from_slice(&node.to_be_bytes());
-        self.delete_record(TABLE_BAO_PARENTS, key)
+        self.delete_record(TABLE_BAO_PARENTS, key)?;
+        if let Some(bytes) = self.read_record(TABLE_BAO_PARENTS, blob_hash)? {
+            let mut nodes = Self::decode_bao_node_index(&bytes)?;
+            if nodes.remove(&node) {
+                if nodes.is_empty() {
+                    self.delete_record(TABLE_BAO_PARENTS, blob_hash.to_vec())?;
+                } else {
+                    self.write_record(
+                        TABLE_BAO_PARENTS,
+                        blob_hash.to_vec(),
+                        Self::encode_bao_node_index(&nodes),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit deletion of `blob_hash`'s checkpoint and all Bao parent entries in bounded batches.
+    ///
+    /// Deletes the checkpoint in the first transaction so a crash mid-cleanup never leaves a live
+    /// checkpoint pointing to partially deleted metadata, then deletes Bao parent entries in
+    /// batches of at most `2_048` per transaction.
+    pub fn delete_blob_metadata_committed(&self, blob_hash: &[u8; 32]) -> Result<(), StorageError> {
+        let tx = self.begin_tx()?;
+        self.delete_checkpoint(blob_hash)?;
+        tx.commit()?;
+
+        let mut remaining: std::collections::BTreeSet<u64> =
+            self.list_bao_parent_nodes(blob_hash)?.into_iter().collect();
+        while !remaining.is_empty() {
+            let batch: Vec<u64> = remaining.iter().take(2_048).copied().collect();
+            let tx = self.begin_tx()?;
+            for node in &batch {
+                let mut key = Vec::with_capacity(40);
+                key.extend_from_slice(blob_hash);
+                key.extend_from_slice(&node.to_be_bytes());
+                self.delete_record(TABLE_BAO_PARENTS, key)?;
+                remaining.remove(node);
+            }
+            if remaining.is_empty() {
+                self.delete_record(TABLE_BAO_PARENTS, blob_hash.to_vec())?;
+            } else {
+                self.write_record(
+                    TABLE_BAO_PARENTS,
+                    blob_hash.to_vec(),
+                    Self::encode_bao_node_index(&remaining),
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     fn msg_composite_key(&self, group_id: &[u8], epoch: u64, seq: u64) -> [u8; 48] {
@@ -868,6 +972,17 @@ impl EncryptedRedbStorage {
     ) -> Result<(), StorageError> {
         let key = self.msg_composite_key(group_id, epoch, seq);
         self.write_record(TABLE_APP_MESSAGES, key.to_vec(), value)
+    }
+
+    /// Stage deletion of an encrypted application message keyed by `(group_tag, epoch, seq)`.
+    pub fn delete_message(
+        &self,
+        group_id: &[u8],
+        epoch: u64,
+        seq: u64,
+    ) -> Result<(), StorageError> {
+        let key = self.msg_composite_key(group_id, epoch, seq);
+        self.delete_record(TABLE_APP_MESSAGES, key.to_vec())
     }
 
     /// Read up to `limit` decrypted messages for `group_id` starting at `(start_epoch, start_seq)`.

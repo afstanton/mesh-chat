@@ -230,10 +230,48 @@ impl DeviceRevocation {
     }
 }
 
+type RevokedKeyMap = BTreeMap<([u8; 32], [u8; 32]), u64>;
+
+mod serde_revoked_map {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(map: &RevokedKeyMap, s: S) -> Result<S::Ok, S::Error> {
+        let entries: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf, u64)> = map
+            .iter()
+            .map(|((p, d), seq)| {
+                (
+                    serde_bytes::ByteBuf::from(p.as_slice()),
+                    serde_bytes::ByteBuf::from(d.as_slice()),
+                    *seq,
+                )
+            })
+            .collect();
+        entries.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<RevokedKeyMap, D::Error> {
+        let entries: Vec<(serde_bytes::ByteBuf, serde_bytes::ByteBuf, u64)> = Vec::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (p, d_pk, seq) in entries {
+            let p_arr: [u8; 32] = p
+                .into_vec()
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("expected 32-byte persona_pk"))?;
+            let d_arr: [u8; 32] = d_pk
+                .into_vec()
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("expected 32-byte device_mls_pk"))?;
+            out.insert((p_arr, d_arr), seq);
+        }
+        Ok(out)
+    }
+}
+
 /// Monotonic registry of verified device revocations.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationRegistry {
-    revoked: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    #[serde(with = "serde_revoked_map")]
+    revoked: RevokedKeyMap,
 }
 
 impl RevocationRegistry {
@@ -271,6 +309,18 @@ impl RevocationRegistry {
             return Err(AuthError::NotCertifiedMember);
         }
         self.record_revocation(rev)
+    }
+
+    /// Validate `rev` against `roster` and capacity limits, returning an updated clone without
+    /// mutating `self`.
+    pub fn with_recorded_for_roster<R: CertifiedRoster>(
+        &self,
+        rev: &DeviceRevocation,
+        roster: &R,
+    ) -> Result<Self, AuthError> {
+        let mut next = self.clone();
+        next.record_revocation_for_roster(rev, roster)?;
+        Ok(next)
     }
 
     /// Return `true` if `auth` is covered by a recorded revocation (`issued_seq <= revoked_seq`).
