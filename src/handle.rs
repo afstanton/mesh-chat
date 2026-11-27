@@ -2326,6 +2326,17 @@ impl ChatGroupHandle {
         frame_bytes: &[u8],
         target_roster: &impl CertifiedRoster,
     ) -> Result<ChatEvent, HandleError> {
+        self.receive_frame_with_meta(device, frame_bytes, target_roster, None)
+    }
+
+    #[cfg_attr(not(feature = "transport-client"), allow(dead_code))]
+    pub(crate) fn receive_frame_with_meta(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+        extra_meta: Option<(&[u8], Vec<u8>)>,
+    ) -> Result<ChatEvent, HandleError> {
         device.storage().ensure_fresh_handle(&self.tracked)?;
         let wire = WireFrame::decode_bounded(frame_bytes)?;
         let (mls_bytes, pending_revocation) = match wire {
@@ -2530,6 +2541,9 @@ impl ChatGroupHandle {
                 } else {
                     None
                 };
+                if let Some((meta_key, meta_val)) = extra_meta {
+                    device.storage().put_group_meta(meta_key, meta_val)?;
+                }
                 tx.commit()?;
                 if let Some(delta) = delta {
                     self.apply_staged_delta(delta);

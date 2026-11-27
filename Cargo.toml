@@ -78,3 +78,8 @@ required-features = ["blobs"]
 name = "transport_client"
 path = "tests/transport_client.rs"
 required-features = ["transport-client", "blobs"]
+
+[[test]]
+name = "e2e_integration"
+path = "tests/e2e_integration.rs"
+required-features = ["transport-client", "blobs"]

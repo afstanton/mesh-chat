@@ -7,6 +7,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
+use reqwest::redirect::Policy;
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -28,8 +29,8 @@ use crate::storage::StorageError;
 use crate::transport::protocol::{
     AuthProof, ChallengeResponse, ClaimKeyPackageReq, ClaimKeyPackageResp, EnqueuedResp, FrameKind,
     OUTBOX_ROUTES_META_KEY, OutboxFrameClass, OutboxTracker, PostFrameReq, ProtocolError,
-    RegisterTokenReq, RevokeTokenReq, TokenKind, UploadKeyPackagesReq, WsClientMsg, WsServerMsg,
-    to_hex,
+    RegisterTokenReq, RelayCursor, RevokeTokenReq, TokenKind, UploadKeyPackagesReq, WsClientMsg,
+    WsServerMsg, relay_cursor_meta_key, to_hex,
 };
 
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -63,6 +64,12 @@ pub enum ClientError {
     /// Relay returned an unsuccessful HTTP status code.
     #[error("relay status {0}")]
     Status(StatusCode),
+    /// Relay endpoint scheme was plaintext when TLS is required.
+    #[error("insecure relay endpoint (https:// and wss:// required): {0}")]
+    InsecureEndpoint(String),
+    /// `Commit` or `Welcome` dispatch attempted without a prior registered destination obligation.
+    #[error("outbox sequence {0} has no registered obligation for target mailbox")]
+    UnregisteredObligation(u64),
     /// Relay HTTP response exceeded the endpoint ceiling.
     #[error("relay response exceeded {max} bytes")]
     ResponseTooLarge {
@@ -102,6 +109,15 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
+fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(DEFAULT_HTTP_CONNECT_TIMEOUT_SECS))
+        .build()
+        .expect("default reqwest client")
+}
+
 /// Async HTTP + WebSocket client for an untrusted mesh relay.
 #[derive(Clone)]
 pub struct RelayClient {
@@ -114,16 +130,31 @@ pub struct RelayClient {
 }
 
 impl RelayClient {
-    /// Construct a new [`RelayClient`] targeting `origin` and `ws_url` with default timeouts and
-    /// standard WebPKI TLS roots.
-    pub fn new(origin: impl Into<String>, ws_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(DEFAULT_HTTP_CONNECT_TIMEOUT_SECS))
-            .build()
-            .expect("default reqwest client");
+    /// Construct a new [`RelayClient`] targeting `origin` (`https://`) and `ws_url` (`wss://`)
+    /// with redirects disabled, default timeouts, and standard WebPKI TLS roots.
+    pub fn new(origin: impl Into<String>, ws_url: impl Into<String>) -> Result<Self, ClientError> {
+        let origin = origin.into();
+        let ws_url = ws_url.into();
+        if !origin.starts_with("https://") {
+            return Err(ClientError::InsecureEndpoint(origin));
+        }
+        if !ws_url.starts_with("wss://") {
+            return Err(ClientError::InsecureEndpoint(ws_url));
+        }
+        Ok(Self {
+            http: default_http_client(),
+            ws_connector: None,
+            origin,
+            ws_url,
+        })
+    }
+
+    /// Construct a [`RelayClient`] that explicitly opts into plaintext `http://`/`ws://` endpoints
+    /// for local loopback test harnesses, while still disabling HTTP redirects and enforcing
+    /// timeouts.
+    pub fn new_insecure_loopback(origin: impl Into<String>, ws_url: impl Into<String>) -> Self {
         Self {
-            http,
+            http: default_http_client(),
             ws_connector: None,
             origin: origin.into(),
             ws_url: ws_url.into(),
@@ -132,6 +163,9 @@ impl RelayClient {
 
     /// Construct a [`RelayClient`] with a custom `reqwest::Client` and optional WebSocket TLS
     /// [`Connector`].
+    ///
+    /// Callers must configure `http` with `reqwest::redirect::Policy::none()` so `x-mesh-auth`
+    /// headers and capability tokens are never forwarded to third-party origins.
     pub fn with_clients(
         origin: impl Into<String>,
         ws_url: impl Into<String>,
@@ -356,20 +390,22 @@ impl RelayClient {
             )
             .await?;
             let chal_msg = read_ws_server_msg(&mut ws).await?;
-            let (nonce, expires_at) = match chal_msg {
+            let (nonce, expires_at, chal_boot_id) = match chal_msg {
                 WsServerMsg::Challenge {
-                    nonce, expires_at, ..
-                } => (nonce, expires_at),
+                    nonce,
+                    expires_at,
+                    boot_id,
+                } => (nonce, expires_at, boot_id),
                 other => return Err(ClientError::Unexpected(format!("{other:?}"))),
             };
 
             let proof = AuthProof::sign(device_key, nonce, &self.origin, expires_at);
             ws.send(Message::Binary(WsClientMsg::Auth(proof).to_bytes()?.into()))
                 .await?;
-            match read_ws_server_msg(&mut ws).await? {
-                WsServerMsg::Authenticated { .. } => {}
+            let mailbox_id = match read_ws_server_msg(&mut ws).await? {
+                WsServerMsg::Authenticated { mailbox_id } => mailbox_id,
                 other => return Err(ClientError::Unexpected(format!("{other:?}"))),
-            }
+            };
 
             ws.send(Message::Binary(
                 WsClientMsg::Subscribe {
@@ -381,7 +417,19 @@ impl RelayClient {
             ))
             .await?;
             let sub_resp = read_ws_server_msg(&mut ws).await?;
-            Ok((WsMailboxSession { ws }, sub_resp))
+            let boot_id = match &sub_resp {
+                WsServerMsg::Subscribed { boot_id, .. }
+                | WsServerMsg::CursorExpired { boot_id, .. } => *boot_id,
+                _ => chal_boot_id,
+            };
+            Ok((
+                WsMailboxSession {
+                    ws,
+                    mailbox_id,
+                    boot_id,
+                },
+                sub_resp,
+            ))
         };
         tokio::time::timeout(
             Duration::from_millis(DEFAULT_WS_HANDSHAKE_TIMEOUT_MS),
@@ -396,9 +444,21 @@ impl RelayClient {
 pub struct WsMailboxSession {
     /// Underlying WebSocket stream.
     pub ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    mailbox_id: [u8; 32],
+    boot_id: [u8; 16],
 }
 
 impl WsMailboxSession {
+    /// Authenticated mailbox identifier for this session.
+    pub fn mailbox_id(&self) -> [u8; 32] {
+        self.mailbox_id
+    }
+
+    /// Relay boot identifier reported for this session.
+    pub fn boot_id(&self) -> [u8; 16] {
+        self.boot_id
+    }
+
     /// Read the next binary [`WsServerMsg`] from the relay, returning `None` on close.
     pub async fn next_msg(&mut self) -> Result<Option<WsServerMsg>, ClientError> {
         loop {
@@ -439,6 +499,23 @@ async fn read_ws_server_msg(
     }
 }
 
+/// Outcome of [`ChatTransportDriver::process_ws_frame`].
+#[derive(Clone, Debug)]
+pub enum WsFrameOutcome {
+    /// Frame was newly processed and committed alongside the updated relay cursor.
+    Processed(Box<ChatEvent>),
+    /// Frame `(boot_id, seq)` was already durably committed; acknowledged idempotently.
+    AlreadyProcessed,
+    /// Frame failed permanent MLS or protocol validation; cursor advanced and frame acknowledged
+    /// so subsequent frames on the mailbox are not stalled.
+    RejectedPermanent {
+        /// Relay mailbox sequence number of the rejected frame.
+        seq: u64,
+        /// Human-readable rejection reason.
+        reason: String,
+    },
+}
+
 /// Pending outbox frame dispatch obligation reconstructed from durable storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDispatch {
@@ -454,6 +531,13 @@ pub struct PendingDispatch {
     pub capability: Vec<u8>,
     /// Opaque MLS wire frame bytes from the vault outbox.
     pub frame_bytes: Vec<u8>,
+}
+
+fn load_tracker(dev: &ChatDevice) -> Result<OutboxTracker, ClientError> {
+    match dev.storage().get_group_meta(OUTBOX_ROUTES_META_KEY)? {
+        Some(bytes) => Ok(from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?),
+        None => Ok(OutboxTracker::new()),
+    }
 }
 
 fn persist_tracker(
@@ -493,10 +577,7 @@ impl ChatTransportDriver {
     ) -> Result<(Self, mpsc::Receiver<ChatEvent>), ClientError> {
         let tracker = {
             let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-            match dev.storage().get_group_meta(OUTBOX_ROUTES_META_KEY)? {
-                Some(bytes) => from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?,
-                None => OutboxTracker::new(),
-            }
+            load_tracker(&dev)?
         };
         let (event_tx, event_rx) = mpsc::channel(event_buffer.max(1));
         let driver = Self {
@@ -519,6 +600,27 @@ impl ChatTransportDriver {
         &self.outbox
     }
 
+    async fn mutate_outbox_in_vault<F, T>(&self, f: F) -> Result<T, ClientError>
+    where
+        F: FnOnce(&mut OutboxTracker) -> (T, Option<u64>, bool) + Send + 'static,
+        T: Send + 'static,
+    {
+        let device = Arc::clone(&self.device);
+        let outbox = Arc::clone(&self.outbox);
+        tokio::task::spawn_blocking(move || -> Result<T, ClientError> {
+            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+            let mut tracker = load_tracker(&dev)?;
+            let (res, retire_seq, changed) = f(&mut tracker);
+            if changed || retire_seq.is_some() {
+                persist_tracker(&dev, &tracker, retire_seq)?;
+            }
+            *outbox.lock().map_err(|_| ClientError::LockPoisoned)? = tracker;
+            Ok(res)
+        })
+        .await
+        .map_err(|e| ClientError::Join(e.to_string()))?
+    }
+
     /// Durably register per-destination delivery obligations for `outbox_seq`.
     pub async fn register_outbox_obligation(
         &self,
@@ -527,30 +629,18 @@ impl ChatTransportDriver {
         frame_id: [u8; 32],
         destinations: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<(), ClientError> {
-        let mut candidate = self
-            .outbox
-            .lock()
-            .map_err(|_| ClientError::LockPoisoned)?
-            .clone();
-        candidate.register_obligation(outbox_seq, frame_class, frame_id, destinations);
-
-        let to_persist = candidate.clone();
-        let device = Arc::clone(&self.device);
-        tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-            persist_tracker(&dev, &to_persist, None)
+        self.mutate_outbox_in_vault(move |tracker| {
+            tracker.register_obligation(outbox_seq, frame_class, frame_id, destinations);
+            ((), None, true)
         })
         .await
-        .map_err(|e| ClientError::Join(e.to_string()))??;
-
-        *self.outbox.lock().map_err(|_| ClientError::LockPoisoned)? = candidate;
-        Ok(())
     }
 
     /// Dispatch a persisted outbox frame to `mailbox_id`.
     ///
-    /// Retires the shared vault outbox row only when every registered destination for
-    /// `outbox_seq` is satisfied.
+    /// [`OutboxFrameClass::Commit`] and [`OutboxFrameClass::Welcome`] frames require a prior
+    /// [`Self::register_outbox_obligation`] call covering `mailbox_id` so multi-destination group
+    /// frames cannot retire the shared vault row after a single recipient.
     pub async fn dispatch_frame(
         &self,
         mailbox_id: [u8; 32],
@@ -560,6 +650,32 @@ impl ChatTransportDriver {
         capability: &[u8],
         frame_bytes: Vec<u8>,
     ) -> Result<EnqueuedResp, ClientError> {
+        let cap_owned = capability.to_vec();
+        self.mutate_outbox_in_vault(move |tracker| {
+            if tracker.state_of(outbox_seq, &mailbox_id).is_none() {
+                match frame_class {
+                    OutboxFrameClass::Commit | OutboxFrameClass::Welcome => {
+                        return (
+                            Err(ClientError::UnregisteredObligation(outbox_seq)),
+                            None,
+                            false,
+                        );
+                    }
+                    OutboxFrameClass::PrivateMessage => {
+                        tracker.register_obligation(
+                            outbox_seq,
+                            frame_class,
+                            frame_id,
+                            vec![(mailbox_id, cap_owned)],
+                        );
+                        return (Ok(()), None, true);
+                    }
+                }
+            }
+            (Ok(()), None, false)
+        })
+        .await??;
+
         let kind = match frame_class {
             OutboxFrameClass::PrivateMessage | OutboxFrameClass::Commit => FrameKind::Standard,
             OutboxFrameClass::Welcome => FrameKind::Welcome,
@@ -569,40 +685,19 @@ impl ChatTransportDriver {
             .post_frame(mailbox_id, frame_id, kind, capability, frame_bytes)
             .await?;
 
-        let mut candidate = self
-            .outbox
-            .lock()
-            .map_err(|_| ClientError::LockPoisoned)?
-            .clone();
-        if candidate.state_of(outbox_seq, &mailbox_id).is_none() {
-            candidate.register_obligation(
-                outbox_seq,
-                frame_class,
-                frame_id,
-                vec![(mailbox_id, capability.to_vec())],
-            );
-        }
-        let all_satisfied =
-            candidate.on_enqueued(outbox_seq, &mailbox_id, enqueued.boot_id, enqueued.seq);
-
-        let to_persist = candidate.clone();
-        let device = Arc::clone(&self.device);
-        tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-            persist_tracker(
-                &dev,
-                &to_persist,
-                if all_satisfied {
-                    Some(outbox_seq)
-                } else {
-                    None
-                },
-            )
+        let boot_id = enqueued.boot_id;
+        let relay_seq = enqueued.seq;
+        self.mutate_outbox_in_vault(move |tracker| {
+            let all_satisfied = tracker.on_enqueued(outbox_seq, &mailbox_id, boot_id, relay_seq);
+            let retire = if all_satisfied {
+                Some(outbox_seq)
+            } else {
+                None
+            };
+            ((), retire, true)
         })
-        .await
-        .map_err(|e| ClientError::Join(e.to_string()))??;
+        .await?;
 
-        *self.outbox.lock().map_err(|_| ClientError::LockPoisoned)? = candidate;
         Ok(enqueued)
     }
 
@@ -615,32 +710,17 @@ impl ChatTransportDriver {
         outbox_seq: u64,
         mailbox_id: &[u8; 32],
     ) -> Result<bool, ClientError> {
-        let mut candidate = self
-            .outbox
-            .lock()
-            .map_err(|_| ClientError::LockPoisoned)?
-            .clone();
-        let all_satisfied = candidate.confirm_delivered(outbox_seq, mailbox_id);
-
-        let to_persist = candidate.clone();
-        let device = Arc::clone(&self.device);
-        tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-            persist_tracker(
-                &dev,
-                &to_persist,
-                if all_satisfied {
-                    Some(outbox_seq)
-                } else {
-                    None
-                },
-            )
+        let mbox = *mailbox_id;
+        self.mutate_outbox_in_vault(move |tracker| {
+            let all_satisfied = tracker.confirm_delivered(outbox_seq, &mbox);
+            let retire = if all_satisfied {
+                Some(outbox_seq)
+            } else {
+                None
+            };
+            (all_satisfied, retire, true)
         })
         .await
-        .map_err(|e| ClientError::Join(e.to_string()))??;
-
-        *self.outbox.lock().map_err(|_| ClientError::LockPoisoned)? = candidate;
-        Ok(all_satisfied)
     }
 
     /// Transition `InFlight` `Commit`/`Welcome` entries for `mailbox_id` affected by a relay
@@ -651,53 +731,80 @@ impl ChatTransportDriver {
         new_boot_id: [u8; 16],
         oldest_seq: u64,
     ) -> Result<Vec<u64>, ClientError> {
-        let mut candidate = self
-            .outbox
-            .lock()
-            .map_err(|_| ClientError::LockPoisoned)?
-            .clone();
-        let affected = candidate.on_cursor_expired(mailbox_id, new_boot_id, oldest_seq);
-        if !affected.is_empty() {
-            let to_persist = candidate.clone();
-            let device = Arc::clone(&self.device);
-            tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-                let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-                persist_tracker(&dev, &to_persist, None)
-            })
-            .await
-            .map_err(|e| ClientError::Join(e.to_string()))??;
-            *self.outbox.lock().map_err(|_| ClientError::LockPoisoned)? = candidate;
-        }
-        Ok(affected)
+        let mbox = *mailbox_id;
+        self.mutate_outbox_in_vault(move |tracker| {
+            let affected = tracker.on_cursor_expired(&mbox, new_boot_id, oldest_seq);
+            let changed = !affected.is_empty();
+            (affected, None, changed)
+        })
+        .await
     }
 
     /// Reconstruct all `Pending` per-destination dispatches by joining persisted obligations with
     /// the vault's `pending_outbox_frames()`.
     pub async fn resume_outbox(&self) -> Result<Vec<PendingDispatch>, ClientError> {
         let device = Arc::clone(&self.device);
-        let frames: BTreeMap<u64, Vec<u8>> = tokio::task::spawn_blocking(move || {
+        let outbox = Arc::clone(&self.outbox);
+        tokio::task::spawn_blocking(move || -> Result<Vec<PendingDispatch>, ClientError> {
             let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
-            let rows = dev.storage().pending_outbox_frames()?;
-            Ok::<_, ClientError>(rows.into_iter().collect())
+            let tracker = load_tracker(&dev)?;
+            let frames: BTreeMap<u64, Vec<u8>> =
+                dev.storage().pending_outbox_frames()?.into_iter().collect();
+            *outbox.lock().map_err(|_| ClientError::LockPoisoned)? = tracker.clone();
+
+            let mut out = Vec::new();
+            for pending in tracker.pending_destinations() {
+                if let Some(frame_bytes) = frames.get(&pending.outbox_seq) {
+                    out.push(PendingDispatch {
+                        outbox_seq: pending.outbox_seq,
+                        frame_class: pending.frame_class,
+                        frame_id: pending.frame_id,
+                        mailbox_id: pending.mailbox_id,
+                        capability: pending.capability,
+                        frame_bytes: frame_bytes.clone(),
+                    });
+                }
+            }
+            Ok(out)
         })
         .await
-        .map_err(|e| ClientError::Join(e.to_string()))??;
+        .map_err(|e| ClientError::Join(e.to_string()))?
+    }
 
-        let tracker = self.outbox.lock().map_err(|_| ClientError::LockPoisoned)?;
-        let mut out = Vec::new();
-        for pending in tracker.pending_destinations() {
-            if let Some(frame_bytes) = frames.get(&pending.outbox_seq) {
-                out.push(PendingDispatch {
-                    outbox_seq: pending.outbox_seq,
-                    frame_class: pending.frame_class,
-                    frame_id: pending.frame_id,
-                    mailbox_id: pending.mailbox_id,
-                    capability: pending.capability,
-                    frame_bytes: frame_bytes.clone(),
-                });
+    /// Return all durable vault outbox rows that do not yet have any registered route obligation
+    /// in [`OutboxTracker`], enabling recovery after a crash between MLS commit and route
+    /// registration.
+    pub async fn unrouted_outbox_frames(&self) -> Result<Vec<(u64, Vec<u8>)>, ClientError> {
+        let device = Arc::clone(&self.device);
+        tokio::task::spawn_blocking(move || -> Result<Vec<(u64, Vec<u8>)>, ClientError> {
+            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+            let tracker = load_tracker(&dev)?;
+            let rows = dev.storage().pending_outbox_frames()?;
+            Ok(rows
+                .into_iter()
+                .filter(|(seq, _)| tracker.obligation(*seq).is_none())
+                .collect())
+        })
+        .await
+        .map_err(|e| ClientError::Join(e.to_string()))?
+    }
+
+    /// Read the persisted [`RelayCursor`] for `mailbox_id` from the device vault, if any.
+    pub async fn relay_cursor(
+        &self,
+        mailbox_id: [u8; 32],
+    ) -> Result<Option<RelayCursor>, ClientError> {
+        let device = Arc::clone(&self.device);
+        tokio::task::spawn_blocking(move || -> Result<Option<RelayCursor>, ClientError> {
+            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+            let key = relay_cursor_meta_key(&mailbox_id);
+            match dev.storage().get_group_meta(&key)? {
+                Some(bytes) => Ok(Some(from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?)),
+                None => Ok(None),
             }
-        }
-        Ok(out)
+        })
+        .await
+        .map_err(|e| ClientError::Join(e.to_string()))?
     }
 
     /// Process an inbound MLS frame on `spawn_blocking` and forward resulting [`ChatEvent`]s.
@@ -727,17 +834,81 @@ impl ChatTransportDriver {
         Ok(ev)
     }
 
-    /// Durably process a WebSocket-delivered MLS frame and acknowledge `seq` on the relay only
-    /// after the vault commit succeeds.
+    /// Durably process a WebSocket-delivered MLS frame alongside the mailbox [`RelayCursor`] and
+    /// acknowledge `seq` on the relay.
+    ///
+    /// - Already-committed redeliveries `(boot_id, seq <= last_seq)` return
+    ///   [`WsFrameOutcome::AlreadyProcessed`] and acknowledge without reprocessing MLS state.
+    /// - Retryable storage failures return `Err` without advancing the cursor or acknowledging.
+    /// - Permanent MLS/protocol rejections advance the persisted cursor past `seq`, acknowledge on
+    ///   the relay, and return [`WsFrameOutcome::RejectedPermanent`].
     pub async fn process_ws_frame<R: CertifiedRoster + Send + 'static>(
         &self,
         session: &mut WsMailboxSession,
         seq: u64,
         frame_bytes: Vec<u8>,
         roster: R,
-    ) -> Result<ChatEvent, ClientError> {
-        let ev = self.handle_inbound_frame(frame_bytes, roster).await?;
+    ) -> Result<WsFrameOutcome, ClientError> {
+        let device = Arc::clone(&self.device);
+        let group = Arc::clone(&self.group);
+        let mailbox_id = session.mailbox_id();
+        let boot_id = session.boot_id();
+
+        let (outcome, drained) = tokio::task::spawn_blocking(
+            move || -> Result<(WsFrameOutcome, Vec<ChatEvent>), ClientError> {
+                let mut dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+                let mut grp = group.lock().map_err(|_| ClientError::LockPoisoned)?;
+                let cursor_key = relay_cursor_meta_key(&mailbox_id);
+                if let Some(bytes) = dev.storage().get_group_meta(&cursor_key)? {
+                    let existing: RelayCursor = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+                    if existing.boot_id == boot_id && seq <= existing.last_seq {
+                        return Ok((WsFrameOutcome::AlreadyProcessed, Vec::new()));
+                    }
+                }
+
+                let next_cursor = RelayCursor {
+                    boot_id,
+                    last_seq: seq,
+                };
+                let cursor_bytes = to_det_vec(&next_cursor)?;
+                match grp.receive_frame_with_meta(
+                    &mut dev,
+                    &frame_bytes,
+                    &roster,
+                    Some((&cursor_key, cursor_bytes.clone())),
+                ) {
+                    Ok(ev) => {
+                        let drained = grp.drain_events();
+                        Ok((WsFrameOutcome::Processed(Box::new(ev)), drained))
+                    }
+                    Err(HandleError::Storage(e)) => {
+                        Err(ClientError::Handle(HandleError::Storage(e)))
+                    }
+                    Err(perm_err) => {
+                        let tx = dev.storage().begin_tx()?;
+                        dev.storage().put_group_meta(&cursor_key, cursor_bytes)?;
+                        tx.commit()?;
+                        Ok((
+                            WsFrameOutcome::RejectedPermanent {
+                                seq,
+                                reason: perm_err.to_string(),
+                            },
+                            Vec::new(),
+                        ))
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|e| ClientError::Join(e.to_string()))??;
+
+        if let WsFrameOutcome::Processed(ref ev) = outcome {
+            let _ = self.event_tx.send((**ev).clone()).await;
+            for extra in drained {
+                let _ = self.event_tx.send(extra).await;
+            }
+        }
         session.ack(seq).await?;
-        Ok(ev)
+        Ok(outcome)
     }
 }

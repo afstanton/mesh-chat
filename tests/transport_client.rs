@@ -34,7 +34,7 @@ use mesh_chat::limits::{
     MAX_STD_FRAME_BYTES, MAX_WELCOME_FRAME_BYTES,
 };
 use mesh_chat::storage::MasterKey;
-use mesh_chat::transport::client::{ChatTransportDriver, ClientError, RelayClient};
+use mesh_chat::transport::client::{ChatTransportDriver, ClientError, RelayClient, WsFrameOutcome};
 use mesh_chat::transport::protocol::{
     AuthProof, ContactCard, FrameKind, OutboxDeliveryState, OutboxFrameClass, TokenKind,
     WsClientMsg, WsServerMsg, mailbox_id, token_hash, verify_claimed_key_package,
@@ -48,9 +48,9 @@ fn key_from_seed(seed: u8) -> SigningKey {
 #[tokio::test]
 async fn contact_card_atomic_kp_claim_welcome_ticket_and_leaked_card_quota() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let alice_client = RelayClient::new(&relay.origin, &relay.ws_url);
-    let bob_client = RelayClient::new(&relay.origin, &relay.ws_url);
-    let carol_client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let alice_client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let bob_client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let carol_client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
 
     let dir = TempDir::new().unwrap();
     let alice_persona = key_from_seed(1);
@@ -69,25 +69,26 @@ async fn contact_card_atomic_kp_claim_welcome_ticket_and_leaked_card_quota() {
     let now = unix_now();
 
     // 1. ContactCard 768 B boundary check (exact 768 B passes, 769 B rejected).
-    let base_hint = "wss://relay.example.invalid/ws";
+    let base_hint = "wss://relay.example.invalid/ws/";
+    let h_max = format!("{base_hint}{}", "a".repeat(256 - base_hint.len()));
     let mut padded_hint = base_hint.to_string();
     let probe = ContactCard::sign(
         &alice_persona,
         alice_dev_pk,
         "Alice",
-        vec![padded_hint.clone()],
+        vec![h_max.clone(), padded_hint.clone()],
         [0xAA; 16],
         now + 3600,
     )
     .unwrap();
     let base_len = probe.to_bytes().unwrap().len();
-    let exact_pad = MAX_CONTACT_CARD_BYTES - base_len - 1;
+    let exact_pad = MAX_CONTACT_CARD_BYTES - base_len;
     padded_hint.push_str(&"x".repeat(exact_pad));
     let exact_card = ContactCard::sign(
         &alice_persona,
         alice_dev_pk,
         "Alice",
-        vec![padded_hint.clone()],
+        vec![h_max.clone(), padded_hint.clone()],
         [0xAA; 16],
         now + 3600,
     )
@@ -132,7 +133,7 @@ async fn contact_card_atomic_kp_claim_welcome_ticket_and_leaked_card_quota() {
             &alice_persona,
             alice_dev_pk,
             "Alice",
-            vec![padded_hint],
+            vec![h_max, padded_hint],
             [0xAA; 16],
             now + 3600,
         )
@@ -232,7 +233,7 @@ async fn contact_card_atomic_kp_claim_welcome_ticket_and_leaked_card_quota() {
             ..RelayConfig::default()
         })
         .await;
-        let full_c = RelayClient::new(&full_relay.origin, &full_relay.ws_url);
+        let full_c = RelayClient::new_insecure_loopback(&full_relay.origin, &full_relay.ws_url);
         full_c
             .register_token(
                 &alice_dev,
@@ -308,8 +309,8 @@ async fn contact_card_atomic_kp_claim_welcome_ticket_and_leaked_card_quota() {
 #[tokio::test]
 async fn offline_buffering_frame_id_dedup_and_500_frame_paced_catchup() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let alice_client = RelayClient::new(&relay.origin, &relay.ws_url);
-    let bob_client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let alice_client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let bob_client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let bob_dev = key_from_seed(10);
     let bob_mbox = mailbox_id(&bob_dev.verifying_key().to_bytes());
     let post_token = [0x55u8; 16];
@@ -364,7 +365,7 @@ async fn offline_buffering_frame_id_dedup_and_500_frame_paced_catchup() {
         let origin = relay.origin.clone();
         let ws_url = relay.ws_url.clone();
         async move {
-            let c = RelayClient::new(origin, ws_url);
+            let c = RelayClient::new_insecure_loopback(origin, ws_url);
             for i in 501..=520u64 {
                 let payload = format!("live-{i}").into_bytes();
                 let fid: [u8; 32] = Sha256::digest(&payload).into();
@@ -428,8 +429,8 @@ async fn reconnect_relay_restart_cursor_expired_and_slow_consumer() {
         ..RelayConfig::default()
     };
     let relay = spawn_relay(cfg).await;
-    let alice = RelayClient::new(&relay.origin, &relay.ws_url);
-    let bob = RelayClient::new(&relay.origin, &relay.ws_url);
+    let alice = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let bob = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let bob_dev = key_from_seed(20);
     let bob_mbox = mailbox_id(&bob_dev.verifying_key().to_bytes());
     let post_token = [0x66u8; 16];
@@ -530,7 +531,7 @@ async fn reconnect_relay_restart_cursor_expired_and_slow_consumer() {
     let old_boot_id = relay.boot_id;
     drop(relay);
     let relay2 = spawn_relay(RelayConfig::default()).await;
-    let bob2 = RelayClient::new(&relay2.origin, &relay2.ws_url);
+    let bob2 = RelayClient::new_insecure_loopback(&relay2.origin, &relay2.ws_url);
     let (_ws_after_restart, sub_after_restart) = bob2
         .connect_ws(&bob_dev, 10, Some(old_boot_id))
         .await
@@ -546,7 +547,7 @@ async fn reconnect_relay_restart_cursor_expired_and_slow_consumer() {
         ..RelayConfig::default()
     })
     .await;
-    let ttl_c = RelayClient::new(&ttl_relay.origin, &ttl_relay.ws_url);
+    let ttl_c = RelayClient::new_insecure_loopback(&ttl_relay.origin, &ttl_relay.ws_url);
     let (ws_t, _) = ttl_c.connect_ws(&bob_dev, 0, None).await.unwrap();
     drop(ws_t);
     ttl_c
@@ -586,7 +587,7 @@ async fn auth_replay_impersonation_quota_and_pre_alloc_rejection() {
         ..RelayConfig::default()
     };
     let relay = spawn_relay(cfg).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let dev_a = key_from_seed(30);
     let dev_b = key_from_seed(31);
     let dev_c = key_from_seed(32);
@@ -734,7 +735,7 @@ async fn auth_replay_impersonation_quota_and_pre_alloc_rejection() {
     // unauthenticated PUT /blobs rejected (401); since_seq = u64::MAX does not panic.
     {
         let w_relay = spawn_relay(RelayConfig::default()).await;
-        let wc = RelayClient::new(&w_relay.origin, &w_relay.ws_url);
+        let wc = RelayClient::new_insecure_loopback(&w_relay.origin, &w_relay.ws_url);
         let wd = key_from_seed(39);
         let w_mbox = mailbox_id(&wd.verifying_key().to_bytes());
         let kt = [0x12u8; 16];
@@ -806,7 +807,7 @@ async fn auth_replay_impersonation_quota_and_pre_alloc_rejection() {
 #[tokio::test]
 async fn bao_verified_blob_upload_proxy_interrupted_range_fetch_and_bounds() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let dev = key_from_seed(40);
 
     let mut rng = StdRng::seed_from_u64(0x75);
@@ -873,7 +874,7 @@ async fn bao_verified_blob_upload_proxy_interrupted_range_fetch_and_bounds() {
     });
 
     let proxy_origin = format!("http://{proxy_addr}");
-    let proxied_client = RelayClient::new(&proxy_origin, &relay.ws_url);
+    let proxied_client = RelayClient::new_insecure_loopback(&proxy_origin, &relay.ws_url);
     assert!(
         proxied_client
             .get_blob_range(&blob_hash, 0, 16)
@@ -909,7 +910,7 @@ async fn bao_verified_blob_upload_proxy_interrupted_range_fetch_and_bounds() {
 #[tokio::test]
 async fn driver_spawn_blocking_event_stream_and_isolation() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
 
     let dir = TempDir::new().unwrap();
     let alice_key = key_from_seed(51);
@@ -1025,6 +1026,15 @@ async fn driver_spawn_blocking_event_stream_and_isolation() {
     // 2. Dispatch Commit: remains InFlight in OutboxTracker and in vault outbox until confirmed,
     // and transitions back to Pending on relay boot_id change.
     let commit_id: [u8; 32] = Sha256::digest(&commit_frame).into();
+    alice_driver
+        .register_outbox_obligation(
+            *commit_seq,
+            OutboxFrameClass::Commit,
+            commit_id,
+            vec![(bob_mbox, post_token.to_vec())],
+        )
+        .await
+        .unwrap();
     let enq_commit = alice_driver
         .dispatch_frame(
             bob_mbox,
@@ -1100,7 +1110,7 @@ async fn driver_spawn_blocking_event_stream_and_isolation() {
 #[tokio::test]
 async fn multi_destination_outbox_persistence_and_restart_recovery() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("alice-multi-dest.redb");
     let master = MasterKey([0x61u8; 32]);
@@ -1244,7 +1254,7 @@ async fn multi_destination_outbox_persistence_and_restart_recovery() {
 #[tokio::test]
 async fn same_boot_cursor_expired_requeues_only_expired_entries() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let dir = TempDir::new().unwrap();
 
     let alice_key = key_from_seed(71);
@@ -1289,26 +1299,32 @@ async fn same_boot_cursor_expired_requeues_only_expired_entries() {
 
     let f1 = b"commit-1".to_vec();
     let f2 = b"commit-2".to_vec();
-    let e1 = driver
-        .dispatch_frame(
-            bob_mbox,
+    let f1_id: [u8; 32] = Sha256::digest(&f1).into();
+    let f2_id: [u8; 32] = Sha256::digest(&f2).into();
+    driver
+        .register_outbox_obligation(
             10,
             OutboxFrameClass::Commit,
-            Sha256::digest(&f1).into(),
-            &tok,
-            f1,
+            f1_id,
+            vec![(bob_mbox, tok.to_vec())],
         )
         .await
         .unwrap();
-    let e2 = driver
-        .dispatch_frame(
-            bob_mbox,
+    driver
+        .register_outbox_obligation(
             11,
             OutboxFrameClass::Commit,
-            Sha256::digest(&f2).into(),
-            &tok,
-            f2,
+            f2_id,
+            vec![(bob_mbox, tok.to_vec())],
         )
+        .await
+        .unwrap();
+    let e1 = driver
+        .dispatch_frame(bob_mbox, 10, OutboxFrameClass::Commit, f1_id, &tok, f1)
+        .await
+        .unwrap();
+    let e2 = driver
+        .dispatch_frame(bob_mbox, 11, OutboxFrameClass::Commit, f2_id, &tok, f2)
         .await
         .unwrap();
     assert_eq!(e1.boot_id, e2.boot_id);
@@ -1363,7 +1379,7 @@ async fn streaming_http_response_ceiling_rejects_oversized_chunked_body() {
     });
 
     let origin = format!("http://{addr}");
-    let client = RelayClient::new(&origin, format!("ws://{addr}/ws"));
+    let client = RelayClient::new_insecure_loopback(&origin, format!("ws://{addr}/ws"));
     let err = client
         .get_blob_range(&[0xAAu8; 32], 0, 1)
         .await
@@ -1380,7 +1396,7 @@ async fn streaming_http_response_ceiling_rejects_oversized_chunked_body() {
 #[tokio::test]
 async fn process_ws_frame_persists_before_acking_and_skips_ack_on_invalid_frame() {
     let relay = spawn_relay(RelayConfig::default()).await;
-    let client = RelayClient::new(&relay.origin, &relay.ws_url);
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
     let dir = TempDir::new().unwrap();
 
     let alice_key = key_from_seed(81);
@@ -1477,27 +1493,36 @@ async fn process_ws_frame_persists_before_acking_and_skips_ack_on_invalid_frame(
         other => panic!("unexpected: {other:?}"),
     };
     assert_eq!(s1, 1);
-    assert!(
-        driver
-            .process_ws_frame(&mut session, s1, b1, roster.clone())
-            .await
-            .is_err()
-    );
+    let r1 = driver
+        .process_ws_frame(&mut session, s1, b1, roster.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        r1,
+        WsFrameOutcome::RejectedPermanent { seq: 1, .. }
+    ));
 
-    let (s2, b2) = match session.next_msg().await.unwrap().unwrap() {
-        WsServerMsg::Frame {
-            seq, frame_bytes, ..
-        } => (seq, frame_bytes),
-        other => panic!("unexpected: {other:?}"),
-    };
+    // Frame 2 was already queued ahead of Acked(1); read until we have both Frame(2) and Acked(1).
+    let mut s2_frame = None;
+    let mut saw_ack_1 = false;
+    while s2_frame.is_none() || !saw_ack_1 {
+        match session.next_msg().await.unwrap().unwrap() {
+            WsServerMsg::Frame {
+                seq, frame_bytes, ..
+            } => s2_frame = Some((seq, frame_bytes)),
+            WsServerMsg::Acked { up_to_seq: 1 } => saw_ack_1 = true,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    let (s2, b2) = s2_frame.unwrap();
     assert_eq!(s2, 2);
-    let ev = driver
+    let outcome2 = driver
         .process_ws_frame(&mut session, s2, b2, roster)
         .await
         .unwrap();
     assert!(matches!(
-        ev,
-        ChatEvent::ChatMessageReceived(e) if e.msg_id == env.msg_id
+        outcome2,
+        WsFrameOutcome::Processed(ev) if matches!(&*ev, ChatEvent::ChatMessageReceived(e) if e.msg_id == env.msg_id)
     ));
     assert!(event_rx.recv().await.is_some());
     assert!(matches!(
@@ -1574,4 +1599,374 @@ async fn tls_https_and_wss_loopback_end_to_end() {
         session.next_msg().await.unwrap(),
         Some(WsServerMsg::Acked { up_to_seq: 1 })
     ));
+}
+
+#[tokio::test]
+async fn concurrent_outbox_tracker_updates_never_lose_obligations() {
+    let relay = spawn_relay(RelayConfig::default()).await;
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let dir = TempDir::new().unwrap();
+
+    let alice_key = key_from_seed(141);
+    let bob_key = key_from_seed(142);
+    let carol_key = key_from_seed(143);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+        carol_key.verifying_key().to_bytes(),
+    ]);
+    let bob_mbox = mailbox_id(&bob_key.verifying_key().to_bytes());
+    let carol_mbox = mailbox_id(&carol_key.verifying_key().to_bytes());
+    let tok_b = [0x11u8; 16];
+    let tok_c = [0x22u8; 16];
+    for (k, tok) in [(&bob_key, tok_b), (&carol_key, tok_c)] {
+        let (ws, _) = client.connect_ws(k, 0, None).await.unwrap();
+        drop(ws);
+        client
+            .register_token(
+                k,
+                token_hash(&tok),
+                TokenKind::GroupPost {
+                    label_hash: [0x11; 32],
+                    expires_at: unix_now() + 3600,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let alice_dev = ChatDevice::open_or_create(
+        dir.path().join("concurrent.redb"),
+        &MasterKey([0x41u8; 32]),
+        None,
+        &alice_key,
+        1,
+    )
+    .unwrap();
+    let mut alice_grp =
+        ChatGroupHandle::create_group(&alice_dev, b"grp-concurrent", true, &roster).unwrap();
+    let (_, msg_frame) = alice_grp
+        .send_chat(&alice_dev, "concurrent msg", vec![])
+        .unwrap();
+    let msg_seq = alice_dev
+        .storage()
+        .pending_outbox_frames()
+        .unwrap()
+        .into_iter()
+        .find(|(_, f)| f == &msg_frame)
+        .map(|(s, _)| s)
+        .unwrap();
+    let msg_id: [u8; 32] = Sha256::digest(&msg_frame).into();
+
+    let alice_arc_dev = Arc::new(Mutex::new(alice_dev));
+    let (driver, _) = ChatTransportDriver::new(
+        client.clone(),
+        Arc::clone(&alice_arc_dev),
+        Arc::new(Mutex::new(alice_grp)),
+        8,
+    )
+    .unwrap();
+
+    // Register multi-destination obligation on msg_seq, then concurrently dispatch Bob + register
+    // another obligation 999 -> neither update may be overwritten.
+    driver
+        .register_outbox_obligation(
+            msg_seq,
+            OutboxFrameClass::PrivateMessage,
+            msg_id,
+            vec![(bob_mbox, tok_b.to_vec()), (carol_mbox, tok_c.to_vec())],
+        )
+        .await
+        .unwrap();
+
+    let extra_id: [u8; 32] = Sha256::digest(b"extra-999").into();
+    let (r_bob, r_reg) = tokio::join!(
+        driver.dispatch_frame(
+            bob_mbox,
+            msg_seq,
+            OutboxFrameClass::PrivateMessage,
+            msg_id,
+            &tok_b,
+            msg_frame.clone(),
+        ),
+        driver.register_outbox_obligation(
+            999,
+            OutboxFrameClass::Commit,
+            extra_id,
+            vec![(bob_mbox, tok_b.to_vec())],
+        )
+    );
+    r_bob.unwrap();
+    r_reg.unwrap();
+
+    {
+        let guard = driver.outbox().lock().unwrap();
+        assert_eq!(guard.state_of(msg_seq, &bob_mbox), None);
+        assert_eq!(
+            guard.state_of(msg_seq, &carol_mbox),
+            Some(OutboxDeliveryState::Pending)
+        );
+        assert_eq!(
+            guard.state_of(999, &bob_mbox),
+            Some(OutboxDeliveryState::Pending)
+        );
+    }
+
+    // Concurrently dispatch Carol on msg_seq -> msg_seq retires, while 999 remains untouched.
+    driver
+        .dispatch_frame(
+            carol_mbox,
+            msg_seq,
+            OutboxFrameClass::PrivateMessage,
+            msg_id,
+            &tok_c,
+            msg_frame,
+        )
+        .await
+        .unwrap();
+    assert!(
+        driver
+            .outbox()
+            .lock()
+            .unwrap()
+            .obligation(msg_seq)
+            .is_none()
+    );
+    assert_eq!(
+        driver.outbox().lock().unwrap().state_of(999, &bob_mbox),
+        Some(OutboxDeliveryState::Pending)
+    );
+}
+
+#[tokio::test]
+async fn unrouted_outbox_frames_recovery_and_unregistered_commit_rejection() {
+    let relay = spawn_relay(RelayConfig::default()).await;
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("unrouted.redb");
+    let master = MasterKey([0x45u8; 32]);
+
+    let alice_key = key_from_seed(145);
+    let bob_key = key_from_seed(146);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+    ]);
+    let bob_mbox = mailbox_id(&bob_key.verifying_key().to_bytes());
+
+    let alice_dev = ChatDevice::open_or_create(&db_path, &master, None, &alice_key, 1).unwrap();
+    let mut alice_grp =
+        ChatGroupHandle::create_group(&alice_dev, b"grp-unrouted", true, &roster).unwrap();
+    let (_, msg_frame) = alice_grp
+        .send_chat(&alice_dev, "crashed before route reg", vec![])
+        .unwrap();
+    let msg_seq = alice_dev
+        .storage()
+        .pending_outbox_frames()
+        .unwrap()
+        .into_iter()
+        .find(|(_, f)| f == &msg_frame)
+        .map(|(s, _)| s)
+        .unwrap();
+    drop(alice_grp);
+    drop(alice_dev);
+
+    // Reopen after simulated crash before register_outbox_obligation.
+    let reopened_dev = ChatDevice::open_or_create(&db_path, &master, None, &alice_key, 1).unwrap();
+    let reopened_grp = ChatGroupHandle::load_from_storage(&reopened_dev, b"grp-unrouted", true)
+        .unwrap()
+        .unwrap();
+    let (driver, _) = ChatTransportDriver::new(
+        client,
+        Arc::new(Mutex::new(reopened_dev)),
+        Arc::new(Mutex::new(reopened_grp)),
+        8,
+    )
+    .unwrap();
+
+    let unrouted = driver.unrouted_outbox_frames().await.unwrap();
+    assert!(
+        unrouted
+            .iter()
+            .any(|(s, f)| *s == msg_seq && f == &msg_frame)
+    );
+
+    // Attempting to dispatch an unregistered Commit fails closed before hitting the relay.
+    let err = driver
+        .dispatch_frame(
+            bob_mbox,
+            msg_seq,
+            OutboxFrameClass::Commit,
+            Sha256::digest(&msg_frame).into(),
+            b"tok",
+            msg_frame,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::UnregisteredObligation(s) if s == msg_seq));
+}
+
+#[tokio::test]
+async fn process_ws_frame_idempotent_redelivery_and_persisted_relay_cursor() {
+    let relay = spawn_relay(RelayConfig::default()).await;
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let dir = TempDir::new().unwrap();
+    let bob_db = dir.path().join("bob-cursor.redb");
+    let bob_master = MasterKey([0x55u8; 32]);
+
+    let alice_key = key_from_seed(151);
+    let bob_key = key_from_seed(152);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+    ]);
+
+    let alice_dev = ChatDevice::open_or_create(
+        dir.path().join("alice-cursor.redb"),
+        &MasterKey([0x54u8; 32]),
+        None,
+        &alice_key,
+        1,
+    )
+    .unwrap();
+    let bob_dev = ChatDevice::open_or_create(&bob_db, &bob_master, None, &bob_key, 1).unwrap();
+
+    let group_id = b"grp-cursor";
+    let mut alice_grp = ChatGroupHandle::create_group(&alice_dev, group_id, true, &roster).unwrap();
+    let bob_kp = bob_dev.create_key_package().unwrap();
+    let (_, welcome_frame) = alice_grp
+        .add_leaves(&alice_dev, &[&bob_kp], &roster)
+        .unwrap();
+    let bob_grp =
+        ChatGroupHandle::join_from_welcome(&bob_dev, &welcome_frame, Some(group_id), true, &roster)
+            .unwrap();
+    let (env, msg_frame) = alice_grp
+        .send_chat(&alice_dev, "idempotent delivery", vec![])
+        .unwrap();
+
+    let bob_tkey = key_from_seed(153);
+    let bob_mbox = mailbox_id(&bob_tkey.verifying_key().to_bytes());
+    let tok = [0xE1u8; 16];
+    let (mut session, _) = client.connect_ws(&bob_tkey, 0, None).await.unwrap();
+    client
+        .register_token(
+            &bob_tkey,
+            token_hash(&tok),
+            TokenKind::GroupPost {
+                label_hash: [0x11; 32],
+                expires_at: unix_now() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .post_frame(
+            bob_mbox,
+            Sha256::digest(&msg_frame).into(),
+            FrameKind::Standard,
+            &tok,
+            msg_frame.clone(),
+        )
+        .await
+        .unwrap();
+
+    let (driver, _) = ChatTransportDriver::new(
+        client.clone(),
+        Arc::new(Mutex::new(bob_dev)),
+        Arc::new(Mutex::new(bob_grp)),
+        8,
+    )
+    .unwrap();
+
+    let (seq, fb) = match session.next_msg().await.unwrap().unwrap() {
+        WsServerMsg::Frame {
+            seq, frame_bytes, ..
+        } => (seq, frame_bytes),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(seq, 1);
+
+    let first = driver
+        .process_ws_frame(&mut session, seq, fb.clone(), roster.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        first,
+        WsFrameOutcome::Processed(ev) if matches!(&*ev, ChatEvent::ChatMessageReceived(e) if e.msg_id == env.msg_id)
+    ));
+    assert!(matches!(
+        session.next_msg().await.unwrap(),
+        Some(WsServerMsg::Acked { up_to_seq: 1 })
+    ));
+
+    // Simulate crash/lost Ack and redelivery of the exact same (boot_id, seq, frame_bytes):
+    // must return AlreadyProcessed without MLS ratchet failure and re-ack cleanly.
+    let redelivered = driver
+        .process_ws_frame(&mut session, seq, fb, roster)
+        .await
+        .unwrap();
+    assert!(matches!(redelivered, WsFrameOutcome::AlreadyProcessed));
+    assert!(matches!(
+        session.next_msg().await.unwrap(),
+        Some(WsServerMsg::Acked { up_to_seq: 1 })
+    ));
+
+    // Verify RelayCursor survives vault restart.
+    drop(driver);
+    let reopened_dev = ChatDevice::open_or_create(&bob_db, &bob_master, None, &bob_key, 1).unwrap();
+    let reopened_grp = ChatGroupHandle::load_from_storage(&reopened_dev, group_id, true)
+        .unwrap()
+        .unwrap();
+    let (reopened_driver, _) = ChatTransportDriver::new(
+        client,
+        Arc::new(Mutex::new(reopened_dev)),
+        Arc::new(Mutex::new(reopened_grp)),
+        8,
+    )
+    .unwrap();
+    let cursor = reopened_driver
+        .relay_cursor(bob_mbox)
+        .await
+        .unwrap()
+        .expect("cursor persisted");
+    assert_eq!(cursor.boot_id, relay.boot_id);
+    assert_eq!(cursor.last_seq, 1);
+}
+
+#[test]
+fn relay_client_rejects_plaintext_and_contact_card_validates_hints() {
+    let err = RelayClient::new("http://127.0.0.1:8080", "wss://127.0.0.1:8080/ws")
+        .err()
+        .expect("plaintext origin must be rejected");
+    assert!(matches!(err, ClientError::InsecureEndpoint(_)));
+
+    let err_ws = RelayClient::new("https://127.0.0.1:8080", "ws://127.0.0.1:8080/ws")
+        .err()
+        .expect("plaintext ws_url must be rejected");
+    assert!(matches!(err_ws, ClientError::InsecureEndpoint(_)));
+
+    let persona = key_from_seed(160);
+    let dev_pk = key_from_seed(161).verifying_key().to_bytes();
+    assert!(
+        ContactCard::sign(
+            &persona,
+            dev_pk,
+            "Alice",
+            vec!["http://insecure.example/ws".to_string()],
+            [1u8; 16],
+            2_000_000_000,
+        )
+        .is_err()
+    );
+    assert!(
+        ContactCard::sign(
+            &persona,
+            dev_pk,
+            "Alice",
+            vec!["wss://bad host/ws".to_string()],
+            [1u8; 16],
+            2_000_000_000,
+        )
+        .is_err()
+    );
 }

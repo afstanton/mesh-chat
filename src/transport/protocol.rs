@@ -59,6 +59,9 @@ pub enum ProtocolError {
     /// Relay hints count was empty or exceeded [`MAX_RELAY_HINTS`].
     #[error("relay_hints count {0} must be 1..={MAX_RELAY_HINTS}")]
     InvalidRelayHints(usize),
+    /// A relay hint URL failed scheme or syntax validation.
+    #[error("invalid relay hint: {0}")]
+    InvalidRelayHint(String),
     /// Signed [`ContactCard`] has expired.
     #[error("expired")]
     Expired,
@@ -239,6 +242,32 @@ pub struct ContactCard {
     pub signature: [u8; 64],
 }
 
+const MAX_RELAY_HINT_BYTES: usize = 256;
+
+fn validate_relay_hints(hints: &[String]) -> Result<(), ProtocolError> {
+    if hints.is_empty() || hints.len() > MAX_RELAY_HINTS {
+        return Err(ProtocolError::InvalidRelayHints(hints.len()));
+    }
+    for hint in hints {
+        if hint.is_empty() || hint.len() > MAX_RELAY_HINT_BYTES {
+            return Err(ProtocolError::InvalidRelayHint(
+                "hint length must be 1..=256 bytes".into(),
+            ));
+        }
+        if !(hint.starts_with("wss://") || hint.starts_with("https://")) {
+            return Err(ProtocolError::InvalidRelayHint(
+                "relay hint must use https:// or wss://".into(),
+            ));
+        }
+        if hint.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ProtocolError::InvalidRelayHint(
+                "relay hint must not contain whitespace or control characters".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl ContactCard {
     #[allow(clippy::too_many_arguments)]
     fn signing_bytes(
@@ -278,9 +307,7 @@ impl ContactCard {
         if display_hint.len() > MAX_DISPLAY_HINT_BYTES {
             return Err(ProtocolError::DisplayHintTooLong(display_hint.len()));
         }
-        if relay_hints.is_empty() || relay_hints.len() > MAX_RELAY_HINTS {
-            return Err(ProtocolError::InvalidRelayHints(relay_hints.len()));
-        }
+        validate_relay_hints(&relay_hints)?;
         let persona_pk = persona_key.verifying_key().to_bytes();
         let msg = Self::signing_bytes(
             &persona_pk,
@@ -313,9 +340,7 @@ impl ContactCard {
         if self.display_hint.len() > MAX_DISPLAY_HINT_BYTES {
             return Err(ProtocolError::DisplayHintTooLong(self.display_hint.len()));
         }
-        if self.relay_hints.is_empty() || self.relay_hints.len() > MAX_RELAY_HINTS {
-            return Err(ProtocolError::InvalidRelayHints(self.relay_hints.len()));
-        }
+        validate_relay_hints(&self.relay_hints)?;
         if now > self.expires_at {
             return Err(ProtocolError::Expired);
         }
@@ -474,6 +499,28 @@ pub enum FrameKind {
 
 /// Storage metadata key under which serialized [`OutboxTracker`] obligations are persisted.
 pub const OUTBOX_ROUTES_META_KEY: &[u8] = b"mesh/chat/outbox-routes/v1";
+
+/// Storage metadata key prefix under which per-mailbox [`RelayCursor`] state is persisted.
+pub const RELAY_CURSOR_META_PREFIX: &[u8] = b"mesh/chat/relay-cursor/v1/";
+
+/// Build the vault metadata key for storing a mailbox's [`RelayCursor`].
+pub fn relay_cursor_meta_key(mailbox_id: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(RELAY_CURSOR_META_PREFIX.len() + 32);
+    key.extend_from_slice(RELAY_CURSOR_META_PREFIX);
+    key.extend_from_slice(mailbox_id);
+    key
+}
+
+/// Persisted contiguous relay mailbox cursor (`boot_id`, `last_seq`) committed atomically with
+/// inbound MLS frame processing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCursor {
+    /// Relay boot identifier for `last_seq`.
+    #[serde(with = "serde_bytes")]
+    pub boot_id: [u8; 16],
+    /// Highest contiguous sequence number durably processed/retired for this mailbox.
+    pub last_seq: u64,
+}
 
 /// Outbox frame delivery classification for persist-before-send cleanup rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
