@@ -28,7 +28,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use mesh_chat::auth::{RevocationRegistry, StaticRoster};
-use mesh_chat::handle::{ChatDevice, ChatEvent, ChatGroupHandle};
+use mesh_chat::handle::{ChatDevice, ChatEvent, ChatGroupHandle, HandleError};
 use mesh_chat::limits::{
     CIPHERTEXT_CHUNK_BYTES, MAX_CONTACT_CARD_BYTES, MAX_RANGE_CHUNKS, MAX_RANGE_RESPONSE_BYTES,
     MAX_STD_FRAME_BYTES, MAX_WELCOME_FRAME_BYTES,
@@ -1968,5 +1968,209 @@ fn relay_client_rejects_plaintext_and_contact_card_validates_hints() {
             2_000_000_000,
         )
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn process_ws_frame_rejects_sequence_gap_and_defers_future_epoch() {
+    let relay = spawn_relay(RelayConfig::default()).await;
+    let client = RelayClient::new_insecure_loopback(&relay.origin, &relay.ws_url);
+    let dir = TempDir::new().unwrap();
+
+    let alice_key = key_from_seed(171);
+    let bob_key = key_from_seed(172);
+    let carol_key = key_from_seed(173);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+        carol_key.verifying_key().to_bytes(),
+    ]);
+
+    let alice_dev = ChatDevice::open_or_create(
+        dir.path().join("alice-gap.redb"),
+        &MasterKey([0x71u8; 32]),
+        None,
+        &alice_key,
+        1,
+    )
+    .unwrap();
+    let bob_dev = ChatDevice::open_or_create(
+        dir.path().join("bob-gap.redb"),
+        &MasterKey([0x72u8; 32]),
+        None,
+        &bob_key,
+        1,
+    )
+    .unwrap();
+    let carol_dev = ChatDevice::open_or_create(
+        dir.path().join("carol-gap.redb"),
+        &MasterKey([0x73u8; 32]),
+        None,
+        &carol_key,
+        1,
+    )
+    .unwrap();
+
+    let group_id = b"grp-gap-epoch";
+    let mut alice_grp =
+        ChatGroupHandle::create_group(&alice_dev, group_id, false, &roster).unwrap();
+    let bob_kp = bob_dev.create_key_package().unwrap();
+    let (_, w_bob) = alice_grp
+        .add_leaves(&alice_dev, &[&bob_kp], &roster)
+        .unwrap();
+    let bob_grp =
+        ChatGroupHandle::join_from_welcome(&bob_dev, &w_bob, Some(group_id), false, &roster)
+            .unwrap();
+
+    // Epoch 1 message, then Commit advancing to epoch 2, then epoch 2 message.
+    let (e1, f1) = alice_grp
+        .send_chat(&alice_dev, "epoch-1 msg", vec![])
+        .unwrap();
+    let carol_kp = carol_dev.create_key_package().unwrap();
+    let (commit_2, _) = alice_grp
+        .add_leaves(&alice_dev, &[&carol_kp], &roster)
+        .unwrap();
+    let (e2, f2) = alice_grp
+        .send_chat(&alice_dev, "epoch-2 msg", vec![e1.msg_id])
+        .unwrap();
+
+    let bob_tkey = key_from_seed(174);
+    let bob_mbox = mailbox_id(&bob_tkey.verifying_key().to_bytes());
+    let tok = [0xF1u8; 16];
+    let (mut session, _) = client.connect_ws(&bob_tkey, 0, None).await.unwrap();
+    client
+        .register_token(
+            &bob_tkey,
+            token_hash(&tok),
+            TokenKind::GroupPost {
+                label_hash: [0x11; 32],
+                expires_at: unix_now() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Post seq 1 (f1), seq 2 (f2 from future epoch 2, before commit_2!), and seq 3 (commit_2).
+    for frame in [&f1, &f2, &commit_2] {
+        client
+            .post_frame(
+                bob_mbox,
+                Sha256::digest(frame).into(),
+                FrameKind::Standard,
+                &tok,
+                frame.clone(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let (driver, _) = ChatTransportDriver::new(
+        client,
+        Arc::new(Mutex::new(bob_dev)),
+        Arc::new(Mutex::new(bob_grp)),
+        8,
+    )
+    .unwrap();
+
+    // Receive all 3 frames from WS.
+    let mut frames = Vec::new();
+    while frames.len() < 3 {
+        match session.next_msg().await.unwrap().unwrap() {
+            WsServerMsg::Frame {
+                seq, frame_bytes, ..
+            } => frames.push((seq, frame_bytes)),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    // 1. Out-of-order seq 2 before seq 1 must fail with SequenceGap without advancing cursor.
+    let gap_err = driver
+        .process_ws_frame(
+            &mut session,
+            frames[1].0,
+            frames[1].1.clone(),
+            roster.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        gap_err,
+        ClientError::SequenceGap {
+            expected: 1,
+            got: 2
+        }
+    ));
+    assert_eq!(driver.relay_cursor(bob_mbox).await.unwrap(), None);
+
+    // 2. Process seq 1 cleanly -> cursor advances to 1.
+    let o1 = driver
+        .process_ws_frame(
+            &mut session,
+            frames[0].0,
+            frames[0].1.clone(),
+            roster.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(o1, WsFrameOutcome::Processed(_)));
+    assert_eq!(
+        driver
+            .relay_cursor(bob_mbox)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        1
+    );
+
+    // 3. Process seq 2 (epoch 2 message before epoch 2 commit) -> must fail as retryable
+    // FutureEpoch WITHOUT advancing cursor past 1 or acknowledging seq 2.
+    let fe_err = driver
+        .process_ws_frame(
+            &mut session,
+            frames[1].0,
+            frames[1].1.clone(),
+            roster.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        fe_err,
+        ClientError::Handle(HandleError::FutureEpoch {
+            current_epoch: 1,
+            msg_epoch: 2
+        })
+    ));
+    assert_eq!(
+        driver
+            .relay_cursor(bob_mbox)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        1
+    );
+
+    // Verify if commit_2 is applied directly (or via handle), f2 succeeds afterwards.
+    driver
+        .handle_inbound_frame(commit_2, roster.clone())
+        .await
+        .unwrap();
+    let o2 = driver
+        .process_ws_frame(&mut session, frames[1].0, frames[1].1.clone(), roster)
+        .await
+        .unwrap();
+    assert!(matches!(
+        o2,
+        WsFrameOutcome::Processed(ev) if matches!(&*ev, ChatEvent::ChatMessageReceived(e) if e.msg_id == e2.msg_id)
+    ));
+    assert_eq!(
+        driver
+            .relay_cursor(bob_mbox)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        2
     );
 }

@@ -70,6 +70,14 @@ pub enum ClientError {
     /// `Commit` or `Welcome` dispatch attempted without a prior registered destination obligation.
     #[error("outbox sequence {0} has no registered obligation for target mailbox")]
     UnregisteredObligation(u64),
+    /// Inbound mailbox frame arrived out of sequence order across an unacknowledged gap.
+    #[error("mailbox sequence gap: expected {expected}, got {got}")]
+    SequenceGap {
+        /// Next contiguous expected sequence number.
+        expected: u64,
+        /// Sequence number carried by the inbound frame.
+        got: u64,
+    },
     /// Relay HTTP response exceeded the endpoint ceiling.
     #[error("relay response exceeded {max} bytes")]
     ResponseTooLarge {
@@ -406,6 +414,13 @@ impl RelayClient {
                 WsServerMsg::Authenticated { mailbox_id } => mailbox_id,
                 other => return Err(ClientError::Unexpected(format!("{other:?}"))),
             };
+            let expected_mbox =
+                crate::transport::protocol::mailbox_id(&device_key.verifying_key().to_bytes());
+            if mailbox_id != expected_mbox {
+                return Err(ClientError::Unexpected(
+                    "authenticated mailbox_id mismatch".to_string(),
+                ));
+            }
 
             ws.send(Message::Binary(
                 WsClientMsg::Subscribe {
@@ -417,16 +432,21 @@ impl RelayClient {
             ))
             .await?;
             let sub_resp = read_ws_server_msg(&mut ws).await?;
-            let boot_id = match &sub_resp {
-                WsServerMsg::Subscribed { boot_id, .. }
-                | WsServerMsg::CursorExpired { boot_id, .. } => *boot_id,
-                _ => chal_boot_id,
+            let (boot_id, expected_next_seq) = match &sub_resp {
+                WsServerMsg::Subscribed { boot_id, .. } => (*boot_id, since_seq.saturating_add(1)),
+                WsServerMsg::CursorExpired {
+                    boot_id,
+                    oldest_seq,
+                    ..
+                } => (*boot_id, (*oldest_seq).max(1)),
+                _ => (chal_boot_id, 1),
             };
             Ok((
                 WsMailboxSession {
                     ws,
                     mailbox_id,
                     boot_id,
+                    expected_next_seq,
                 },
                 sub_resp,
             ))
@@ -446,6 +466,7 @@ pub struct WsMailboxSession {
     pub ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     mailbox_id: [u8; 32],
     boot_id: [u8; 16],
+    expected_next_seq: u64,
 }
 
 impl WsMailboxSession {
@@ -457,6 +478,11 @@ impl WsMailboxSession {
     /// Relay boot identifier reported for this session.
     pub fn boot_id(&self) -> [u8; 16] {
         self.boot_id
+    }
+
+    /// Next contiguous mailbox sequence number expected on this session.
+    pub fn expected_next_seq(&self) -> u64 {
+        self.expected_next_seq
     }
 
     /// Read the next binary [`WsServerMsg`] from the relay, returning `None` on close.
@@ -482,6 +508,7 @@ impl WsMailboxSession {
         )
         .await
         .map_err(|_| ClientError::Timeout)??;
+        self.expected_next_seq = self.expected_next_seq.max(up_to_seq.saturating_add(1));
         Ok(())
     }
 }
@@ -807,6 +834,32 @@ impl ChatTransportDriver {
         .map_err(|e| ClientError::Join(e.to_string()))?
     }
 
+    /// Explicitly advance the persisted [`RelayCursor`] after a relay `CursorExpired`
+    /// notification so contiguous sequence checks resume cleanly from `oldest_seq`.
+    pub async fn advance_cursor_for_expiry(
+        &self,
+        mailbox_id: [u8; 32],
+        boot_id: [u8; 16],
+        oldest_seq: u64,
+    ) -> Result<(), ClientError> {
+        let device = Arc::clone(&self.device);
+        tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
+            let dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+            let cursor_key = relay_cursor_meta_key(&mailbox_id);
+            let next_cursor = RelayCursor {
+                boot_id,
+                last_seq: oldest_seq.saturating_sub(1),
+            };
+            let encoded = to_det_vec(&next_cursor)?;
+            let tx = dev.storage().begin_tx()?;
+            dev.storage().put_group_meta(&cursor_key, encoded)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ClientError::Join(e.to_string()))?
+    }
+
     /// Process an inbound MLS frame on `spawn_blocking` and forward resulting [`ChatEvent`]s.
     pub async fn handle_inbound_frame<R: CertifiedRoster + Send + 'static>(
         &self,
@@ -837,9 +890,12 @@ impl ChatTransportDriver {
     /// Durably process a WebSocket-delivered MLS frame alongside the mailbox [`RelayCursor`] and
     /// acknowledge `seq` on the relay.
     ///
+    /// - Enforces contiguous sequence progression; gaps return [`ClientError::SequenceGap`] without
+    ///   advancing the cursor or acknowledging.
     /// - Already-committed redeliveries `(boot_id, seq <= last_seq)` return
     ///   [`WsFrameOutcome::AlreadyProcessed`] and acknowledge without reprocessing MLS state.
-    /// - Retryable storage failures return `Err` without advancing the cursor or acknowledging.
+    /// - Retryable failures (storage I/O, future epoch awaiting Commit, full pending buffer) return
+    ///   `Err` without advancing the cursor or acknowledging.
     /// - Permanent MLS/protocol rejections advance the persisted cursor past `seq`, acknowledge on
     ///   the relay, and return [`WsFrameOutcome::RejectedPermanent`].
     pub async fn process_ws_frame<R: CertifiedRoster + Send + 'static>(
@@ -853,6 +909,7 @@ impl ChatTransportDriver {
         let group = Arc::clone(&self.group);
         let mailbox_id = session.mailbox_id();
         let boot_id = session.boot_id();
+        let expected_next_seq = session.expected_next_seq();
 
         let (outcome, drained) = tokio::task::spawn_blocking(
             move || -> Result<(WsFrameOutcome, Vec<ChatEvent>), ClientError> {
@@ -861,9 +918,25 @@ impl ChatTransportDriver {
                 let cursor_key = relay_cursor_meta_key(&mailbox_id);
                 if let Some(bytes) = dev.storage().get_group_meta(&cursor_key)? {
                     let existing: RelayCursor = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
-                    if existing.boot_id == boot_id && seq <= existing.last_seq {
-                        return Ok((WsFrameOutcome::AlreadyProcessed, Vec::new()));
+                    if existing.boot_id == boot_id {
+                        if seq <= existing.last_seq {
+                            return Ok((WsFrameOutcome::AlreadyProcessed, Vec::new()));
+                        }
+                        let expected = existing.last_seq.saturating_add(1);
+                        if seq > expected {
+                            return Err(ClientError::SequenceGap { expected, got: seq });
+                        }
+                    } else if seq > expected_next_seq {
+                        return Err(ClientError::SequenceGap {
+                            expected: expected_next_seq,
+                            got: seq,
+                        });
                     }
+                } else if seq > expected_next_seq {
+                    return Err(ClientError::SequenceGap {
+                        expected: expected_next_seq,
+                        got: seq,
+                    });
                 }
 
                 let next_cursor = RelayCursor {
@@ -881,9 +954,7 @@ impl ChatTransportDriver {
                         let drained = grp.drain_events();
                         Ok((WsFrameOutcome::Processed(Box::new(ev)), drained))
                     }
-                    Err(HandleError::Storage(e)) => {
-                        Err(ClientError::Handle(HandleError::Storage(e)))
-                    }
+                    Err(err) if err.is_retryable() => Err(ClientError::Handle(err)),
                     Err(perm_err) => {
                         let tx = dev.storage().begin_tx()?;
                         dev.storage().put_group_meta(&cursor_key, cursor_bytes)?;
@@ -909,6 +980,7 @@ impl ChatTransportDriver {
             }
         }
         session.ack(seq).await?;
+        session.expected_next_seq = session.expected_next_seq.max(seq.saturating_add(1));
         Ok(outcome)
     }
 }

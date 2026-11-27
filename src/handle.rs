@@ -8,10 +8,11 @@ use std::path::Path;
 use ed25519_dalek::SigningKey;
 use openmls::prelude::{
     BasicCredential, Ciphersuite, Credential, CredentialType, CredentialWithKey, GroupId,
-    KeyPackage, KeyPackageBundle, LeafNodeIndex, LeafNodeParameters, MlsGroup,
+    KeyPackage, KeyPackageBundle, LeafNodeIndex, LeafNodeParameters, MergeCommitError, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    OpenMlsProvider, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal,
-    ProtocolVersion, Sender, SenderRatchetConfiguration, StagedCommit, StagedWelcome,
+    OpenMlsProvider, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessMessageError,
+    ProcessedMessageContent, Proposal, ProtocolVersion, Sender, SenderRatchetConfiguration,
+    StagedCommit, StagedWelcome, ValidationError,
     tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize},
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -123,9 +124,47 @@ pub enum HandleError {
     /// Message arrived from a previously removed or ejected leaf.
     #[error("message from removed/ejected leaf rejected (straggler cutoff)")]
     RemovedLeafStraggler,
+    /// Message belongs to a future MLS epoch whose Commit has not yet been processed.
+    #[error("message from future epoch {msg_epoch} (current epoch {current_epoch})")]
+    FutureEpoch {
+        /// Local group epoch.
+        current_epoch: u64,
+        /// Epoch carried by the inbound frame.
+        msg_epoch: u64,
+    },
+    /// Quality-of-Life payload validation or encoding error.
+    #[error("QoL error: {0}")]
+    Qol(#[from] crate::qol::QolError),
     /// Unexpected MLS message or control payload variant.
     #[error("unexpected message type")]
     UnexpectedMessageType,
+}
+
+impl HandleError {
+    /// Return `true` if this error is transient/retryable (storage I/O, future epoch awaiting
+    /// Commit, or full causal pending buffer) rather than a permanent malformed/unauthorized frame.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(_)
+                | Self::FutureEpoch { .. }
+                | Self::RollbackReloadFailed { .. }
+                | Self::Dag(
+                    DagError::SenderPendingFull { .. }
+                        | DagError::GroupPendingFull { .. }
+                        | DagError::GroupPendingBytesFull { .. }
+                )
+        )
+    }
+}
+
+const GROUP_STATE_META_PREFIX: &[u8] = b"mesh/chat/group-state/v1/";
+
+fn group_state_meta_key(group_id: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(GROUP_STATE_META_PREFIX.len() + group_id.len());
+    key.extend_from_slice(GROUP_STATE_META_PREFIX);
+    key.extend_from_slice(group_id);
+    key
 }
 
 /// Canonical-CBOR wire envelope for [`ChatGroupHandle`] frames.
@@ -818,7 +857,7 @@ impl ChatGroupHandle {
             pending_seqs: next_pending.iter().map(|(k, (s, _))| (*k, *s)).collect(),
         };
         let bytes = to_det_vec(&state)?;
-        storage.put_group_meta(group_id, bytes)?;
+        storage.put_group_meta(&group_state_meta_key(group_id), bytes)?;
 
         Ok(StagedHistoryDelta {
             released_provenance: next_released_prov,
@@ -954,7 +993,10 @@ impl ChatGroupHandle {
         let group = MlsGroup::load(device.storage(), &gid)
             .map_err(|e| HandleError::OpenMls(format!("MlsGroup::load: {e:?}")))?
             .ok_or_else(|| HandleError::OpenMls("group missing from committed storage".into()))?;
-        if let Some(bytes) = device.storage().get_group_meta(self.group_id())? {
+        if let Some(bytes) = device
+            .storage()
+            .get_group_meta(&group_state_meta_key(self.group_id()))?
+        {
             let state: PersistedGroupState = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
             let (history, released_prov, pending_persisted, next_pending_seq) =
                 Self::load_history_from_storage(device.storage(), self.group_id(), &state)?;
@@ -1081,7 +1123,10 @@ impl ChatGroupHandle {
             return Ok(None);
         };
         let tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
-        if let Some(bytes) = device.storage().get_group_meta(group_id_bytes)? {
+        if let Some(bytes) = device
+            .storage()
+            .get_group_meta(&group_state_meta_key(group_id_bytes))?
+        {
             let state: PersistedGroupState = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
             let (history, released_prov, pending_persisted, next_pending_seq) =
                 Self::load_history_from_storage(device.storage(), group_id_bytes, &state)?;
@@ -1678,6 +1723,18 @@ impl ChatGroupHandle {
         parents: Vec<[u8; 32]>,
     ) -> Result<(Envelope, Vec<u8>), HandleError> {
         self.send_envelope(device, Channel::Chat, text.as_bytes().to_vec(), parents)
+    }
+
+    /// Validate, encode, encrypt, and persist a typed [`crate::qol::ChatContent`] message
+    /// (such as `Reply`, `Reaction`, `Edit`, `Delete`, or `Blob`) on `Channel::Chat`.
+    pub fn send_chat_content(
+        &mut self,
+        device: &ChatDevice,
+        content: &crate::qol::ChatContent,
+        parents: Vec<[u8; 32]>,
+    ) -> Result<(Envelope, Vec<u8>), HandleError> {
+        let bytes = content.to_bytes()?;
+        self.send_envelope(device, Channel::Chat, bytes, parents)
     }
 
     /// Encrypt and persist a `Channel::AppState` message carrying a group-bound [`AppArtifact`].
@@ -2356,10 +2413,22 @@ impl ChatGroupHandle {
         let msg_epoch = proto_msg.epoch().as_u64();
         let tx = device.storage().begin_tx()?;
         let res = (|| -> Result<ChatEvent, HandleError> {
+            let current_epoch = self.group.epoch().as_u64();
             let processed = self
                 .group
                 .process_message(&device.provider, proto_msg)
-                .map_err(|e| HandleError::OpenMls(format!("process_message: {e:?}")))?;
+                .map_err(|e| match e {
+                    ProcessMessageError::StorageError(se) => HandleError::Storage(se),
+                    ProcessMessageError::ValidationError(ValidationError::WrongEpoch)
+                        if msg_epoch > current_epoch =>
+                    {
+                        HandleError::FutureEpoch {
+                            current_epoch,
+                            msg_epoch,
+                        }
+                    }
+                    other => HandleError::OpenMls(format!("process_message: {other:?}")),
+                })?;
 
             let sender_cred = processed.credential().clone();
             let sender_leaf_sig_key = match processed.sender() {
@@ -2482,7 +2551,12 @@ impl ChatGroupHandle {
                     self.capture_rollback_snapshot(device)?;
                     self.group
                         .merge_staged_commit(&device.provider, *staged_commit)
-                        .map_err(|e| HandleError::OpenMls(format!("merge_staged_commit: {e:?}")))?;
+                        .map_err(|e| match e {
+                            MergeCommitError::StorageError(se) => HandleError::Storage(se),
+                            other => {
+                                HandleError::OpenMls(format!("merge_staged_commit: {other:?}"))
+                            }
+                        })?;
                     self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
                     if self_removed || (self.is_one_to_one && remaining_personas.len() <= 1) {
                         self.archived = true;

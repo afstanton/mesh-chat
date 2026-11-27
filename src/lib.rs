@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod fork;
 pub mod handle;
 pub mod limits;
+pub mod qol;
 pub mod storage;
 #[cfg(feature = "transport-protocol")]
 pub mod transport;
@@ -48,6 +49,13 @@ pub use handle::{
     SyncReplyWire, WireFrame,
 };
 pub use limits::*;
+pub use qol::{
+    BACKUP_SCHEMA_VERSION, BackupArchive, BackupGroupMetadata, ChatContent, ContactBook,
+    ContactProfile, MuteSetting, NotificationPrefs, PresenceControl, QolError, RecoveryKey,
+    RetentionPolicy, SafetyNumber, TrustLevel, clear_draft, export_backup, export_csv,
+    export_vcard, import_csv, import_vcard, load_draft, prune_expired_envelopes, restore_backup,
+    save_draft, search_messages,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use storage::CommitFault;
 pub use storage::{

@@ -224,6 +224,33 @@ pub const OPENMLS_OUT_OF_ORDER_TOLERANCE: u32 = 32;
 /// OpenMLS sender ratchet maximum forward distance.
 pub const OPENMLS_MAX_FORWARD_DISTANCE: u32 = 1_000;
 
+/// Maximum encrypted `.meshbak` backup archive size (`32 MiB`).
+pub const MAX_BACKUP_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum number of [`crate::qol::ContactProfile`] entries stored in a [`crate::qol::ContactBook`].
+pub const MAX_CONTACTS: usize = 4_096;
+
+/// Maximum UTF-8 byte length of a contact display name, nickname, tag, or custom field key/value.
+pub const MAX_CONTACT_TEXT_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length of contact notes.
+pub const MAX_CONTACT_NOTES_BYTES: usize = 4_096;
+
+/// Maximum number of tags per contact profile.
+pub const MAX_CONTACT_TAGS: usize = 32;
+
+/// Maximum number of custom key-value fields per contact profile.
+pub const MAX_CONTACT_CUSTOM_FIELDS: usize = 32;
+
+/// Maximum UTF-8 byte length of an unsent per-group message draft.
+pub const MAX_DRAFT_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 byte length of a reaction emoji token.
+pub const MAX_CHAT_REACTION_BYTES: usize = 32;
+
+/// Maximum byte length accepted when importing `.vcf` or `.csv` contact files (`8 MiB`).
+pub const MAX_IMPORT_FILE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Errors returned by chunk math and blob size limit helpers.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum LimitsError {

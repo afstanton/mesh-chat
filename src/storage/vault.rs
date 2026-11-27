@@ -776,6 +776,11 @@ impl EncryptedRedbStorage {
         self.read_record(TABLE_APP_GROUP_META, group_id)
     }
 
+    /// Stage deletion of a group metadata entry inside the active transaction.
+    pub fn delete_group_meta(&self, group_id: &[u8]) -> Result<(), StorageError> {
+        self.delete_record(TABLE_APP_GROUP_META, group_id.to_vec())
+    }
+
     /// Stage an encrypted blob download checkpoint inside the active transaction.
     pub fn put_checkpoint(&self, blob_hash: &[u8; 32], value: Vec<u8>) -> Result<(), StorageError> {
         self.write_record(TABLE_APP_CHECKPOINTS, blob_hash.to_vec(), value)
