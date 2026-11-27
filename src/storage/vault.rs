@@ -528,7 +528,7 @@ impl EncryptedRedbStorage {
                         Ok(t) => t
                             .iter()
                             .map_err(|e| StorageError::Redb(e.to_string()))?
-                            .last()
+                            .next_back()
                             .and_then(|res| res.ok().map(|(k, _)| k.value() + 1))
                             .unwrap_or(1),
                         Err(TableError::TableDoesNotExist(_)) => 1,
