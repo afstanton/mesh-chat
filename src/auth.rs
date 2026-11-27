@@ -1,7 +1,7 @@
 //! Device authorization, revocation, and certified group roster checks.
 
-use crate::cbor::{CborError, to_det_vec};
-use crate::limits::MAX_REVOCATION_ENTRIES;
+use crate::cbor::{CborError, from_det_slice, to_det_vec};
+use crate::limits::{MAX_ENVELOPE_BYTES, MAX_REVOCATION_ENTRIES};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mesh_identity::groups::evidence::VouchedGroup;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -140,6 +140,18 @@ impl DeviceAuthorization {
             .verify_strict(&msg, &sig)
             .map_err(|_| AuthError::InvalidSignature)
     }
+
+    /// Encode this [`DeviceAuthorization`] into deterministic CBOR credential bytes.
+    pub fn to_credential_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        Ok(to_det_vec(self)?)
+    }
+
+    /// Decode and verify a [`DeviceAuthorization`] from untrusted CBOR credential bytes.
+    pub fn from_credential_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
+        let auth: Self = from_det_slice(bytes, MAX_ENVELOPE_BYTES)?;
+        auth.verify()?;
+        Ok(auth)
+    }
 }
 
 /// Signed revocation of a device authorization up to `revoked_seq`.
@@ -203,6 +215,18 @@ impl DeviceRevocation {
         persona_vk
             .verify_strict(&msg, &sig)
             .map_err(|_| AuthError::InvalidSignature)
+    }
+
+    /// Encode this [`DeviceAuthorization`] into deterministic CBOR credential bytes.
+    pub fn to_credential_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        Ok(to_det_vec(self)?)
+    }
+
+    /// Decode and verify a [`DeviceAuthorization`] from untrusted CBOR credential bytes.
+    pub fn from_credential_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
+        let auth: Self = from_det_slice(bytes, MAX_ENVELOPE_BYTES)?;
+        auth.verify()?;
+        Ok(auth)
     }
 }
 

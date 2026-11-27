@@ -8,6 +8,7 @@ pub mod cbor;
 pub mod dag;
 pub mod envelope;
 pub mod fork;
+pub mod handle;
 pub mod limits;
 pub mod storage;
 
@@ -17,14 +18,21 @@ pub use auth::{
 };
 pub use cbor::{CborError, from_det_slice, to_det_vec};
 pub use dag::{
-    CausalHistory, DagError, HistoryBackfillSummary, RecordProvenance, StoredEnvelope,
-    VerifiedLiveEnvelope,
+    CausalHistory, CiphertextCache, DagError, HistoryBackfillSummary, RecordProvenance,
+    StoredEnvelope, VerifiedLiveEnvelope,
 };
 pub use envelope::{
     APP_ARTIFACT_DOMAIN, AppArtifact, Channel, ENVELOPE_DOMAIN, ENVELOPE_VERSION, Envelope,
     EnvelopeError, MSG_ID_DOMAIN, SyncControl, compute_msg_id,
 };
-pub use fork::{ForkComparison, ForkSnapshotRing, compare_frontier_heads};
+pub use fork::{
+    CommitChoice, EpochRollbackSnapshot, ForkComparison, ForkSnapshotRing, commit_sort_key,
+    compare_frontier_heads, select_winning_commit,
+};
+pub use handle::{
+    CHAT_CIPHERSUITE, ChatDevice, ChatEvent, ChatGroupHandle, ControlMessage, HandleError,
+    SyncReplyWire, WireFrame,
+};
 pub use limits::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use storage::CommitFault;

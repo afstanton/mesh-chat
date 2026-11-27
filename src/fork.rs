@@ -1,7 +1,15 @@
-//! Frontier head comparison and bounded snapshot ring buffer.
+//! Frontier head comparison, deterministic commit selection, and bounded snapshot ring buffer.
 
+use crate::handle::{HandleError, WireFrame};
 use crate::limits::MAX_FORK_SNAPSHOTS;
-use std::collections::{BTreeSet, VecDeque};
+use crate::storage::EncryptedRedbStorage;
+use openmls::prelude::{
+    MlsMessageIn, ProtocolMessage,
+    tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize},
+};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use zeroize::Zeroize;
 
 /// Result of comparing local and remote causal frontier heads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +39,95 @@ pub fn compare_frontier_heads(
             local_heads: local_set.into_iter().collect(),
             remote_heads: remote_set.into_iter().collect(),
         }
+    }
+}
+
+/// Winner selected by [`select_winning_commit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitChoice {
+    /// The first candidate commit wins.
+    First,
+    /// The second candidate commit wins.
+    Second,
+}
+
+/// Extract `(confirmation_tag_bytes, sha256(wire_frame_bytes))` for deterministic fork choice.
+///
+/// Lexicographically smallest `confirmation_tag` wins, tie-broken by `SHA-256(wire_frame_bytes)`.
+pub fn commit_sort_key(wire_frame_bytes: &[u8]) -> Result<(Vec<u8>, [u8; 32]), HandleError> {
+    let wire = WireFrame::decode_bounded(wire_frame_bytes)?;
+    let mls_bytes = match wire {
+        WireFrame::Mls(b) => b,
+        WireFrame::RevocationCommit { commit, .. } => commit,
+    };
+    let msg_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+        .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+    let proto = msg_in
+        .try_into_protocol_message()
+        .map_err(|e| HandleError::OpenMls(format!("try_into_protocol_message: {e:?}")))?;
+    let tag_bytes = match proto {
+        ProtocolMessage::PublicMessage(pm) => pm
+            .confirmation_tag()
+            .map(|t| t.tls_serialize_detached())
+            .transpose()
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?
+            .unwrap_or_default(),
+        ProtocolMessage::PrivateMessage(_) => Vec::new(),
+    };
+    let hash: [u8; 32] = Sha256::digest(wire_frame_bytes).into();
+    Ok((tag_bytes, hash))
+}
+
+/// Deterministically select the winning Commit between two competing Commits at the same epoch.
+pub fn select_winning_commit(a: &[u8], b: &[u8]) -> Result<CommitChoice, HandleError> {
+    let ka = commit_sort_key(a)?;
+    let kb = commit_sort_key(b)?;
+    if ka <= kb {
+        Ok(CommitChoice::First)
+    } else {
+        Ok(CommitChoice::Second)
+    }
+}
+
+/// Group-scoped pre-commit snapshot of persisted MLS state for fast-path fork rollback.
+///
+/// Secret key material in `group_values` is zeroized on drop.
+#[derive(Clone, Debug)]
+pub struct EpochRollbackSnapshot {
+    /// Group identifier.
+    pub group_id: Vec<u8>,
+    /// Epoch number captured before the commit was merged.
+    pub epoch: u64,
+    group_values: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Drop for EpochRollbackSnapshot {
+    fn drop(&mut self) {
+        for v in self.group_values.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
+impl EpochRollbackSnapshot {
+    /// Capture all persisted MLS key-value entries for `group_id` at `epoch`.
+    pub fn capture(
+        storage: &EncryptedRedbStorage,
+        group_id: &[u8],
+        epoch: u64,
+    ) -> Result<Self, HandleError> {
+        let group_values = storage.snapshot_group_mls_state(group_id)?;
+        Ok(Self {
+            group_id: group_id.to_vec(),
+            epoch,
+            group_values,
+        })
+    }
+
+    /// Restore the captured MLS key-value entries for `self.group_id` inside an active transaction.
+    pub fn restore_into(&self, storage: &EncryptedRedbStorage) -> Result<(), HandleError> {
+        storage.restore_group_mls_state(&self.group_id, &self.group_values)?;
+        Ok(())
     }
 }
 

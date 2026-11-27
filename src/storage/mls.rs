@@ -28,6 +28,23 @@ const OWN_LEAF_NODE_INDEX_LABEL: &[u8] = b"OwnLeafNodeIndex";
 const EPOCH_SECRETS_LABEL: &[u8] = b"EpochSecrets";
 const RESUMPTION_PSK_STORE_LABEL: &[u8] = b"ResumptionPsk";
 const MESSAGE_SECRETS_LABEL: &[u8] = b"MessageSecrets";
+const GROUP_EPOCH_KEY_LIST_LABEL: &[u8] = b"GroupEpochKeyList";
+
+const PER_GROUP_SINGLE_LABELS: [&[u8]; 13] = [
+    TREE_LABEL,
+    GROUP_CONTEXT_LABEL,
+    INTERIM_TRANSCRIPT_HASH_LABEL,
+    CONFIRMATION_TAG_LABEL,
+    JOIN_CONFIG_LABEL,
+    OWN_LEAF_NODES_LABEL,
+    GROUP_STATE_LABEL,
+    PROPOSAL_QUEUE_REFS_LABEL,
+    OWN_LEAF_NODE_INDEX_LABEL,
+    EPOCH_SECRETS_LABEL,
+    RESUMPTION_PSK_STORE_LABEL,
+    MESSAGE_SECRETS_LABEL,
+    GROUP_EPOCH_KEY_LIST_LABEL,
+];
 
 fn build_key_from_vec<const V: u16>(label: &[u8], key: Vec<u8>) -> Vec<u8> {
     let mut key_out = label.to_vec();
@@ -149,6 +166,80 @@ impl EncryptedRedbStorage {
         group_id: &GroupId,
     ) -> Result<Vec<u8>, StorageError> {
         build_key::<CURRENT_VERSION, _>(GROUP_STATE_LABEL, group_id)
+    }
+
+    fn collect_group_mls_keys(&self, group_id: &[u8]) -> Result<Vec<Vec<u8>>, StorageError> {
+        let gid = openmls::prelude::GroupId::from_slice(group_id);
+        let gid_json = to_json(&gid)?;
+        let mut keys = Vec::new();
+        for label in PER_GROUP_SINGLE_LABELS {
+            keys.push(build_key_from_vec::<CURRENT_VERSION>(
+                label,
+                gid_json.clone(),
+            ));
+        }
+
+        let prop_refs_key =
+            build_key_from_vec::<CURRENT_VERSION>(PROPOSAL_QUEUE_REFS_LABEL, gid_json.clone());
+        if let Some(bytes) = self.read_record(TABLE_MLS_KV, &prop_refs_key)? {
+            let refs: Vec<Vec<u8>> = serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            for r_bytes in refs {
+                let r_val: serde_json::Value = serde_json::from_slice(&r_bytes)
+                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                let qp_key = to_json(&(&gid, r_val))?;
+                keys.push(build_key_from_vec::<CURRENT_VERSION>(
+                    QUEUED_PROPOSAL_LABEL,
+                    qp_key,
+                ));
+            }
+        }
+
+        let ek_list_key =
+            build_key_from_vec::<CURRENT_VERSION>(GROUP_EPOCH_KEY_LIST_LABEL, gid_json);
+        if let Some(bytes) = self.read_record(TABLE_MLS_KV, &ek_list_key)? {
+            let ek_keys: Vec<Vec<u8>> = serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            for ek_raw in ek_keys {
+                keys.push(build_key_from_vec::<CURRENT_VERSION>(
+                    EPOCH_KEY_PAIRS_LABEL,
+                    ek_raw,
+                ));
+            }
+        }
+
+        Ok(keys)
+    }
+
+    /// Snapshot all persisted OpenMLS key-value entries belonging to `group_id`.
+    pub fn snapshot_group_mls_state(
+        &self,
+        group_id: &[u8],
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, StorageError> {
+        let mut out = std::collections::BTreeMap::new();
+        for storage_key in self.collect_group_mls_keys(group_id)? {
+            if let Some(val) = self.read_record(TABLE_MLS_KV, &storage_key)? {
+                out.insert(storage_key, val);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace all persisted OpenMLS key-value entries for `group_id` with `entries` inside an active transaction.
+    pub fn restore_group_mls_state(
+        &self,
+        group_id: &[u8],
+        entries: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<(), StorageError> {
+        for storage_key in self.collect_group_mls_keys(group_id)? {
+            if self.read_record(TABLE_MLS_KV, &storage_key)?.is_some() {
+                self.delete_record(TABLE_MLS_KV, storage_key)?;
+            }
+        }
+        for (k, v) in entries {
+            self.write_record(TABLE_MLS_KV, k.clone(), v.clone())?;
+        }
+        Ok(())
     }
 }
 
@@ -599,6 +690,22 @@ impl StorageProvider<CURRENT_VERSION> for EncryptedRedbStorage {
         key_pairs: &[HpkeKeyPair],
     ) -> Result<(), Self::Error> {
         let key = epoch_key_pairs_id(group_id, epoch, leaf_index)?;
+        let gid_json = to_json(group_id)?;
+        let list_key =
+            build_key_from_vec::<CURRENT_VERSION>(GROUP_EPOCH_KEY_LIST_LABEL, gid_json.clone());
+        let mut tracked: Vec<Vec<u8>> = match self.read_record(TABLE_MLS_KV, &list_key)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?,
+            None => Vec::new(),
+        };
+        if !tracked.contains(&key) {
+            tracked.push(key.clone());
+            self.mls_write::<CURRENT_VERSION>(
+                GROUP_EPOCH_KEY_LIST_LABEL,
+                &gid_json,
+                to_json(&tracked)?,
+            )?;
+        }
         self.mls_write::<CURRENT_VERSION>(EPOCH_KEY_PAIRS_LABEL, &key, to_json(&key_pairs)?)
     }
 
@@ -631,6 +738,12 @@ impl StorageProvider<CURRENT_VERSION> for EncryptedRedbStorage {
         leaf_index: u32,
     ) -> Result<(), Self::Error> {
         let key = epoch_key_pairs_id(group_id, epoch, leaf_index)?;
+        let gid_json = to_json(group_id)?;
+        self.mls_remove_item::<CURRENT_VERSION>(
+            GROUP_EPOCH_KEY_LIST_LABEL,
+            &gid_json,
+            key.clone(),
+        )?;
         self.mls_delete::<CURRENT_VERSION>(EPOCH_KEY_PAIRS_LABEL, &key)
     }
 

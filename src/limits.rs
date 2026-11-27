@@ -56,3 +56,33 @@ pub const MAX_CHUNK_FILE_BYTES: usize = 16_384;
 
 /// Default maximum disk cache size for [`crate::storage::FsChunkStore`].
 pub const DEFAULT_MAX_BLOB_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum serialized byte length of a standard [`crate::handle::WireFrame`].
+pub const MAX_WIRE_FRAME_BYTES: usize = 256 * 1024;
+
+/// Maximum serialized byte length of an MLS `Welcome` frame.
+pub const MAX_WELCOME_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum total MLS leaf nodes permitted in a single group.
+pub const MAX_GROUP_LEAVES: usize = 1_536;
+
+/// Maximum active device leaves permitted per persona in a single group.
+pub const MAX_DEVICES_PER_PERSONA: usize = 8;
+
+/// Maximum number of epochs retained for fast-path fork rollback.
+pub const MAX_FORK_ROLLBACK_EPOCHS: usize = MAX_FORK_SNAPSHOTS;
+
+/// Maximum number of message IDs requested or replayed in one sync batch.
+pub const MAX_SYNC_BATCH_MESSAGES: usize = 64;
+
+/// Maximum number of verbatim MLS ciphertext frames retained in [`crate::dag::CiphertextCache`].
+pub const MAX_CIPHERTEXT_CACHE_ENTRIES: usize = 4_096;
+
+/// OpenMLS `max_past_epochs` setting for out-of-order epoch decryption.
+pub const OPENMLS_MAX_PAST_EPOCHS: usize = 8;
+
+/// OpenMLS sender ratchet out-of-order tolerance.
+pub const OPENMLS_OUT_OF_ORDER_TOLERANCE: u32 = 32;
+
+/// OpenMLS sender ratchet maximum forward distance.
+pub const OPENMLS_MAX_FORWARD_DISTANCE: u32 = 1_000;

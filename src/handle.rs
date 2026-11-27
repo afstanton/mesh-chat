@@ -1,0 +1,2201 @@
+//! Transactional `ChatDevice` and `ChatGroupHandle` binding OpenMLS 0.9.2 to `EncryptedRedbStorage`.
+
+type MergedCommitLeaves = (Vec<[u8; 32]>, Vec<[u8; 32]>);
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+
+use ed25519_dalek::SigningKey;
+use openmls::prelude::{
+    BasicCredential, Ciphersuite, Credential, CredentialType, CredentialWithKey, GroupId,
+    KeyPackage, KeyPackageBundle, LeafNodeIndex, LeafNodeParameters, MlsGroup,
+    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
+    OpenMlsProvider, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal,
+    ProtocolVersion, Sender, SenderRatchetConfiguration, StagedCommit, StagedWelcome,
+    tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize},
+};
+use openmls_basic_credential::SignatureKeyPair;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::auth::{
+    AuthError, CertifiedRoster, DeviceAuthorization, DeviceRevocation, RevocationRegistry,
+};
+use crate::cbor::{CborError, from_det_slice, to_det_vec};
+use crate::dag::{
+    CausalHistory, CiphertextCache, DagError, PersistedCausalHistory, RecordProvenance,
+    VerifiedLiveEnvelope,
+};
+use crate::envelope::{AppArtifact, Channel, Envelope, EnvelopeError};
+use crate::fork::{EpochRollbackSnapshot, ForkSnapshotRing};
+use crate::limits::{
+    MAX_DEVICES_PER_PERSONA, MAX_ENVELOPE_BYTES, MAX_FORK_ROLLBACK_EPOCHS, MAX_GROUP_LEAVES,
+    MAX_SYNC_BATCH_MESSAGES, MAX_WELCOME_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
+    OPENMLS_MAX_FORWARD_DISTANCE, OPENMLS_MAX_PAST_EPOCHS, OPENMLS_OUT_OF_ORDER_TOLERANCE,
+};
+use crate::storage::{
+    AnchorProvider, EncryptedOpenMlsProvider, EncryptedRedbStorage, MasterKey, StorageError,
+    TrackedGroupHandle,
+};
+
+/// Default MLS ciphersuite used by [`ChatDevice`] and [`ChatGroupHandle`].
+pub const CHAT_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+
+/// Errors returned by [`ChatDevice`] and [`ChatGroupHandle`].
+#[derive(Debug, Error)]
+pub enum HandleError {
+    /// Underlying encrypted storage error.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    /// Wire frame exceeded configured size ceiling.
+    #[error("wire frame exceeds ceiling: {len} bytes (max {max})")]
+    FrameTooLarge {
+        /// Actual frame byte length.
+        len: usize,
+        /// Configured ceiling.
+        max: usize,
+    },
+    /// Group is archived/terminated and no longer accepts writes or incoming messages.
+    #[error("group is archived/terminated; sending is disabled")]
+    GroupArchived,
+    /// Group leaf count exceeded [`MAX_GROUP_LEAVES`].
+    #[error("group leaf limit exceeded: {count} (max {MAX_GROUP_LEAVES})")]
+    GroupLeafLimitExceeded {
+        /// Observed leaf count.
+        count: usize,
+    },
+    /// Active devices for a single persona exceeded [`MAX_DEVICES_PER_PERSONA`].
+    #[error("persona leaf limit exceeded: {count} (max {MAX_DEVICES_PER_PERSONA})")]
+    PersonaLeafLimitExceeded {
+        /// Observed leaf count for the persona.
+        count: usize,
+    },
+    /// Device authorization or revocation error.
+    #[error("authentication error: {0}")]
+    Auth(#[from] AuthError),
+    /// Deterministic CBOR encoding or decoding error.
+    #[error("CBOR error: {0}")]
+    Cbor(#[from] CborError),
+    /// Envelope validation or artifact error.
+    #[error("envelope error: {0}")]
+    Envelope(#[from] EnvelopeError),
+    /// Causal DAG insertion error.
+    #[error("DAG error: {0}")]
+    Dag(#[from] DagError),
+    /// `AppArtifact` namespace did not match the enclosing `Channel::AppState`.
+    #[error("AppState artifact namespace {artifact_ns} does not match channel {channel_ns}")]
+    NamespaceMismatch {
+        /// Namespace declared on the envelope channel.
+        channel_ns: String,
+        /// Namespace inside the signed artifact.
+        artifact_ns: String,
+    },
+    /// MLS TLS codec serialization or deserialization error.
+    #[error("TLS codec error: {0}")]
+    TlsCodec(String),
+    /// OpenMLS protocol error.
+    #[error("OpenMLS error: {0}")]
+    OpenMls(String),
+    /// Commit failed pre-merge roster or credential validation.
+    #[error("commit rejected by pre-merge validation: {0}")]
+    CommitValidationFailed(String),
+    /// Proposal failed pre-queue roster or credential validation.
+    #[error("proposal rejected by validation: {0}")]
+    ProposalValidationFailed(String),
+    /// Welcome failed pre-join roster or group validation.
+    #[error("welcome rejected by pre-join validation: {0}")]
+    WelcomeValidationFailed(String),
+    /// Message arrived from a previously removed or ejected leaf.
+    #[error("message from removed/ejected leaf rejected (straggler cutoff)")]
+    RemovedLeafStraggler,
+    /// Unexpected MLS message or control payload variant.
+    #[error("unexpected message type")]
+    UnexpectedMessageType,
+}
+
+/// Canonical-CBOR wire envelope for [`ChatGroupHandle`] frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireFrame {
+    /// Standard TLS-serialized MLS message bytes.
+    Mls(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// MLS Commit paired with a signed [`DeviceRevocation`] statement.
+    RevocationCommit {
+        /// Signed revocation statement.
+        revocation: DeviceRevocation,
+        /// TLS-serialized MLS Commit bytes.
+        #[serde(with = "serde_bytes")]
+        commit: Vec<u8>,
+    },
+}
+
+impl WireFrame {
+    fn encode_bounded(&self) -> Result<Vec<u8>, HandleError> {
+        let bytes = to_det_vec(self)?;
+        if bytes.len() > MAX_WIRE_FRAME_BYTES {
+            return Err(HandleError::FrameTooLarge {
+                len: bytes.len(),
+                max: MAX_WIRE_FRAME_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn decode_bounded(bytes: &[u8]) -> Result<Self, HandleError> {
+        if bytes.len() > MAX_WIRE_FRAME_BYTES {
+            return Err(HandleError::FrameTooLarge {
+                len: bytes.len(),
+                max: MAX_WIRE_FRAME_BYTES,
+            });
+        }
+        Ok(from_det_slice(bytes, MAX_WIRE_FRAME_BYTES)?)
+    }
+}
+
+/// Control-plane anti-entropy message carried inside `Channel::Control` envelopes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    /// Advertise local causal frontier tip IDs.
+    FrontierSummary {
+        /// Current frontier heads.
+        tips: Vec<[u8; 32]>,
+    },
+    /// Request missing message IDs from a peer (bounded by [`MAX_SYNC_BATCH_MESSAGES`]).
+    SyncRequest {
+        /// Requested message IDs.
+        want_ids: Vec<[u8; 32]>,
+    },
+    /// Classify requested IDs that could not be replayed as ciphertext.
+    SyncResponse {
+        /// IDs predating the requester's join epoch.
+        pre_join_ids: Vec<[u8; 32]>,
+        /// IDs within range that are currently unavailable.
+        unavailable_ids: Vec<[u8; 32]>,
+    },
+}
+
+impl ControlMessage {
+    /// Construct a [`ControlMessage::FrontierSummary`].
+    pub fn frontier_summary(tips: &[[u8; 32]]) -> Self {
+        Self::FrontierSummary {
+            tips: tips.to_vec(),
+        }
+    }
+
+    /// Construct a bounded [`ControlMessage::SyncRequest`].
+    pub fn sync_request(want_ids: &[[u8; 32]]) -> Result<Self, HandleError> {
+        if want_ids.len() > MAX_SYNC_BATCH_MESSAGES {
+            return Err(HandleError::FrameTooLarge {
+                len: want_ids.len(),
+                max: MAX_SYNC_BATCH_MESSAGES,
+            });
+        }
+        Ok(Self::SyncRequest {
+            want_ids: want_ids.to_vec(),
+        })
+    }
+
+    /// Encode this control message to deterministic CBOR bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, HandleError> {
+        Ok(to_det_vec(self)?)
+    }
+
+    /// Decode a [`ControlMessage`] from deterministic CBOR bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, HandleError> {
+        Ok(from_det_slice(bytes, MAX_ENVELOPE_BYTES)?)
+    }
+}
+
+/// Wire output of [`ChatGroupHandle::handle_sync_request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncReplyWire {
+    /// Verbatim MLS ciphertext frames for requested IDs in range.
+    pub ciphertext_frames: Vec<Vec<u8>>,
+    /// Authenticated `Channel::Control` [`ControlMessage::SyncResponse`] frame.
+    pub control_frame: Vec<u8>,
+}
+
+/// Events emitted by [`ChatGroupHandle::receive_frame`] and [`ChatGroupHandle::drain_events`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatEvent {
+    /// Verified chat message released in causal order.
+    ChatMessageReceived(Envelope),
+    /// Verified `AppState` message and its group-bound [`AppArtifact`].
+    AppStateReceived {
+        /// Enclosing causal envelope.
+        envelope: Envelope,
+        /// Verified group-bound application artifact.
+        artifact: AppArtifact,
+    },
+    /// Authenticated control-plane message.
+    ControlReceived(Envelope),
+    /// Message held in pending buffer awaiting missing causal parents.
+    MessageBuffered {
+        /// Buffered message ID.
+        msg_id: [u8; 32],
+        /// Missing parent IDs currently awaited.
+        missing_parents: Vec<[u8; 32]>,
+    },
+    /// Duplicate message ignored idempotently.
+    DuplicateIgnored([u8; 32]),
+    /// Commit added one or more new members to the group.
+    MemberJoined {
+        /// New group epoch after commit.
+        epoch: u64,
+        /// Persona keys added by the commit.
+        added_personas: Vec<[u8; 32]>,
+    },
+    /// Commit updated or removed leaves in the group.
+    CommitMerged {
+        /// New group epoch after commit.
+        epoch: u64,
+        /// Persona keys removed by the commit.
+        removed_personas: Vec<[u8; 32]>,
+        /// `true` if this device's own leaf was removed.
+        self_removed: bool,
+    },
+    /// Group was archived (e.g. 1:1 departure).
+    GroupArchived,
+    /// MLS proposal was validated and queued.
+    ProposalQueued,
+}
+
+/// Device installation holding an encrypted `redb` OpenMLS provider, leaf keypair, and [`DeviceAuthorization`].
+pub struct ChatDevice {
+    /// Encrypted OpenMLS provider backed by `EncryptedRedbStorage`.
+    pub provider: EncryptedOpenMlsProvider,
+    /// Ed25519 leaf signature keypair stored in the encrypted vault.
+    pub signer: SignatureKeyPair,
+    /// Persona-signed device authorization embedded in the MLS credential.
+    pub auth: DeviceAuthorization,
+    /// MLS `CredentialWithKey` bound to `signer`.
+    pub credential_with_key: CredentialWithKey,
+    /// Monotonic device revocation registry.
+    pub revocations: RevocationRegistry,
+}
+
+const DEVICE_META_KEY: &[u8] = b"mesh/chat/device-meta/v1";
+
+impl ChatDevice {
+    /// Open (or create) an encrypted vault at `path` and initialize or reload a [`ChatDevice`].
+    pub fn open_or_create(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+        persona_key: &SigningKey,
+        issued_seq: u64,
+    ) -> Result<Self, HandleError> {
+        let storage = EncryptedRedbStorage::open(path, master_key, anchor)?;
+        Self::new_with_storage(storage, persona_key, issued_seq)
+    }
+
+    /// Initialize or reload a [`ChatDevice`] over an already-opened [`EncryptedRedbStorage`].
+    pub fn new_with_storage(
+        storage: EncryptedRedbStorage,
+        persona_key: &SigningKey,
+        issued_seq: u64,
+    ) -> Result<Self, HandleError> {
+        let provider = EncryptedOpenMlsProvider::new(storage);
+        let expected_persona = persona_key.verifying_key().to_bytes();
+
+        let (signer, auth) = if let Some(bytes) =
+            provider.storage().get_group_meta(DEVICE_META_KEY)?
+        {
+            let auth = DeviceAuthorization::from_credential_bytes(&bytes)?;
+            if auth.persona_pk != expected_persona {
+                return Err(HandleError::Auth(AuthError::InvalidPublicKey));
+            }
+            let signer = SignatureKeyPair::read(
+                provider.storage(),
+                &auth.device_mls_pk,
+                CHAT_CIPHERSUITE.signature_algorithm(),
+            )
+            .ok_or_else(|| {
+                HandleError::OpenMls("persisted device signer missing from vault".into())
+            })?;
+            (signer, auth)
+        } else {
+            let signer = SignatureKeyPair::new(CHAT_CIPHERSUITE.signature_algorithm())
+                .map_err(|e| HandleError::OpenMls(format!("SignatureKeyPair::new: {e:?}")))?;
+            let device_mls_pk: [u8; 32] = signer
+                .public()
+                .try_into()
+                .map_err(|_| HandleError::OpenMls("expected 32-byte Ed25519 leaf key".into()))?;
+            let mut device_nonce = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut device_nonce);
+            let auth =
+                DeviceAuthorization::sign(persona_key, device_mls_pk, device_nonce, issued_seq)?;
+            let tx = provider.storage().begin_tx()?;
+            signer
+                .store(provider.storage())
+                .map_err(|e| HandleError::OpenMls(format!("signer.store: {e:?}")))?;
+            provider
+                .storage()
+                .put_group_meta(DEVICE_META_KEY, auth.to_credential_bytes()?)?;
+            tx.commit()?;
+            (signer, auth)
+        };
+
+        let cred_bytes = auth.to_credential_bytes()?;
+        let credential = BasicCredential::new(cred_bytes);
+        let credential_with_key = CredentialWithKey {
+            credential: credential.into(),
+            signature_key: signer.public().into(),
+        };
+
+        Ok(Self {
+            provider,
+            signer,
+            auth,
+            credential_with_key,
+            revocations: RevocationRegistry::new(),
+        })
+    }
+
+    /// Borrow the underlying [`EncryptedRedbStorage`].
+    pub fn storage(&self) -> &EncryptedRedbStorage {
+        self.provider.storage()
+    }
+
+    /// Borrow the underlying [`EncryptedRedbStorage`] mutably.
+    pub fn storage_mut(&mut self) -> &mut EncryptedRedbStorage {
+        self.provider.storage_mut()
+    }
+
+    /// Return this device's persona Ed25519 verifying key.
+    pub fn persona_pk(&self) -> [u8; 32] {
+        self.auth.persona_pk
+    }
+
+    /// Return this device's MLS leaf Ed25519 verifying key.
+    pub fn device_mls_pk(&self) -> [u8; 32] {
+        self.auth.device_mls_pk
+    }
+
+    /// Verify and record a [`DeviceRevocation`] gated by `roster`.
+    pub fn record_revocation(
+        &mut self,
+        rev: &DeviceRevocation,
+        roster: &impl CertifiedRoster,
+    ) -> Result<(), HandleError> {
+        self.revocations.record_revocation_for_roster(rev, roster)?;
+        Ok(())
+    }
+
+    /// Build and persist a fresh MLS `KeyPackage` inside a storage transaction.
+    pub fn create_key_package(&self) -> Result<Vec<u8>, HandleError> {
+        let tx = self.provider.storage().begin_tx()?;
+        let bundle: KeyPackageBundle = KeyPackage::builder()
+            .build(
+                CHAT_CIPHERSUITE,
+                &self.provider,
+                &self.signer,
+                self.credential_with_key.clone(),
+            )
+            .map_err(|e| HandleError::OpenMls(format!("KeyPackage::builder: {e:?}")))?;
+        tx.commit()?;
+        let kp_in = bundle.key_package();
+        let msg = MlsMessageOut::from(kp_in.clone());
+        let bytes = msg
+            .tls_serialize_detached()
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        if bytes.len() > MAX_WIRE_FRAME_BYTES {
+            return Err(HandleError::FrameTooLarge {
+                len: bytes.len(),
+                max: MAX_WIRE_FRAME_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+fn parse_credential_auth(
+    cred: &Credential,
+    actual_sig_key: &[u8],
+    revocations: &RevocationRegistry,
+    extra_revocation: Option<&DeviceRevocation>,
+) -> Result<DeviceAuthorization, HandleError> {
+    if cred.credential_type() != CredentialType::Basic {
+        return Err(HandleError::CommitValidationFailed(
+            "expected BasicCredential".into(),
+        ));
+    }
+    let basic = BasicCredential::try_from(cred.clone())
+        .map_err(|e| HandleError::CommitValidationFailed(format!("BasicCredential: {e:?}")))?;
+    let auth = DeviceAuthorization::from_credential_bytes(basic.identity())?;
+    if auth.device_mls_pk.as_slice() != actual_sig_key {
+        return Err(HandleError::CommitValidationFailed(
+            "DeviceAuthorization device_mls_pk does not match MLS leaf signature key".into(),
+        ));
+    }
+    revocations.verify_unrevoked(&auth)?;
+    if let Some(rev) = extra_revocation
+        && rev.persona_pk == auth.persona_pk
+        && rev.revoked_device_mls_pk == auth.device_mls_pk
+        && auth.issued_seq <= rev.revoked_seq
+    {
+        return Err(HandleError::Auth(AuthError::Revoked {
+            issued_seq: auth.issued_seq,
+            revoked_seq: rev.revoked_seq,
+        }));
+    }
+    Ok(auth)
+}
+
+fn mls_join_config() -> MlsGroupJoinConfig {
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .max_past_epochs(OPENMLS_MAX_PAST_EPOCHS)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(
+            OPENMLS_OUT_OF_ORDER_TOLERANCE,
+            OPENMLS_MAX_FORWARD_DISTANCE,
+        ))
+        .build()
+}
+
+fn mls_create_config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(CHAT_CIPHERSUITE)
+        .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .max_past_epochs(OPENMLS_MAX_PAST_EPOCHS)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(
+            OPENMLS_OUT_OF_ORDER_TOLERANCE,
+            OPENMLS_MAX_FORWARD_DISTANCE,
+        ))
+        .build()
+}
+
+struct ValidatedCommitRoster {
+    added_personas: Vec<[u8; 32]>,
+    added_leaf_pks: Vec<[u8; 32]>,
+    removed_personas: Vec<[u8; 32]>,
+    removed_leaf_pks: Vec<[u8; 32]>,
+    remaining_personas: BTreeSet<[u8; 32]>,
+}
+
+fn active_leaves_of(
+    group: &MlsGroup,
+) -> Result<Vec<(LeafNodeIndex, DeviceAuthorization)>, HandleError> {
+    let mut out = Vec::new();
+    for m in group.members() {
+        let auth = parse_credential_auth(
+            &m.credential,
+            m.signature_key.as_slice(),
+            &RevocationRegistry::new(),
+            None,
+        )?;
+        out.push((m.index, auth));
+    }
+    Ok(out)
+}
+
+fn validate_staged_commit_on(
+    group: &MlsGroup,
+    staged: &StagedCommit,
+    target_roster: &impl CertifiedRoster,
+    revocations: &RevocationRegistry,
+    extra_revocation: Option<&DeviceRevocation>,
+) -> Result<ValidatedCommitRoster, HandleError> {
+    let mut current_map: BTreeMap<LeafNodeIndex, DeviceAuthorization> =
+        active_leaves_of(group)?.into_iter().collect();
+
+    let mut added_entries = Vec::new();
+    let mut added_personas_set = BTreeSet::new();
+    for add in staged.add_proposals() {
+        let leaf = add.add_proposal().key_package().leaf_node();
+        let auth = parse_credential_auth(
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            revocations,
+            extra_revocation,
+        )?;
+        if !target_roster.is_certified_member(&auth.persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "commit adds leaf for persona not in target roster".into(),
+            ));
+        }
+        added_personas_set.insert(auth.persona_pk);
+        added_entries.push(auth);
+    }
+
+    let mut removed_indices = BTreeSet::new();
+    let mut removed_leaf_pks = Vec::new();
+    let mut removed_personas_set = BTreeSet::new();
+
+    for rem in staged.remove_proposals() {
+        let idx = rem.remove_proposal().removed();
+        let auth = current_map.get(&idx).ok_or_else(|| {
+            HandleError::CommitValidationFailed("remove proposal targets unknown leaf".into())
+        })?;
+        let is_self_remove = match rem.sender() {
+            Sender::Member(sender_idx) => *sender_idx == idx,
+            _ => false,
+        };
+        let is_revoked = revocations.is_revoked(auth)
+            || extra_revocation.is_some_and(|rev| {
+                rev.persona_pk == auth.persona_pk
+                    && rev.revoked_device_mls_pk == auth.device_mls_pk
+                    && auth.issued_seq <= rev.revoked_seq
+            });
+        let is_re_add = added_personas_set.contains(&auth.persona_pk);
+        let allowed = !target_roster.is_certified_member(&auth.persona_pk)
+            || is_self_remove
+            || is_revoked
+            || is_re_add;
+        if !allowed {
+            return Err(HandleError::CommitValidationFailed(
+                "unauthorized leaf removal".into(),
+            ));
+        }
+        removed_indices.insert(idx);
+        removed_leaf_pks.push(auth.device_mls_pk);
+        removed_personas_set.insert(auth.persona_pk);
+    }
+
+    for qp in staged.queued_proposals() {
+        if matches!(qp.proposal(), Proposal::SelfRemove) {
+            let idx = match qp.sender() {
+                Sender::Member(sender_idx) => *sender_idx,
+                _ => {
+                    return Err(HandleError::CommitValidationFailed(
+                        "SelfRemove from non-member sender".into(),
+                    ));
+                }
+            };
+            let auth = current_map.get(&idx).ok_or_else(|| {
+                HandleError::CommitValidationFailed("SelfRemove targets unknown leaf".into())
+            })?;
+            if removed_indices.insert(idx) {
+                removed_leaf_pks.push(auth.device_mls_pk);
+                removed_personas_set.insert(auth.persona_pk);
+            }
+        }
+    }
+
+    for idx in &removed_indices {
+        current_map.remove(idx);
+    }
+
+    for auth in current_map.values() {
+        if !target_roster.is_certified_member(&auth.persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "partial persona removal rejected: inactive persona still has active leaves".into(),
+            ));
+        }
+    }
+
+    let mut persona_counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    let mut remaining_personas: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut total_leaves = 0usize;
+    for auth in current_map.values() {
+        *persona_counts.entry(auth.persona_pk).or_insert(0) += 1;
+        remaining_personas.insert(auth.persona_pk);
+        total_leaves += 1;
+    }
+
+    let mut added_personas = Vec::new();
+    let mut added_leaf_pks = Vec::new();
+    for auth in added_entries {
+        let cnt = persona_counts.entry(auth.persona_pk).or_insert(0);
+        *cnt += 1;
+        if *cnt > MAX_DEVICES_PER_PERSONA {
+            return Err(HandleError::PersonaLeafLimitExceeded { count: *cnt });
+        }
+        remaining_personas.insert(auth.persona_pk);
+        total_leaves += 1;
+        if total_leaves > MAX_GROUP_LEAVES {
+            return Err(HandleError::GroupLeafLimitExceeded {
+                count: total_leaves,
+            });
+        }
+        added_personas.push(auth.persona_pk);
+        added_leaf_pks.push(auth.device_mls_pk);
+    }
+
+    for upd in staged.update_proposals() {
+        let leaf = upd.update_proposal().leaf_node();
+        let auth = parse_credential_auth(
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            revocations,
+            extra_revocation,
+        )?;
+        if !target_roster.is_certified_member(&auth.persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "commit update proposal for persona not in target roster".into(),
+            ));
+        }
+        if let Sender::Member(idx) = upd.sender()
+            && let Some(existing) = current_map.get(idx)
+            && existing.persona_pk != auth.persona_pk
+        {
+            return Err(HandleError::CommitValidationFailed(
+                "update proposal cannot swap persona_pk".into(),
+            ));
+        }
+    }
+    if let Some(leaf) = staged.update_path_leaf_node() {
+        let auth = parse_credential_auth(
+            leaf.credential(),
+            leaf.signature_key().as_slice(),
+            revocations,
+            extra_revocation,
+        )?;
+        if !target_roster.is_certified_member(&auth.persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "commit update path for persona not in target roster".into(),
+            ));
+        }
+    }
+
+    Ok(ValidatedCommitRoster {
+        added_personas,
+        added_leaf_pks,
+        removed_personas: removed_personas_set.into_iter().collect(),
+        removed_leaf_pks,
+        remaining_personas,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedGroupState {
+    is_one_to_one: bool,
+    archived: bool,
+    join_epoch: u64,
+    removed_leaves: BTreeMap<[u8; 32], u64>,
+    join_frontier: Vec<[u8; 32]>,
+    history: PersistedCausalHistory,
+}
+
+/// Transactional encrypted group handle backed by [`EncryptedRedbStorage`].
+pub struct ChatGroupHandle {
+    group: MlsGroup,
+    tracked: TrackedGroupHandle,
+    is_one_to_one: bool,
+    archived: bool,
+    join_epoch: u64,
+    chat_archive: Vec<Envelope>,
+    app_artifacts: Vec<AppArtifact>,
+    removed_leaves: BTreeMap<[u8; 32], u64>,
+    join_frontier: BTreeSet<[u8; 32]>,
+    pending_sync_requests: BTreeSet<[u8; 32]>,
+    history: CausalHistory,
+    ciphertext_cache: CiphertextCache,
+    rollback_snapshots: ForkSnapshotRing<EpochRollbackSnapshot>,
+    local_branch_envelopes: BTreeMap<u64, Vec<Envelope>>,
+    pending_events: VecDeque<ChatEvent>,
+}
+
+impl ChatGroupHandle {
+    fn export_persisted_state(&self) -> PersistedGroupState {
+        PersistedGroupState {
+            is_one_to_one: self.is_one_to_one,
+            archived: self.archived,
+            join_epoch: self.join_epoch,
+            removed_leaves: self.removed_leaves.clone(),
+            join_frontier: self.join_frontier.iter().copied().collect(),
+            history: self.history.export_persisted(),
+        }
+    }
+
+    fn stage_persisted_state(&self, storage: &EncryptedRedbStorage) -> Result<(), HandleError> {
+        let bytes = to_det_vec(&self.export_persisted_state())?;
+        storage.put_group_meta(self.group_id(), bytes)?;
+        Ok(())
+    }
+
+    fn record_commit_leaves(
+        &mut self,
+        merged_epoch: u64,
+        removed_leaf_pks: Vec<[u8; 32]>,
+        added_leaf_pks: Vec<[u8; 32]>,
+    ) {
+        for pk in removed_leaf_pks {
+            self.removed_leaves.insert(pk, merged_epoch);
+        }
+        for pk in added_leaf_pks {
+            self.removed_leaves.remove(&pk);
+        }
+    }
+
+    fn rebuild_archives_from_history(
+        group_id: &[u8],
+        history: &CausalHistory,
+    ) -> Result<(Vec<Envelope>, Vec<AppArtifact>), HandleError> {
+        let mut chat_archive = Vec::new();
+        let mut app_artifacts = Vec::new();
+        for id in history.released_order() {
+            if let Some(stored) = history.get(id) {
+                match &stored.envelope.channel {
+                    Channel::Chat => chat_archive.push(stored.envelope.clone()),
+                    Channel::AppState(_) => {
+                        let art = stored.envelope.decode_app_artifact(group_id)?;
+                        app_artifacts.push(art);
+                    }
+                    Channel::Control => {}
+                }
+            }
+        }
+        Ok((chat_archive, app_artifacts))
+    }
+
+    fn reload_from_committed_storage(&mut self, device: &ChatDevice) -> Result<(), HandleError> {
+        let gid = GroupId::from_slice(self.group_id());
+        let group = MlsGroup::load(device.storage(), &gid)
+            .map_err(|e| HandleError::OpenMls(format!("MlsGroup::load: {e:?}")))?
+            .ok_or_else(|| HandleError::OpenMls("group missing from committed storage".into()))?;
+        if let Some(bytes) = device.storage().get_group_meta(self.group_id())? {
+            let state: PersistedGroupState = from_det_slice(&bytes, MAX_WIRE_FRAME_BYTES)?;
+            let history = CausalHistory::from_persisted(self.group_id().to_vec(), state.history)?;
+            let (chat_archive, app_artifacts) =
+                Self::rebuild_archives_from_history(self.group_id(), &history)?;
+            self.is_one_to_one = state.is_one_to_one;
+            self.archived = state.archived;
+            self.join_epoch = state.join_epoch;
+            self.removed_leaves = state.removed_leaves;
+            self.join_frontier = state.join_frontier.into_iter().collect();
+            self.history = history;
+            self.chat_archive = chat_archive;
+            self.app_artifacts = app_artifacts;
+        }
+        self.group = group;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(())
+    }
+
+    /// Create and persist a new MLS group for `group_id_bytes`.
+    pub fn create_group(
+        device: &ChatDevice,
+        group_id_bytes: &[u8],
+        is_one_to_one: bool,
+        roster: &impl CertifiedRoster,
+    ) -> Result<Self, HandleError> {
+        if !roster.is_certified_member(&device.persona_pk()) {
+            return Err(HandleError::CommitValidationFailed(
+                "creator persona not in initial roster".into(),
+            ));
+        }
+        let group_id = GroupId::from_slice(group_id_bytes);
+        let tx = device.storage().begin_tx()?;
+        let group = MlsGroup::new_with_group_id(
+            &device.provider,
+            &device.signer,
+            &mls_create_config(),
+            group_id,
+            device.credential_with_key.clone(),
+        )
+        .map_err(|e| HandleError::OpenMls(format!("MlsGroup::new_with_group_id: {e:?}")))?;
+        let tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
+        let handle = Self {
+            group,
+            tracked,
+            is_one_to_one,
+            archived: false,
+            join_epoch: 0,
+            chat_archive: Vec::new(),
+            app_artifacts: Vec::new(),
+            removed_leaves: BTreeMap::new(),
+            join_frontier: BTreeSet::new(),
+            pending_sync_requests: BTreeSet::new(),
+            history: CausalHistory::new(group_id_bytes.to_vec(), BTreeSet::new()),
+            ciphertext_cache: CiphertextCache::new(),
+            rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
+            local_branch_envelopes: BTreeMap::new(),
+            pending_events: VecDeque::new(),
+        };
+        handle.stage_persisted_state(device.storage())?;
+        tx.commit()?;
+        let mut handle = handle;
+        handle.tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
+        Ok(handle)
+    }
+
+    /// Join an existing MLS group from a `Welcome` frame and persist state transactionally.
+    pub fn join_from_welcome(
+        device: &ChatDevice,
+        welcome_bytes: &[u8],
+        expected_group_id: Option<&[u8]>,
+        is_one_to_one: bool,
+        roster: &impl CertifiedRoster,
+    ) -> Result<Self, HandleError> {
+        Self::join_from_welcome_inner(
+            device,
+            welcome_bytes,
+            expected_group_id,
+            is_one_to_one,
+            roster,
+            false,
+        )
+    }
+
+    /// Rejoin a group from a `Welcome` (e.g., after `re-add` fork recovery), replacing any
+    /// stale local group state for the same `group_id` in provider storage.
+    pub fn rejoin_from_welcome(
+        device: &ChatDevice,
+        welcome_bytes: &[u8],
+        expected_group_id: Option<&[u8]>,
+        is_one_to_one: bool,
+        roster: &impl CertifiedRoster,
+    ) -> Result<Self, HandleError> {
+        Self::join_from_welcome_inner(
+            device,
+            welcome_bytes,
+            expected_group_id,
+            is_one_to_one,
+            roster,
+            true,
+        )
+    }
+
+    /// Reload a persisted [`ChatGroupHandle`] from `device`'s encrypted storage after restart.
+    pub fn load_from_storage(
+        device: &ChatDevice,
+        group_id_bytes: &[u8],
+        is_one_to_one: bool,
+    ) -> Result<Option<Self>, HandleError> {
+        let gid = GroupId::from_slice(group_id_bytes);
+        let Some(group) = MlsGroup::load(device.storage(), &gid)
+            .map_err(|e| HandleError::OpenMls(format!("MlsGroup::load: {e:?}")))?
+        else {
+            return Ok(None);
+        };
+        let tracked = device.storage().bind_group_handle(group_id_bytes.to_vec());
+        if let Some(bytes) = device.storage().get_group_meta(group_id_bytes)? {
+            let state: PersistedGroupState = from_det_slice(&bytes, MAX_WIRE_FRAME_BYTES)?;
+            let history = CausalHistory::from_persisted(group_id_bytes.to_vec(), state.history)?;
+            let (chat_archive, app_artifacts) =
+                Self::rebuild_archives_from_history(group_id_bytes, &history)?;
+            Ok(Some(Self {
+                group,
+                tracked,
+                is_one_to_one: state.is_one_to_one,
+                archived: state.archived,
+                join_epoch: state.join_epoch,
+                chat_archive,
+                app_artifacts,
+                removed_leaves: state.removed_leaves,
+                join_frontier: state.join_frontier.into_iter().collect(),
+                pending_sync_requests: BTreeSet::new(),
+                history,
+                ciphertext_cache: CiphertextCache::new(),
+                rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
+                local_branch_envelopes: BTreeMap::new(),
+                pending_events: VecDeque::new(),
+            }))
+        } else {
+            let join_epoch = group.epoch().as_u64();
+            Ok(Some(Self {
+                group,
+                tracked,
+                is_one_to_one,
+                archived: false,
+                join_epoch,
+                chat_archive: Vec::new(),
+                app_artifacts: Vec::new(),
+                removed_leaves: BTreeMap::new(),
+                join_frontier: BTreeSet::new(),
+                pending_sync_requests: BTreeSet::new(),
+                history: CausalHistory::new(group_id_bytes.to_vec(), BTreeSet::new()),
+                ciphertext_cache: CiphertextCache::new(),
+                rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
+                local_branch_envelopes: BTreeMap::new(),
+                pending_events: VecDeque::new(),
+            }))
+        }
+    }
+
+    fn join_from_welcome_inner(
+        device: &ChatDevice,
+        welcome_bytes: &[u8],
+        expected_group_id: Option<&[u8]>,
+        is_one_to_one: bool,
+        roster: &impl CertifiedRoster,
+        replace_old: bool,
+    ) -> Result<Self, HandleError> {
+        if welcome_bytes.len() > MAX_WELCOME_FRAME_BYTES {
+            return Err(HandleError::FrameTooLarge {
+                len: welcome_bytes.len(),
+                max: MAX_WELCOME_FRAME_BYTES,
+            });
+        }
+        let msg_in = MlsMessageIn::tls_deserialize_exact(welcome_bytes)
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let welcome = match msg_in.extract() {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => return Err(HandleError::UnexpectedMessageType),
+        };
+        let tx = device.storage().begin_tx()?;
+        let mut builder =
+            StagedWelcome::build_from_welcome(&device.provider, &mls_join_config(), welcome)
+                .map_err(|e| {
+                    HandleError::OpenMls(format!("StagedWelcome::build_from_welcome: {e:?}"))
+                })?;
+        if replace_old {
+            builder = builder.replace_old_group();
+        }
+        let staged = builder
+            .build()
+            .map_err(|e| HandleError::OpenMls(format!("StagedWelcome::build: {e:?}")))?;
+
+        if let Some(expected) = expected_group_id
+            && staged.group_context().group_id().as_slice() != expected
+        {
+            return Err(HandleError::WelcomeValidationFailed(
+                "welcome group_id does not match expected group_id".into(),
+            ));
+        }
+
+        let mut persona_counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        let mut total_leaves = 0usize;
+        for member in staged.members() {
+            let auth = parse_credential_auth(
+                &member.credential,
+                member.signature_key.as_slice(),
+                &device.revocations,
+                None,
+            )
+            .map_err(|e| HandleError::WelcomeValidationFailed(e.to_string()))?;
+            if !roster.is_certified_member(&auth.persona_pk) {
+                return Err(HandleError::WelcomeValidationFailed(
+                    "welcome includes persona not in roster".into(),
+                ));
+            }
+            let cnt = persona_counts.entry(auth.persona_pk).or_insert(0);
+            *cnt += 1;
+            if *cnt > MAX_DEVICES_PER_PERSONA {
+                return Err(HandleError::PersonaLeafLimitExceeded { count: *cnt });
+            }
+            total_leaves += 1;
+            if total_leaves > MAX_GROUP_LEAVES {
+                return Err(HandleError::GroupLeafLimitExceeded {
+                    count: total_leaves,
+                });
+            }
+        }
+
+        let group = staged
+            .into_group(&device.provider)
+            .map_err(|e| HandleError::OpenMls(format!("into_group: {e:?}")))?;
+        let join_epoch = group.epoch().as_u64();
+        let gid_bytes = group.group_id().as_slice().to_vec();
+        let tracked = device.storage().bind_group_handle(gid_bytes.clone());
+
+        let handle = Self {
+            group,
+            tracked,
+            is_one_to_one,
+            archived: false,
+            join_epoch,
+            chat_archive: Vec::new(),
+            app_artifacts: Vec::new(),
+            removed_leaves: BTreeMap::new(),
+            join_frontier: BTreeSet::new(),
+            pending_sync_requests: BTreeSet::new(),
+            history: CausalHistory::new(gid_bytes.clone(), BTreeSet::new()),
+            ciphertext_cache: CiphertextCache::new(),
+            rollback_snapshots: ForkSnapshotRing::with_capacity(MAX_FORK_ROLLBACK_EPOCHS),
+            local_branch_envelopes: BTreeMap::new(),
+            pending_events: VecDeque::new(),
+        };
+        handle.stage_persisted_state(device.storage())?;
+        tx.commit()?;
+        let mut handle = handle;
+        handle.tracked = device.storage().bind_group_handle(gid_bytes);
+        Ok(handle)
+    }
+
+    /// Return the current MLS epoch.
+    pub fn epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    /// Return `true` if the group is archived/terminated.
+    pub fn is_archived(&self) -> bool {
+        self.archived
+    }
+
+    /// Return the group identifier bytes.
+    pub fn group_id(&self) -> &[u8] {
+        self.group.group_id().as_slice()
+    }
+
+    /// Return all delivered `Channel::Chat` envelopes.
+    pub fn chat_archive(&self) -> &[Envelope] {
+        &self.chat_archive
+    }
+
+    /// Return all delivered verified [`AppArtifact`] values.
+    pub fn app_artifacts(&self) -> &[AppArtifact] {
+        &self.app_artifacts
+    }
+
+    /// Borrow the group's [`CausalHistory`].
+    pub fn history(&self) -> &CausalHistory {
+        &self.history
+    }
+
+    /// Borrow the group's [`CiphertextCache`].
+    pub fn ciphertext_cache(&self) -> &CiphertextCache {
+        &self.ciphertext_cache
+    }
+
+    /// Return this device's MLS leaf index in the group.
+    pub fn own_leaf_index(&self) -> LeafNodeIndex {
+        self.group.own_leaf_index()
+    }
+
+    /// Drain any additional [`ChatEvent`]s released by causal DAG cascades.
+    pub fn drain_events(&mut self) -> Vec<ChatEvent> {
+        self.pending_events.drain(..).collect()
+    }
+
+    /// Return all active MLS leaf indices paired with their verified [`DeviceAuthorization`].
+    pub fn active_leaves(&self) -> Result<Vec<(LeafNodeIndex, DeviceAuthorization)>, HandleError> {
+        active_leaves_of(&self.group)
+    }
+
+    fn capture_rollback_snapshot(&mut self, device: &ChatDevice) -> Result<(), HandleError> {
+        let snap = EpochRollbackSnapshot::capture(device.storage(), self.group_id(), self.epoch())?;
+        self.rollback_snapshots.push(snap.epoch, snap);
+        Ok(())
+    }
+
+    fn validate_and_merge_pending_commit(
+        &mut self,
+        device: &ChatDevice,
+        target_roster: &impl CertifiedRoster,
+        extra_revocation: Option<&DeviceRevocation>,
+    ) -> Result<MergedCommitLeaves, HandleError> {
+        let mut removed_leaf_pks = Vec::new();
+        let mut added_leaf_pks = Vec::new();
+        if let Some(pending) = self.group.pending_commit() {
+            match validate_staged_commit_on(
+                &self.group,
+                pending,
+                target_roster,
+                &device.revocations,
+                extra_revocation,
+            ) {
+                Ok(v) => {
+                    removed_leaf_pks = v.removed_leaf_pks;
+                    added_leaf_pks = v.added_leaf_pks;
+                }
+                Err(e) => {
+                    let _ = self.group.clear_pending_commit(device.provider.storage());
+                    return Err(e);
+                }
+            }
+        }
+        self.capture_rollback_snapshot(device)?;
+        self.group
+            .merge_pending_commit(&device.provider)
+            .map_err(|e| HandleError::OpenMls(format!("merge_pending_commit: {e:?}")))?;
+        Ok((removed_leaf_pks, added_leaf_pks))
+    }
+
+    /// Add one or more `KeyPackage`s, validate the resulting commit & frame sizes, persist, then merge.
+    pub fn add_leaves(
+        &mut self,
+        device: &ChatDevice,
+        key_package_bytes: &[&[u8]],
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<(Vec<u8>, Vec<u8>), HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let mut key_packages = Vec::with_capacity(key_package_bytes.len());
+        for raw in key_package_bytes {
+            if raw.len() > MAX_WIRE_FRAME_BYTES {
+                return Err(HandleError::FrameTooLarge {
+                    len: raw.len(),
+                    max: MAX_WIRE_FRAME_BYTES,
+                });
+            }
+            let msg_in = MlsMessageIn::tls_deserialize_exact(raw)
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            let kp_in = match msg_in.extract() {
+                MlsMessageBodyIn::KeyPackage(kp) => kp,
+                _ => return Err(HandleError::UnexpectedMessageType),
+            };
+            let kp = kp_in
+                .validate(device.provider.crypto(), ProtocolVersion::Mls10)
+                .map_err(|e| HandleError::OpenMls(format!("KeyPackage::validate: {e:?}")))?;
+            let auth = parse_credential_auth(
+                kp.leaf_node().credential(),
+                kp.leaf_node().signature_key().as_slice(),
+                &device.revocations,
+                None,
+            )?;
+            if !target_roster.is_certified_member(&auth.persona_pk) {
+                return Err(HandleError::CommitValidationFailed(
+                    "cannot add leaf for persona not in target roster".into(),
+                ));
+            }
+            key_packages.push(kp);
+        }
+
+        let tx = device.storage().begin_tx()?;
+        let (commit_out, welcome_out, _group_info) = self
+            .group
+            .add_members(&device.provider, &device.signer, &key_packages)
+            .map_err(|e| HandleError::OpenMls(format!("add_members: {e:?}")))?;
+
+        let commit_res = (|| -> Result<(Vec<u8>, Vec<u8>), HandleError> {
+            let mls_commit = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            let wire_commit = WireFrame::Mls(mls_commit).encode_bounded()?;
+            let welcome_bytes = welcome_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            if welcome_bytes.len() > MAX_WELCOME_FRAME_BYTES {
+                return Err(HandleError::FrameTooLarge {
+                    len: welcome_bytes.len(),
+                    max: MAX_WELCOME_FRAME_BYTES,
+                });
+            }
+            Ok((wire_commit, welcome_bytes))
+        })();
+
+        let (wire_commit, welcome_bytes) = match commit_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, None)?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_commit.clone())?;
+        device.storage().stage_outbox_frame(welcome_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok((wire_commit, welcome_bytes))
+    }
+
+    /// Remove a single revoked device leaf while keeping the persona's other active leaves.
+    pub fn revoke_device(
+        &mut self,
+        device: &mut ChatDevice,
+        revocation: &DeviceRevocation,
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<u8>, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        revocation.verify()?;
+
+        let (target_idx, target_auth) = self
+            .active_leaves()?
+            .into_iter()
+            .find(|(_, auth)| {
+                auth.persona_pk == revocation.persona_pk
+                    && auth.device_mls_pk == revocation.revoked_device_mls_pk
+            })
+            .ok_or_else(|| {
+                HandleError::CommitValidationFailed("revoked device leaf not found in group".into())
+            })?;
+
+        if target_auth.issued_seq > revocation.revoked_seq {
+            return Err(HandleError::CommitValidationFailed(
+                "stale revocation: revoked_seq < leaf issued_seq".into(),
+            ));
+        }
+
+        let tx = device.storage().begin_tx()?;
+        let (commit_out, _welcome, _gi) = self
+            .group
+            .remove_members(&device.provider, &device.signer, &[target_idx])
+            .map_err(|e| HandleError::OpenMls(format!("remove_members: {e:?}")))?;
+
+        let wire_res = (|| -> Result<Vec<u8>, HandleError> {
+            let mls_commit = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            WireFrame::RevocationCommit {
+                revocation: revocation.clone(),
+                commit: mls_commit,
+            }
+            .encode_bounded()
+        })();
+
+        let wire_bytes = match wire_res {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, Some(revocation))?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        device.record_revocation(revocation, target_roster)?;
+        Ok(wire_bytes)
+    }
+
+    /// Remove all MLS leaves belonging to `target_persona_pk` in a single Commit.
+    pub fn remove_persona(
+        &mut self,
+        device: &ChatDevice,
+        target_persona_pk: [u8; 32],
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<u8>, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        if target_roster.is_certified_member(&target_persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "cannot remove persona that is still active in target_roster".into(),
+            ));
+        }
+
+        let mut indices = Vec::new();
+        for (idx, auth) in self.active_leaves()? {
+            if auth.persona_pk == target_persona_pk {
+                indices.push(idx);
+            }
+        }
+        if indices.is_empty() {
+            return Err(HandleError::CommitValidationFailed(
+                "target persona has no active leaves".into(),
+            ));
+        }
+
+        let tx = device.storage().begin_tx()?;
+        let (commit_out, _welcome, _gi) = self
+            .group
+            .remove_members(&device.provider, &device.signer, &indices)
+            .map_err(|e| HandleError::OpenMls(format!("remove_members: {e:?}")))?;
+
+        let wire_res = (|| -> Result<Vec<u8>, HandleError> {
+            let mls_commit = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            WireFrame::Mls(mls_commit).encode_bounded()
+        })();
+
+        let wire_bytes = match wire_res {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, None)?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(wire_bytes)
+    }
+
+    /// Commit queued pending proposals (e.g. `Remove` in groups of size >= 3).
+    pub fn commit_pending_proposals(
+        &mut self,
+        device: &ChatDevice,
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<u8>, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+
+        let tx = device.storage().begin_tx()?;
+        let (commit_out, _welcome, _gi) = self
+            .group
+            .commit_to_pending_proposals(&device.provider, &device.signer)
+            .map_err(|e| HandleError::OpenMls(format!("commit_to_pending_proposals: {e:?}")))?;
+
+        let wire_res = (|| -> Result<Vec<u8>, HandleError> {
+            let mls_commit = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            WireFrame::Mls(mls_commit).encode_bounded()
+        })();
+
+        let wire_bytes = match wire_res {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, None)?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(wire_bytes)
+    }
+
+    /// Construct a Commit removing arbitrary leaf indices without checking full-persona removal.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn build_unchecked_remove_commit_for_test(
+        &mut self,
+        device: &ChatDevice,
+        indices: &[LeafNodeIndex],
+    ) -> Result<Vec<u8>, HandleError> {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let tx = device.storage().begin_tx()?;
+        let (commit_out, _welcome, _gi) = self
+            .group
+            .remove_members(&device.provider, &device.signer, indices)
+            .map_err(|e| HandleError::OpenMls(format!("remove_members: {e:?}")))?;
+        self.group
+            .merge_pending_commit(&device.provider)
+            .map_err(|e| HandleError::OpenMls(format!("merge_pending_commit: {e:?}")))?;
+        let mls_commit = commit_out
+            .tls_serialize_detached()
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let wire = WireFrame::Mls(mls_commit).encode_bounded()?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(wire)
+    }
+
+    /// Leave the group: archives locally immediately and returns a signed MLS Remove proposal.
+    pub fn leave_group(&mut self, device: &ChatDevice) -> Result<Vec<u8>, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let tx = device.storage().begin_tx()?;
+        let msg_out = self
+            .group
+            .leave_group(&device.provider, &device.signer)
+            .map_err(|e| HandleError::OpenMls(format!("leave_group: {e:?}")))?;
+        let mls_bytes = msg_out
+            .tls_serialize_detached()
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let wire_bytes = WireFrame::Mls(mls_bytes).encode_bounded()?;
+        self.archived = true;
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(wire_bytes)
+    }
+
+    /// Encrypt and persist a `Channel::Chat` message.
+    pub fn send_chat(
+        &mut self,
+        device: &ChatDevice,
+        text: &str,
+        parents: Vec<[u8; 32]>,
+    ) -> Result<(Envelope, Vec<u8>), HandleError> {
+        self.send_envelope(device, Channel::Chat, text.as_bytes().to_vec(), parents)
+    }
+
+    /// Encrypt and persist a `Channel::AppState` message carrying a group-bound [`AppArtifact`].
+    pub fn send_app_state(
+        &mut self,
+        device: &ChatDevice,
+        artifact: &AppArtifact,
+        parents: Vec<[u8; 32]>,
+    ) -> Result<(Envelope, Vec<u8>), HandleError> {
+        artifact.verify_for_group(self.group_id())?;
+        let body = to_det_vec(artifact)?;
+        self.send_envelope(
+            device,
+            Channel::AppState(artifact.namespace.clone()),
+            body,
+            parents,
+        )
+    }
+
+    fn send_envelope(
+        &mut self,
+        device: &ChatDevice,
+        channel: Channel,
+        body: Vec<u8>,
+        parents: Vec<[u8; 32]>,
+    ) -> Result<(Envelope, Vec<u8>), HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let epoch = self.epoch();
+        let env = Envelope::new(
+            self.group_id().to_vec(),
+            channel,
+            epoch,
+            device.persona_pk(),
+            device.device_mls_pk(),
+            parents,
+            body,
+        )?;
+        let payload_bytes = env.to_cbor_bytes()?;
+
+        let tx = device.storage().begin_tx()?;
+        let msg_out = self
+            .group
+            .create_message(&device.provider, &device.signer, &payload_bytes)
+            .map_err(|e| HandleError::OpenMls(format!("create_message: {e:?}")))?;
+        let mls_bytes = msg_out
+            .tls_serialize_detached()
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let wire_bytes = WireFrame::Mls(mls_bytes).encode_bounded()?;
+        if !matches!(env.channel, Channel::Control) {
+            self.ciphertext_cache
+                .insert(env.msg_id, epoch, wire_bytes.clone());
+            let _ = self
+                .history
+                .insert_live(VerifiedLiveEnvelope::from_authenticated_mls(env.clone()));
+            self.local_branch_envelopes
+                .entry(epoch)
+                .or_default()
+                .push(env.clone());
+            self.stage_persisted_state(device.storage())?;
+        }
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok((env, wire_bytes))
+    }
+
+    /// Issue a self-update Commit (useful for PCS rotation or concurrent commit handling).
+    pub fn self_update_commit(
+        &mut self,
+        device: &ChatDevice,
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<u8>, HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+
+        let tx = device.storage().begin_tx()?;
+        let bundle = self
+            .group
+            .self_update(
+                &device.provider,
+                &device.signer,
+                LeafNodeParameters::default(),
+            )
+            .map_err(|e| HandleError::OpenMls(format!("self_update: {e:?}")))?;
+        let (commit_out, _welcome, _gi) = bundle.into_contents();
+        let mls_commit = match commit_out.tls_serialize_detached() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(HandleError::TlsCodec(e.to_string()));
+            }
+        };
+        let wire_bytes = match WireFrame::Mls(mls_commit).encode_bounded() {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, None)?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(wire_bytes)
+    }
+
+    /// Transactional, group-scoped fast-path fork recovery within [`MAX_FORK_ROLLBACK_EPOCHS`].
+    ///
+    /// Restores and validates `winning_commit_bytes` inside a staged [`EncryptedRedbStorage`]
+    /// transaction; if validation or merge fails, the transaction rolls back automatically so
+    /// live group state, other groups on `device`, and the rollback snapshot remain untouched.
+    pub fn recover_from_fork(
+        &mut self,
+        device: &mut ChatDevice,
+        winning_commit_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<Vec<u8>>, HandleError> {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let losing_epoch = self.epoch();
+        let snap = self
+            .rollback_snapshots
+            .latest()
+            .map(|(_, s)| s.clone())
+            .ok_or_else(|| {
+                HandleError::OpenMls(
+                    "no rollback snapshot available within MAX_FORK_ROLLBACK_EPOCHS".into(),
+                )
+            })?;
+        if snap.epoch + 1 != losing_epoch {
+            return Err(HandleError::OpenMls(
+                "rollback snapshot epoch does not match parent of current epoch".into(),
+            ));
+        }
+
+        let wire = WireFrame::decode_bounded(winning_commit_bytes)?;
+        let (mls_bytes, pending_revocation) = match wire {
+            WireFrame::Mls(b) => (b, None),
+            WireFrame::RevocationCommit { revocation, commit } => {
+                revocation.verify()?;
+                (commit, Some(revocation))
+            }
+        };
+        let msg_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let proto_msg = msg_in
+            .try_into_protocol_message()
+            .map_err(|e| HandleError::OpenMls(format!("try_into_protocol_message: {e:?}")))?;
+
+        let tx = device.storage().begin_tx()?;
+        let pre_merge_res: Result<(MlsGroup, ValidatedCommitRoster, bool), HandleError> = (|| {
+            snap.restore_into(device.storage())?;
+            let gid = GroupId::from_slice(self.group_id());
+            let mut temp_group = MlsGroup::load(device.storage(), &gid)
+                .map_err(|e| HandleError::OpenMls(format!("MlsGroup::load: {e:?}")))?
+                .ok_or_else(|| {
+                    HandleError::OpenMls("group missing from restored snapshot".into())
+                })?;
+            let processed = temp_group
+                .process_message(&device.provider, proto_msg)
+                .map_err(|e| HandleError::OpenMls(format!("process_message: {e:?}")))?;
+            match processed.into_content() {
+                ProcessedMessageContent::StagedCommitMessage(staged) => {
+                    let v = validate_staged_commit_on(
+                        &temp_group,
+                        &staged,
+                        target_roster,
+                        &device.revocations,
+                        pending_revocation.as_ref(),
+                    )?;
+                    let self_removed = staged.self_removed();
+                    temp_group
+                        .merge_staged_commit(&device.provider, *staged)
+                        .map_err(|e| HandleError::OpenMls(format!("merge_staged_commit: {e:?}")))?;
+                    Ok((temp_group, v, self_removed))
+                }
+                _ => Err(HandleError::UnexpectedMessageType),
+            }
+        })(
+        );
+
+        let (temp_group, v, self_removed) = match pre_merge_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                tx.rollback();
+                // Clean pre-commit rollback leaves persisted state unchanged for this group.
+                self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+                return Err(err);
+            }
+        };
+
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+
+        if let Some(rev) = pending_revocation {
+            device.record_revocation(&rev, target_roster)?;
+        }
+        self.group = temp_group;
+        let _ = self.rollback_snapshots.take(snap.epoch);
+        if self_removed || (self.is_one_to_one && v.remaining_personas.len() <= 1) {
+            self.archived = true;
+        }
+        self.record_commit_leaves(self.epoch(), v.removed_leaf_pks, v.added_leaf_pks);
+        {
+            let tx_state = device.storage().begin_tx()?;
+            self.stage_persisted_state(device.storage())?;
+            tx_state.commit()?;
+            self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        }
+
+        let mut resent_frames = Vec::new();
+        if let Some(local_envs) = self.local_branch_envelopes.remove(&losing_epoch) {
+            let losing_ids: BTreeSet<[u8; 32]> = local_envs.iter().map(|e| e.msg_id).collect();
+            let canonical_frontier: Vec<[u8; 32]> = self
+                .history
+                .frontier()
+                .into_iter()
+                .filter(|id| !losing_ids.contains(id))
+                .collect();
+            for env in local_envs {
+                if matches!(env.channel, Channel::Control) {
+                    continue;
+                }
+                let had_losing_parent = env.parents.iter().any(|p| losing_ids.contains(p));
+                let mut parents: Vec<[u8; 32]> = env
+                    .parents
+                    .into_iter()
+                    .filter(|p| !losing_ids.contains(p))
+                    .collect();
+                if had_losing_parent {
+                    parents.extend(canonical_frontier.iter().copied());
+                }
+                let (_, wire_bytes) = self.send_envelope(device, env.channel, env.body, parents)?;
+                resent_frames.push(wire_bytes);
+            }
+        }
+        Ok(resent_frames)
+    }
+
+    /// Fallback fork recovery: atomically remove a forked leaf and re-add it with a fresh `KeyPackage`.
+    pub fn re_add_forked_leaf(
+        &mut self,
+        device: &ChatDevice,
+        forked_leaf_idx: LeafNodeIndex,
+        fresh_kp_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<(Vec<u8>, Vec<u8>), HandleError> {
+        if self.archived {
+            return Err(HandleError::GroupArchived);
+        }
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        if fresh_kp_bytes.len() > MAX_WIRE_FRAME_BYTES {
+            return Err(HandleError::FrameTooLarge {
+                len: fresh_kp_bytes.len(),
+                max: MAX_WIRE_FRAME_BYTES,
+            });
+        }
+        let msg_in = MlsMessageIn::tls_deserialize_exact(fresh_kp_bytes)
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let kp_in = match msg_in.extract() {
+            MlsMessageBodyIn::KeyPackage(kp) => kp,
+            _ => return Err(HandleError::UnexpectedMessageType),
+        };
+        let kp = kp_in
+            .validate(device.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|e| HandleError::OpenMls(format!("KeyPackage::validate: {e:?}")))?;
+        let auth = parse_credential_auth(
+            kp.leaf_node().credential(),
+            kp.leaf_node().signature_key().as_slice(),
+            &device.revocations,
+            None,
+        )?;
+        if !target_roster.is_certified_member(&auth.persona_pk) {
+            return Err(HandleError::CommitValidationFailed(
+                "re-add persona not in target roster".into(),
+            ));
+        }
+
+        let tx = device.storage().begin_tx()?;
+        let staged = self
+            .group
+            .commit_builder()
+            .propose_removals([forked_leaf_idx])
+            .propose_adds([kp])
+            .load_psks(device.provider.storage())
+            .map_err(|e| HandleError::OpenMls(format!("load_psks: {e:?}")))?
+            .build(
+                device.provider.rand(),
+                device.provider.crypto(),
+                &device.signer,
+                |_| true,
+            )
+            .map_err(|e| HandleError::OpenMls(format!("commit_builder build: {e:?}")))?
+            .stage_commit(&device.provider)
+            .map_err(|e| HandleError::OpenMls(format!("stage_commit: {e:?}")))?;
+
+        let welcome_out = staged
+            .to_welcome_msg()
+            .ok_or_else(|| HandleError::OpenMls("expected Welcome from re-add commit".into()))?;
+        let (commit_out, _welcome_opt, _gi) = staged.into_contents();
+
+        let wire_res = (|| -> Result<(Vec<u8>, Vec<u8>), HandleError> {
+            let mls_commit = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            let wire_commit = WireFrame::Mls(mls_commit).encode_bounded()?;
+            let welcome_bytes = welcome_out
+                .tls_serialize_detached()
+                .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+            if welcome_bytes.len() > MAX_WELCOME_FRAME_BYTES {
+                return Err(HandleError::FrameTooLarge {
+                    len: welcome_bytes.len(),
+                    max: MAX_WELCOME_FRAME_BYTES,
+                });
+            }
+            Ok((wire_commit, welcome_bytes))
+        })();
+
+        let (wire_commit, welcome_bytes) = match wire_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self.group.clear_pending_commit(device.provider.storage());
+                return Err(e);
+            }
+        };
+
+        let (removed_leaf_pks, added_leaf_pks) =
+            self.validate_and_merge_pending_commit(device, target_roster, None)?;
+        self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+        self.stage_persisted_state(device.storage())?;
+        device.storage().stage_outbox_frame(wire_commit.clone())?;
+        device.storage().stage_outbox_frame(welcome_bytes.clone())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok((wire_commit, welcome_bytes))
+    }
+
+    /// Send a [`ControlMessage::FrontierSummary`] over `Channel::Control`.
+    pub fn send_frontier_summary(&mut self, device: &ChatDevice) -> Result<Vec<u8>, HandleError> {
+        let tips = self.history.frontier();
+        let ctrl = ControlMessage::frontier_summary(&tips);
+        let body = ctrl.encode()?;
+        let (_, wire) = self.send_envelope(device, Channel::Control, body, vec![])?;
+        Ok(wire)
+    }
+
+    /// Record the authenticated pre-join frontier for this group (e.g. from Welcome/group metadata).
+    pub fn set_authenticated_join_frontier(
+        &mut self,
+        device: &ChatDevice,
+        frontier: BTreeSet<[u8; 32]>,
+    ) -> Result<(), HandleError> {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        self.join_frontier = frontier;
+        let tx = device.storage().begin_tx()?;
+        self.stage_persisted_state(device.storage())?;
+        tx.commit()?;
+        self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+        Ok(())
+    }
+
+    /// Send a [`ControlMessage::SyncRequest`] for `want_ids` over `Channel::Control`.
+    pub fn send_sync_request(
+        &mut self,
+        device: &ChatDevice,
+        want_ids: &[[u8; 32]],
+    ) -> Result<Vec<u8>, HandleError> {
+        let ctrl = ControlMessage::sync_request(want_ids)?;
+        let body = ctrl.encode()?;
+        self.pending_sync_requests.extend(want_ids.iter().copied());
+        let (_, wire) = self.send_envelope(device, Channel::Control, body, vec![])?;
+        Ok(wire)
+    }
+
+    /// Build verbatim MLS ciphertext frames and a [`ControlMessage::SyncResponse`] separating
+    /// `pre_join_ids` from `unavailable_ids`.
+    pub fn handle_sync_request(
+        &mut self,
+        device: &ChatDevice,
+        want_ids: &[[u8; 32]],
+        requester_join_epoch: u64,
+    ) -> Result<SyncReplyWire, HandleError> {
+        let mut ciphertext_frames = Vec::new();
+        let mut pre_join_ids = Vec::new();
+        let mut unavailable_ids = Vec::new();
+
+        for id in want_ids.iter().take(MAX_SYNC_BATCH_MESSAGES) {
+            if let Some(stored) = self.history.get(id)
+                && stored.provenance == RecordProvenance::LiveMlsVerified
+                && stored.envelope.epoch < requester_join_epoch
+            {
+                pre_join_ids.push(*id);
+                continue;
+            }
+            if let Some((epoch, ct_bytes)) = self.ciphertext_cache.get(id) {
+                if epoch < requester_join_epoch {
+                    pre_join_ids.push(*id);
+                } else {
+                    ciphertext_frames.push(ct_bytes.to_vec());
+                }
+            } else {
+                unavailable_ids.push(*id);
+            }
+        }
+
+        let ctrl = ControlMessage::SyncResponse {
+            pre_join_ids,
+            unavailable_ids,
+        };
+        let body = ctrl.encode()?;
+        let (_, control_frame) = self.send_envelope(device, Channel::Control, body, vec![])?;
+        Ok(SyncReplyWire {
+            ciphertext_frames,
+            control_frame,
+        })
+    }
+
+    /// Apply a [`ControlMessage::SyncResponse`], pruning `pre_join_ids` only when `join_epoch > 0`,
+    /// the ID was actively requested via `send_sync_request`, is absent from local history, and is
+    /// verified against the authenticated `join_frontier`.
+    pub fn apply_sync_response(
+        &mut self,
+        device: &ChatDevice,
+        ctrl: &ControlMessage,
+    ) -> Result<usize, HandleError> {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let ControlMessage::SyncResponse {
+            pre_join_ids,
+            unavailable_ids: _,
+        } = ctrl
+        else {
+            return Err(HandleError::UnexpectedMessageType);
+        };
+        let mut delivered_count = 0usize;
+        if self.join_epoch > 0 {
+            for id in pre_join_ids {
+                if !self.pending_sync_requests.remove(id)
+                    || self.history.get(id).is_some()
+                    || !self.join_frontier.contains(id)
+                {
+                    continue;
+                }
+                let unblocked = self.history.prune_pre_join_parent(*id);
+                for env in unblocked {
+                    let ev = self.record_delivered_and_event(&env)?;
+                    self.pending_events.push_back(ev);
+                    delivered_count += 1;
+                }
+            }
+            if delivered_count > 0 {
+                let tx = device.storage().begin_tx()?;
+                self.stage_persisted_state(device.storage())?;
+                tx.commit()?;
+                self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+            }
+        }
+        Ok(delivered_count)
+    }
+
+    fn record_delivered_and_event(&mut self, env: &Envelope) -> Result<ChatEvent, HandleError> {
+        match &env.channel {
+            Channel::Chat => {
+                self.chat_archive.push(env.clone());
+                Ok(ChatEvent::ChatMessageReceived(env.clone()))
+            }
+            Channel::AppState(ns) => {
+                let art = env.decode_app_artifact(self.group_id())?;
+                if &art.namespace != ns {
+                    return Err(HandleError::NamespaceMismatch {
+                        channel_ns: ns.clone(),
+                        artifact_ns: art.namespace,
+                    });
+                }
+                self.app_artifacts.push(art.clone());
+                Ok(ChatEvent::AppStateReceived {
+                    envelope: env.clone(),
+                    artifact: art,
+                })
+            }
+            Channel::Control => Ok(ChatEvent::ControlReceived(env.clone())),
+        }
+    }
+
+    fn validate_proposal_before_queue(
+        &self,
+        qp: &openmls::prelude::QueuedProposal,
+        target_roster: &impl CertifiedRoster,
+        revocations: &RevocationRegistry,
+    ) -> Result<bool, HandleError> {
+        let current_map: BTreeMap<LeafNodeIndex, DeviceAuthorization> =
+            self.active_leaves()?.into_iter().collect();
+
+        match qp.proposal() {
+            Proposal::Add(add) => {
+                let leaf = add.key_package().leaf_node();
+                let auth = parse_credential_auth(
+                    leaf.credential(),
+                    leaf.signature_key().as_slice(),
+                    revocations,
+                    None,
+                )
+                .map_err(|e| HandleError::ProposalValidationFailed(e.to_string()))?;
+                if !target_roster.is_certified_member(&auth.persona_pk) {
+                    return Err(HandleError::ProposalValidationFailed(
+                        "Add proposal for persona not in target roster".into(),
+                    ));
+                }
+                Ok(false)
+            }
+            Proposal::Update(upd) => {
+                let leaf = upd.leaf_node();
+                let auth = parse_credential_auth(
+                    leaf.credential(),
+                    leaf.signature_key().as_slice(),
+                    revocations,
+                    None,
+                )
+                .map_err(|e| HandleError::ProposalValidationFailed(e.to_string()))?;
+                if !target_roster.is_certified_member(&auth.persona_pk) {
+                    return Err(HandleError::ProposalValidationFailed(
+                        "Update proposal for persona not in target roster".into(),
+                    ));
+                }
+                if let Sender::Member(idx) = qp.sender()
+                    && let Some(existing) = current_map.get(idx)
+                    && existing.persona_pk != auth.persona_pk
+                {
+                    return Err(HandleError::ProposalValidationFailed(
+                        "Update proposal cannot swap persona_pk".into(),
+                    ));
+                }
+                Ok(false)
+            }
+            Proposal::Remove(rem) => {
+                let idx = rem.removed();
+                let auth = current_map.get(&idx).ok_or_else(|| {
+                    HandleError::ProposalValidationFailed("Remove targets unknown leaf".into())
+                })?;
+                let is_self_remove = match qp.sender() {
+                    Sender::Member(sender_idx) => *sender_idx == idx,
+                    _ => false,
+                };
+                let is_revoked = revocations.is_revoked(auth);
+                if !target_roster.is_certified_member(&auth.persona_pk)
+                    || is_self_remove
+                    || is_revoked
+                {
+                    Ok(is_self_remove
+                        && *qp.sender() != Sender::Member(self.group.own_leaf_index()))
+                } else {
+                    Err(HandleError::ProposalValidationFailed(
+                        "unauthorized Remove proposal".into(),
+                    ))
+                }
+            }
+            Proposal::SelfRemove => match qp.sender() {
+                Sender::Member(idx) if current_map.contains_key(idx) => {
+                    Ok(*idx != self.group.own_leaf_index())
+                }
+                _ => Err(HandleError::ProposalValidationFailed(
+                    "SelfRemove from unknown or non-member sender".into(),
+                )),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    /// Process an inbound [`WireFrame`] transactionally, verifying MLS authenticity and sender credentials.
+    pub fn receive_frame(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<ChatEvent, HandleError> {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+        let wire = WireFrame::decode_bounded(frame_bytes)?;
+        let (mls_bytes, pending_revocation) = match wire {
+            WireFrame::Mls(b) => (b, None),
+            WireFrame::RevocationCommit { revocation, commit } => {
+                revocation.verify()?;
+                (commit, Some(revocation))
+            }
+        };
+
+        let msg_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+            .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
+        let proto_msg = msg_in
+            .try_into_protocol_message()
+            .map_err(|e| HandleError::OpenMls(format!("try_into_protocol_message: {e:?}")))?;
+
+        let msg_epoch = proto_msg.epoch().as_u64();
+        let tx = device.storage().begin_tx()?;
+        let res = (|| -> Result<ChatEvent, HandleError> {
+            let processed = self
+                .group
+                .process_message(&device.provider, proto_msg)
+                .map_err(|e| HandleError::OpenMls(format!("process_message: {e:?}")))?;
+
+            let sender_cred = processed.credential().clone();
+            let sender_leaf_sig_key = match processed.sender() {
+                Sender::Member(idx) => self
+                    .group
+                    .members()
+                    .find(|m| m.index == *idx)
+                    .map(|m| m.signature_key.as_slice().to_vec()),
+                _ => None,
+            };
+
+            match processed.into_content() {
+                ProcessedMessageContent::ApplicationMessage(app_msg) => {
+                    if pending_revocation.is_some() {
+                        return Err(HandleError::UnexpectedMessageType);
+                    }
+                    if self.archived {
+                        return Err(HandleError::GroupArchived);
+                    }
+                    let actual_sig_key = sender_leaf_sig_key.ok_or_else(|| {
+                        HandleError::CommitValidationFailed(
+                            "application message sender leaf not found in group".into(),
+                        )
+                    })?;
+                    let sender_auth = parse_credential_auth(
+                        &sender_cred,
+                        &actual_sig_key,
+                        &device.revocations,
+                        None,
+                    )?;
+                    if self
+                        .removed_leaves
+                        .get(&sender_auth.device_mls_pk)
+                        .is_some_and(|&rem_epoch| msg_epoch <= rem_epoch)
+                    {
+                        return Err(HandleError::RemovedLeafStraggler);
+                    }
+                    let env = Envelope::from_cbor_bytes(&app_msg.into_bytes())?;
+                    if env.group_id != self.group_id()
+                        || env.epoch != msg_epoch
+                        || env.author_persona != sender_auth.persona_pk
+                        || env.author_device_leaf_pk != sender_auth.device_mls_pk
+                    {
+                        return Err(HandleError::CommitValidationFailed(
+                            "envelope metadata does not match authenticated MLS sender/epoch"
+                                .into(),
+                        ));
+                    }
+
+                    if matches!(env.channel, Channel::Control) {
+                        return Ok(ChatEvent::ControlReceived(env));
+                    }
+
+                    if let Channel::AppState(ns) = &env.channel {
+                        let art = env.decode_app_artifact(self.group_id())?;
+                        if &art.namespace != ns {
+                            return Err(HandleError::NamespaceMismatch {
+                                channel_ns: ns.clone(),
+                                artifact_ns: art.namespace,
+                            });
+                        }
+                    }
+
+                    let already_seen = self
+                        .history
+                        .get(&env.msg_id)
+                        .is_some_and(|s| s.provenance == RecordProvenance::LiveMlsVerified);
+                    let released_ids = self
+                        .history
+                        .insert_live(VerifiedLiveEnvelope::from_authenticated_mls(env.clone()))?;
+
+                    if already_seen && released_ids.is_empty() {
+                        return Ok(ChatEvent::DuplicateIgnored(env.msg_id));
+                    }
+                    self.ciphertext_cache
+                        .insert(env.msg_id, msg_epoch, frame_bytes.to_vec());
+
+                    if released_ids.is_empty() {
+                        let missing_parents = self.history.missing_parents();
+                        return Ok(ChatEvent::MessageBuffered {
+                            msg_id: env.msg_id,
+                            missing_parents,
+                        });
+                    }
+
+                    let mut first_ev = None;
+                    for rid in released_ids {
+                        if let Some(env_cloned) = self.history.get(&rid).map(|s| s.envelope.clone())
+                        {
+                            let ev = self.record_delivered_and_event(&env_cloned)?;
+                            if first_ev.is_none() {
+                                first_ev = Some(ev);
+                            } else {
+                                self.pending_events.push_back(ev);
+                            }
+                        }
+                    }
+                    Ok(first_ev.expect("released_ids is non-empty"))
+                }
+                ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                    if let Some(rev) = pending_revocation.as_ref()
+                        && !target_roster.is_certified_member(&rev.persona_pk)
+                    {
+                        return Err(HandleError::Auth(AuthError::NotCertifiedMember));
+                    }
+                    let ValidatedCommitRoster {
+                        added_personas,
+                        added_leaf_pks,
+                        removed_personas,
+                        removed_leaf_pks,
+                        remaining_personas,
+                    } = validate_staged_commit_on(
+                        &self.group,
+                        &staged_commit,
+                        target_roster,
+                        &device.revocations,
+                        pending_revocation.as_ref(),
+                    )?;
+                    let self_removed = staged_commit.self_removed();
+                    self.capture_rollback_snapshot(device)?;
+                    self.group
+                        .merge_staged_commit(&device.provider, *staged_commit)
+                        .map_err(|e| HandleError::OpenMls(format!("merge_staged_commit: {e:?}")))?;
+                    self.record_commit_leaves(self.epoch(), removed_leaf_pks, added_leaf_pks);
+                    if self_removed || (self.is_one_to_one && remaining_personas.len() <= 1) {
+                        self.archived = true;
+                    }
+                    let epoch = self.epoch();
+                    if !added_personas.is_empty() {
+                        Ok(ChatEvent::MemberJoined {
+                            epoch,
+                            added_personas,
+                        })
+                    } else {
+                        Ok(ChatEvent::CommitMerged {
+                            epoch,
+                            removed_personas,
+                            self_removed,
+                        })
+                    }
+                }
+                ProcessedMessageContent::ProposalMessage(queued_proposal) => {
+                    if pending_revocation.is_some() {
+                        return Err(HandleError::UnexpectedMessageType);
+                    }
+                    let is_validated_departure = self.validate_proposal_before_queue(
+                        &queued_proposal,
+                        target_roster,
+                        &device.revocations,
+                    )?;
+                    if self.is_one_to_one && is_validated_departure {
+                        self.archived = true;
+                        return Ok(ChatEvent::GroupArchived);
+                    }
+                    self.group
+                        .store_pending_proposal(device.provider.storage(), *queued_proposal)
+                        .map_err(|e| {
+                            HandleError::OpenMls(format!("store_pending_proposal: {e:?}"))
+                        })?;
+                    Ok(ChatEvent::ProposalQueued)
+                }
+                ProcessedMessageContent::ExternalJoinProposalMessage(_)
+                | ProcessedMessageContent::OwnPendingCommit
+                | ProcessedMessageContent::OwnPrivateMessage => {
+                    Err(HandleError::UnexpectedMessageType)
+                }
+            }
+        })();
+
+        match res {
+            Ok(ev) => {
+                if !matches!(ev, ChatEvent::ControlReceived(_)) {
+                    self.stage_persisted_state(device.storage())?;
+                }
+                tx.commit()?;
+                if let Some(rev) = pending_revocation {
+                    device.record_revocation(&rev, target_roster)?;
+                }
+                self.tracked = device.storage().bind_group_handle(self.group_id().to_vec());
+                Ok(ev)
+            }
+            Err(err) => {
+                tx.rollback();
+                // Reload MlsGroup and persisted app state from committed storage so in-memory
+                // ratchets and epochs never diverge from disk after a rejected inbound frame.
+                let _ = self.reload_from_committed_storage(device);
+                Err(err)
+            }
+        }
+    }
+}

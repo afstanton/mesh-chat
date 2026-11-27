@@ -2,11 +2,11 @@
 
 use crate::envelope::{Channel, Envelope, EnvelopeError, SyncControl};
 use crate::limits::{
-    MAX_PENDING_BYTES_PER_GROUP, MAX_PENDING_PER_GROUP, MAX_PENDING_PER_SENDER,
-    MAX_REPLAY_BATCH_RECORDS,
+    MAX_CIPHERTEXT_CACHE_ENTRIES, MAX_PENDING_BYTES_PER_GROUP, MAX_PENDING_PER_GROUP,
+    MAX_PENDING_PER_SENDER, MAX_REPLAY_BATCH_RECORDS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
 /// Provenance of a record stored in [`CausalHistory`].
@@ -49,6 +49,17 @@ pub struct StoredEnvelope {
     pub envelope: Envelope,
     /// Provenance tag distinguishing live vs. backfilled records.
     pub provenance: RecordProvenance,
+}
+
+/// Serializable snapshot of a [`CausalHistory`] for atomic vault persistence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedCausalHistory {
+    /// Confirmed pre-join or pruned parent IDs.
+    pub pruned_parents: Vec<[u8; 32]>,
+    /// Delivered envelopes in deterministic causal release order.
+    pub released: Vec<(Envelope, RecordProvenance)>,
+    /// Unattached pending envelopes awaiting missing parents.
+    pub pending: Vec<(Envelope, RecordProvenance)>,
 }
 
 /// Summary of a [`CausalHistory::import_backfilled`] operation.
@@ -139,6 +150,66 @@ impl CausalHistory {
     /// Return this history's group identifier.
     pub fn group_id(&self) -> &[u8] {
         &self.group_id
+    }
+
+    /// Export a deterministic [`PersistedCausalHistory`] snapshot for vault storage.
+    pub fn export_persisted(&self) -> PersistedCausalHistory {
+        let released = self
+            .released
+            .iter()
+            .filter_map(|id| {
+                self.records
+                    .get(id)
+                    .map(|s| (s.envelope.clone(), s.provenance))
+            })
+            .collect();
+        let pending = self
+            .pending
+            .values()
+            .map(|s| (s.envelope.clone(), s.provenance))
+            .collect();
+        PersistedCausalHistory {
+            pruned_parents: self.pruned_parents.iter().copied().collect(),
+            released,
+            pending,
+        }
+    }
+
+    /// Restore a [`CausalHistory`] from a [`PersistedCausalHistory`] snapshot.
+    pub fn from_persisted(
+        group_id: Vec<u8>,
+        state: PersistedCausalHistory,
+    ) -> Result<Self, DagError> {
+        let mut hist = Self::new(group_id, state.pruned_parents.into_iter().collect());
+        for (env, provenance) in state.released {
+            hist.validate_for_group(&env)?;
+            let msg_id = env.msg_id;
+            for parent in &env.parents {
+                hist.heads.remove(parent);
+                hist.referenced_as_parent.insert(*parent);
+            }
+            if !hist.referenced_as_parent.contains(&msg_id) {
+                hist.heads.insert(msg_id);
+            }
+            hist.pruned_parents.remove(&msg_id);
+            hist.released_set.insert(msg_id);
+            hist.released.push(msg_id);
+            hist.records.insert(
+                msg_id,
+                StoredEnvelope {
+                    envelope: env,
+                    provenance,
+                },
+            );
+        }
+        for (env, provenance) in state.pending {
+            hist.validate_for_group(&env)?;
+            hist.insert_pending_unchecked(StoredEnvelope {
+                envelope: env,
+                provenance,
+            });
+        }
+        Ok(hist)
     }
 
     fn validate_for_group(&self, env: &Envelope) -> Result<(), DagError> {
@@ -414,6 +485,37 @@ impl CausalHistory {
         self.pending_bytes
     }
 
+    /// Return `true` if `msg_id` has been causally released and delivered.
+    pub fn contains_delivered(&self, msg_id: &[u8; 32]) -> bool {
+        self.released_set.contains(msg_id)
+    }
+
+    /// Return the set of all delivered message IDs.
+    pub fn delivered_ids(&self) -> BTreeSet<[u8; 32]> {
+        self.released_set.clone()
+    }
+
+    /// Mark a confirmed pre-join `parent_id` as pruned and cascade any newly unblocked records.
+    pub fn prune_pre_join_parent(&mut self, parent_id: [u8; 32]) -> Vec<Envelope> {
+        if self.released_set.contains(&parent_id) {
+            return Vec::new();
+        }
+        self.pruned_parents.insert(parent_id);
+        let seed_ids: Vec<[u8; 32]> = self
+            .waiting_on
+            .remove(&parent_id)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        if seed_ids.is_empty() {
+            return Vec::new();
+        }
+        let released = self.release_ready_from(seed_ids);
+        released
+            .into_iter()
+            .filter_map(|id| self.records.get(&id).map(|s| s.envelope.clone()))
+            .collect()
+    }
+
     /// Build a bounded [`SyncControl::ReplayBatch`] for authorized historical backfill export.
     ///
     /// Checks `pre_join_frontier` before looking up stored records so pre-join plaintext is
@@ -449,5 +551,51 @@ impl CausalHistory {
             pre_join_ids,
             unavailable_ids,
         }
+    }
+}
+
+/// Bounded FIFO cache of verbatim MLS ciphertext frames keyed by `msg_id`.
+#[derive(Clone, Debug, Default)]
+pub struct CiphertextCache {
+    order: VecDeque<[u8; 32]>,
+    entries: BTreeMap<[u8; 32], (u64, Vec<u8>)>,
+}
+
+impl CiphertextCache {
+    /// Create an empty [`CiphertextCache`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or refresh `(epoch, frame_bytes)` for `msg_id`, evicting oldest if at capacity.
+    pub fn insert(&mut self, msg_id: [u8; 32], epoch: u64, frame_bytes: Vec<u8>) {
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            *entry = (epoch, frame_bytes);
+            return;
+        }
+        if self.entries.len() >= MAX_CIPHERTEXT_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(msg_id);
+        self.entries.insert(msg_id, (epoch, frame_bytes));
+    }
+
+    /// Look up `(epoch, &frame_bytes)` for `msg_id`.
+    pub fn get(&self, msg_id: &[u8; 32]) -> Option<(u64, &[u8])> {
+        self.entries
+            .get(msg_id)
+            .map(|(epoch, bytes)| (*epoch, bytes.as_slice()))
+    }
+
+    /// Return the number of cached ciphertext frames.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` if no ciphertext frames are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }

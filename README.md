@@ -9,8 +9,9 @@ Offline-first causal messaging, group authorization, and sync primitives built o
 - `auth`: Device authorization, monotonic revocation, and `CertifiedRoster` traits.
 - `envelope`: Group-bound `AppArtifact`, canonical `Envelope`, and `SyncControl`.
 - `dag`: Unified `CausalHistory` with live-verified and backfilled provenance.
-- `fork`: Frontier head comparison and bounded `ForkSnapshotRing`.
+- `fork`: Frontier head comparison, deterministic commit selection, and bounded `ForkSnapshotRing`.
 - `storage`: Encrypted `redb` vault, `OpenMlsProvider`, and crash-safe `FsChunkStore`.
+- `handle`: Transactional `ChatDevice` and `ChatGroupHandle` binding OpenMLS to `EncryptedRedbStorage`.
 
 ## Features
 
