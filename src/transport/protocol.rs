@@ -177,6 +177,37 @@ impl AuthProof {
         }
     }
 
+    /// Sign a new [`AuthProof`] using an external signer callback for `device_pk`.
+    ///
+    /// Validates `device_pk` and strictly verifies the returned signature before returning.
+    pub fn sign_with_signer(
+        device_pk: [u8; 32],
+        sign_fn: impl FnOnce(&[u8]) -> Result<[u8; 64], ProtocolError>,
+        nonce: [u8; 32],
+        relay_origin: impl Into<String>,
+        expires_at: u64,
+    ) -> Result<Self, ProtocolError> {
+        let vk =
+            VerifyingKey::from_bytes(&device_pk).map_err(|_| ProtocolError::InvalidPublicKey)?;
+        if vk.is_weak() {
+            return Err(ProtocolError::InvalidPublicKey);
+        }
+        let relay_origin = relay_origin.into();
+        let msg = Self::signing_bytes(&nonce, &relay_origin, &device_pk, expires_at);
+        let signature = sign_fn(&msg)?;
+        let sig = Signature::from_bytes(&signature);
+        vk.verify_strict(&msg, &sig)
+            .map_err(|_| ProtocolError::InvalidSignature)?;
+        Ok(Self {
+            domain: DOMAIN_RELAY_AUTH.to_string(),
+            nonce,
+            relay_origin,
+            device_pk,
+            expires_at,
+            signature,
+        })
+    }
+
     /// Verify domain tag, `expected_origin`, key validity, and strict Ed25519 signature.
     pub fn verify(&self, expected_origin: &str) -> Result<(), ProtocolError> {
         if self.domain != DOMAIN_RELAY_AUTH || self.relay_origin != expected_origin {

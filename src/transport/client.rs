@@ -944,7 +944,7 @@ impl ChatTransportDriver {
                     last_seq: seq,
                 };
                 let cursor_bytes = to_det_vec(&next_cursor)?;
-                match grp.receive_frame_with_meta(
+                match grp.receive_frame_with_meta_internal(
                     &mut dev,
                     &frame_bytes,
                     &roster,

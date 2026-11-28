@@ -32,9 +32,9 @@ use crate::envelope::{AppArtifact, Channel, Envelope, EnvelopeError};
 use crate::fork::{EpochRollbackSnapshot, ForkSnapshotRing};
 use crate::limits::{
     MAX_DEVICES_PER_PERSONA, MAX_ENVELOPE_BYTES, MAX_FORK_ROLLBACK_EPOCHS, MAX_GROUP_LEAVES,
-    MAX_STORAGE_VALUE_BYTES, MAX_SYNC_BATCH_MESSAGES, MAX_WELCOME_FRAME_BYTES,
-    MAX_WIRE_FRAME_BYTES, OPENMLS_MAX_FORWARD_DISTANCE, OPENMLS_MAX_PAST_EPOCHS,
-    OPENMLS_OUT_OF_ORDER_TOLERANCE,
+    MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES, MAX_SYNC_BATCH_MESSAGES,
+    MAX_WELCOME_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, OPENMLS_MAX_FORWARD_DISTANCE,
+    OPENMLS_MAX_PAST_EPOCHS, OPENMLS_OUT_OF_ORDER_TOLERANCE,
 };
 use crate::storage::{
     AnchorProvider, EncryptedOpenMlsProvider, EncryptedRedbStorage, MasterKey, StorageError,
@@ -343,6 +343,38 @@ impl ChatDevice {
         Self::new_with_storage(storage, persona_key, issued_seq)
     }
 
+    /// Open an already-initialized encrypted vault at `path` without requiring `persona_key`.
+    ///
+    /// Never creates a vault file or initializes a device identity on a missing path; anchor
+    /// rollback semantics match [`Self::open_or_create`].
+    pub fn open_existing(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+    ) -> Result<Self, HandleError> {
+        let storage = EncryptedRedbStorage::open_existing(path, master_key, anchor)?;
+        Self::load_from_storage(storage)
+    }
+
+    /// Reload an already-initialized [`ChatDevice`] over `storage` without requiring `persona_key`.
+    ///
+    /// Fails if `storage` has not yet been initialized with a device identity.
+    pub fn load_from_storage(storage: EncryptedRedbStorage) -> Result<Self, HandleError> {
+        let provider = EncryptedOpenMlsProvider::new(storage);
+        let bytes = provider
+            .storage()
+            .get_group_meta(DEVICE_META_KEY)?
+            .ok_or_else(|| HandleError::OpenMls("device vault is not initialized".into()))?;
+        let auth = DeviceAuthorization::from_credential_bytes(&bytes)?;
+        let signer = SignatureKeyPair::read(
+            provider.storage(),
+            &auth.device_mls_pk,
+            CHAT_CIPHERSUITE.signature_algorithm(),
+        )
+        .ok_or_else(|| HandleError::OpenMls("persisted device signer missing from vault".into()))?;
+        Self::finalize_device(provider, signer, auth)
+    }
+
     /// Initialize or reload a [`ChatDevice`] over an already-opened [`EncryptedRedbStorage`].
     pub fn new_with_storage(
         storage: EncryptedRedbStorage,
@@ -390,6 +422,14 @@ impl ChatDevice {
             (signer, auth)
         };
 
+        Self::finalize_device(provider, signer, auth)
+    }
+
+    fn finalize_device(
+        provider: EncryptedOpenMlsProvider,
+        signer: SignatureKeyPair,
+        auth: DeviceAuthorization,
+    ) -> Result<Self, HandleError> {
         let revocations =
             if let Some(bytes) = provider.storage().get_group_meta(REVOCATIONS_META_KEY)? {
                 from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
@@ -444,6 +484,39 @@ impl ChatDevice {
     /// Return this device's MLS leaf Ed25519 verifying key.
     pub fn device_mls_pk(&self) -> [u8; 32] {
         self.auth.device_mls_pk
+    }
+
+    /// Sign `payload` with this device's vault-resident Ed25519 MLS leaf key.
+    pub(crate) fn sign_with_device_key(&self, payload: &[u8]) -> Result<[u8; 64], HandleError> {
+        use openmls_traits::signatures::Signer as _;
+        let sig = self
+            .signer
+            .sign(payload)
+            .map_err(|e| HandleError::OpenMls(format!("device signer: {e:?}")))?;
+        sig.as_slice()
+            .try_into()
+            .map_err(|_| HandleError::OpenMls("expected 64-byte Ed25519 signature".into()))
+    }
+
+    /// Sign a relay [`crate::transport::AuthProof`] using this device's vault-resident leaf key.
+    #[cfg(feature = "transport-protocol")]
+    pub fn sign_auth_proof(
+        &self,
+        nonce: [u8; 32],
+        relay_origin: impl Into<String>,
+        expires_at: u64,
+    ) -> Result<crate::transport::AuthProof, HandleError> {
+        crate::transport::AuthProof::sign_with_signer(
+            self.device_mls_pk(),
+            |msg| {
+                self.sign_with_device_key(msg)
+                    .map_err(|_| crate::transport::ProtocolError::InvalidSignature)
+            },
+            nonce,
+            relay_origin,
+            expires_at,
+        )
+        .map_err(|e| HandleError::OpenMls(format!("sign_auth_proof: {e}")))
     }
 
     /// Verify, persist, and record a [`DeviceRevocation`] gated by `roster`.
@@ -2383,11 +2456,61 @@ impl ChatGroupHandle {
         frame_bytes: &[u8],
         target_roster: &impl CertifiedRoster,
     ) -> Result<ChatEvent, HandleError> {
-        self.receive_frame_with_meta(device, frame_bytes, target_roster, None)
+        self.receive_frame_with_meta_internal(device, frame_bytes, target_roster, None)
     }
 
-    #[cfg_attr(not(feature = "transport-client"), allow(dead_code))]
-    pub(crate) fn receive_frame_with_meta(
+    /// Process an inbound MLS wire frame and atomically commit optional caller metadata
+    /// (`extra_meta`) in the same encrypted storage transaction.
+    ///
+    /// Rejects empty keys, keys in the reserved internal `mesh/chat/` namespace, keys exceeding
+    /// [`MAX_STORAGE_KEY_BYTES`], and values exceeding [`MAX_STORAGE_VALUE_BYTES`].
+    pub fn receive_frame_with_meta(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+        extra_meta: Option<(&[u8], Vec<u8>)>,
+    ) -> Result<ChatEvent, HandleError> {
+        if let Some((key, value)) = &extra_meta {
+            if key.is_empty() || key.starts_with(b"mesh/chat/") {
+                return Err(HandleError::OpenMls(
+                    "extra_meta key cannot be empty or in reserved mesh/chat/ namespace".into(),
+                ));
+            }
+            if key.len() > MAX_STORAGE_KEY_BYTES {
+                return Err(HandleError::Storage(StorageError::KeyTooLarge(key.len())));
+            }
+            if value.len() > MAX_STORAGE_VALUE_BYTES {
+                return Err(HandleError::Storage(StorageError::ValueTooLarge(
+                    value.len(),
+                )));
+            }
+        }
+        self.receive_frame_with_meta_internal(device, frame_bytes, target_roster, extra_meta)
+    }
+
+    /// Process an inbound MLS wire frame and atomically commit the [`crate::transport::RelayCursor`]
+    /// for `mailbox_id` in the same encrypted storage transaction.
+    #[cfg(feature = "transport-protocol")]
+    pub fn receive_frame_with_relay_cursor(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+        mailbox_id: &[u8; 32],
+        cursor: &crate::transport::RelayCursor,
+    ) -> Result<ChatEvent, HandleError> {
+        let key = crate::transport::relay_cursor_meta_key(mailbox_id);
+        let value = to_det_vec(cursor)?;
+        self.receive_frame_with_meta_internal(
+            device,
+            frame_bytes,
+            target_roster,
+            Some((&key, value)),
+        )
+    }
+
+    pub(crate) fn receive_frame_with_meta_internal(
         &mut self,
         device: &mut ChatDevice,
         frame_bytes: &[u8],

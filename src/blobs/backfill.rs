@@ -23,11 +23,13 @@ use crate::blobs::puller::{BlobEncoder, BlobError, BlobPointer, InMemoryChunkSou
 use crate::cbor::{CborError, from_det_slice, to_det_vec};
 use crate::dag::{CausalHistory, DagError};
 use crate::envelope::{Channel, Envelope, EnvelopeError};
-use crate::handle::ChatGroupHandle;
+use crate::handle::{CHAT_CIPHERSUITE, ChatDevice, ChatGroupHandle};
 use crate::limits::{
     MAX_BACKFILL_REQUEST_BYTES, MAX_BACKFILL_REQUEST_TTL_SECS, MAX_HISTORY_BUNDLE_BYTES,
     MAX_HISTORY_OFFER_BYTES, MAX_HISTORY_RECORDS, MAX_SEEN_REQUESTS,
 };
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_traits::signatures::Signer as _;
 
 const DOMAIN_BACKFILL_REQ: &str = "mesh/chat/backfill-req/v1";
 const DOMAIN_HISTORY_BUNDLE: &str = "mesh/chat/history-bundle/v1";
@@ -527,11 +529,42 @@ impl HistoryOffer {
     }
 }
 
+enum DeviceSigner {
+    Ed25519(SigningKey),
+    MlsLeaf {
+        signer: SignatureKeyPair,
+        public_key: [u8; 32],
+    },
+}
+
+impl DeviceSigner {
+    fn verifying_key_bytes(&self) -> [u8; 32] {
+        match self {
+            Self::Ed25519(k) => k.verifying_key().to_bytes(),
+            Self::MlsLeaf { public_key, .. } => *public_key,
+        }
+    }
+
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], BackfillError> {
+        match self {
+            Self::Ed25519(k) => Ok(k.sign(msg).to_bytes()),
+            Self::MlsLeaf { signer, .. } => {
+                let sig = signer
+                    .sign(msg)
+                    .map_err(|_| BackfillError::InvalidSignature)?;
+                sig.as_slice()
+                    .try_into()
+                    .map_err(|_| BackfillError::InvalidSignature)
+            }
+        }
+    }
+}
+
 /// `D1` exporter: authorizes `D2` against [`CertifiedRoster`] and trusted group admission
 /// BEFORE exporting or HPKE-sealing `blob_key`.
 pub struct BackfillExporter {
     persona_pk: [u8; 32],
-    d1_device_key: SigningKey,
+    d1_device_signer: DeviceSigner,
     d1_device_auth: DeviceAuthorization,
     opt_in_groups: BTreeSet<Vec<u8>>,
     seen_requests: BTreeMap<[u8; 16], u64>,
@@ -554,8 +587,35 @@ impl BackfillExporter {
         }
         Ok(Self {
             persona_pk: d1_device_auth.persona_pk,
-            d1_device_key,
+            d1_device_signer: DeviceSigner::Ed25519(d1_device_key),
             d1_device_auth,
+            opt_in_groups: BTreeSet::new(),
+            seen_requests: BTreeMap::new(),
+            active_offers: BTreeMap::new(),
+            history_from_epoch: BTreeMap::new(),
+            records: BTreeMap::new(),
+            max_records_per_page: MAX_HISTORY_RECORDS,
+            max_bundle_bytes: MAX_HISTORY_BUNDLE_BYTES,
+        })
+    }
+
+    /// Construct a new [`BackfillExporter`] directly from a vault-backed [`ChatDevice`].
+    pub fn from_device(device: &ChatDevice) -> Result<Self, BackfillError> {
+        device.auth.verify()?;
+        let public_key = device.device_mls_pk();
+        let signer = SignatureKeyPair::read(
+            device.storage(),
+            &public_key,
+            CHAT_CIPHERSUITE.signature_algorithm(),
+        )
+        .ok_or(BackfillError::DeviceMismatch)?;
+        if signer.public() != public_key {
+            return Err(BackfillError::DeviceMismatch);
+        }
+        Ok(Self {
+            persona_pk: device.persona_pk(),
+            d1_device_signer: DeviceSigner::MlsLeaf { signer, public_key },
+            d1_device_auth: device.auth.clone(),
             opt_in_groups: BTreeSet::new(),
             seen_requests: BTreeMap::new(),
             active_offers: BTreeMap::new(),
@@ -781,7 +841,7 @@ impl BackfillExporter {
         let mut ptr_bytes = encoded.pointer.to_bytes()?;
         let d2_eph_pk = <HpkeKem as KemTrait>::PublicKey::from_bytes(&req.d2_eph_pk)
             .map_err(|e| BackfillError::Hpke(e.to_string()))?;
-        let d1_device_pk = self.d1_device_key.verifying_key().to_bytes();
+        let d1_device_pk = self.d1_device_signer.verifying_key_bytes();
         let info = hpke_info(
             &req.request_id,
             &req.group_id,
@@ -812,7 +872,7 @@ impl BackfillExporter {
             &hpke_ciphertext,
             &self.d1_device_auth,
         )?;
-        let sig = self.d1_device_key.sign(&msg);
+        let signature = self.d1_device_signer.sign(&msg)?;
 
         let offer = HistoryOffer {
             domain: DOMAIN_HISTORY_OFFER.to_string(),
@@ -825,7 +885,7 @@ impl BackfillExporter {
             hpke_enc,
             hpke_ciphertext,
             d1_device_auth: self.d1_device_auth.clone(),
-            signature: sig.to_bytes(),
+            signature,
         };
         offer.to_bytes()
     }
@@ -870,7 +930,48 @@ impl PendingBackfillRequest {
         if d2_device_auth.device_mls_pk != d2_device_pk {
             return Err(BackfillError::DeviceMismatch);
         }
+        Self::create_with_signer(
+            d2_device_auth,
+            |msg| Ok(d2_device_key.sign(msg).to_bytes()),
+            group_id,
+            d2_join_epoch,
+            expires_at,
+            cursor,
+        )
+    }
 
+    /// Construct and sign a new [`BackfillRequest`] directly from a vault-backed [`ChatDevice`].
+    pub fn create_for_device(
+        device: &ChatDevice,
+        group_id: Vec<u8>,
+        d2_join_epoch: u64,
+        expires_at: u64,
+        cursor: Option<[u8; 32]>,
+    ) -> Result<(Self, Vec<u8>), BackfillError> {
+        device.auth.verify()?;
+        Self::create_with_signer(
+            &device.auth,
+            |msg| {
+                device
+                    .sign_with_device_key(msg)
+                    .map_err(|_| BackfillError::InvalidSignature)
+            },
+            group_id,
+            d2_join_epoch,
+            expires_at,
+            cursor,
+        )
+    }
+
+    fn create_with_signer(
+        d2_device_auth: &DeviceAuthorization,
+        sign_fn: impl FnOnce(&[u8]) -> Result<[u8; 64], BackfillError>,
+        group_id: Vec<u8>,
+        d2_join_epoch: u64,
+        expires_at: u64,
+        cursor: Option<[u8; 32]>,
+    ) -> Result<(Self, Vec<u8>), BackfillError> {
+        let d2_device_pk = d2_device_auth.device_mls_pk;
         let mut request_id = [0u8; 16];
         OsRng.fill_bytes(&mut request_id);
 
@@ -891,7 +992,7 @@ impl PendingBackfillRequest {
             cursor.as_ref(),
             d2_device_auth,
         )?;
-        let sig = d2_device_key.sign(&msg);
+        let signature = sign_fn(&msg)?;
 
         let req = BackfillRequest {
             domain: DOMAIN_BACKFILL_REQ.to_string(),
@@ -904,7 +1005,7 @@ impl PendingBackfillRequest {
             expires_at,
             cursor: cursor.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             d2_device_auth: d2_device_auth.clone(),
-            signature: sig.to_bytes(),
+            signature,
         };
         let req_bytes = req.to_bytes()?;
 

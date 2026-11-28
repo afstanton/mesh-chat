@@ -377,7 +377,35 @@ impl EncryptedRedbStorage {
             Err(DatabaseError::DatabaseAlreadyOpen) => return Err(StorageError::DatabaseLocked),
             Err(e) => return Err(StorageError::Redb(e.to_string())),
         };
+        Self::open_db(db, master_key, anchor, true)
+    }
 
+    /// Open an already-initialized encrypted vault at `path` without creating a new file or header.
+    ///
+    /// Fails closed if `path` does not exist, if `meta` is missing, if `master_key` fails canary
+    /// verification, or if `commit_seq` regressed behind `anchor`.
+    pub fn open_existing(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+    ) -> Result<Self, StorageError> {
+        let db = match Database::open(path.as_ref()) {
+            Ok(db) => db,
+            Err(DatabaseError::DatabaseAlreadyOpen) => return Err(StorageError::DatabaseLocked),
+            Err(DatabaseError::Storage(redb::StorageError::Io(e))) => {
+                return Err(StorageError::Io(e));
+            }
+            Err(e) => return Err(StorageError::Redb(e.to_string())),
+        };
+        Self::open_db(db, master_key, anchor, false)
+    }
+
+    fn open_db(
+        db: Database,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+        allow_init: bool,
+    ) -> Result<Self, StorageError> {
         let (db_salt, keys, next_outbox_seq) = {
             let read_tx = db
                 .begin_read()
@@ -390,7 +418,7 @@ impl EncryptedRedbStorage {
 
             match meta_opt {
                 None => {
-                    if any_data_table_exists(&read_tx)? {
+                    if !allow_init || any_data_table_exists(&read_tx)? {
                         return Err(StorageError::AuthFailed);
                     }
                     drop(read_tx);
