@@ -1,0 +1,274 @@
+import 'dart:convert';
+import 'dart:ffi' as ffi;
+import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart';
+
+import 'exceptions.dart';
+import 'mesh_chat_bindings.dart';
+import 'models.dart';
+
+part 'group.dart';
+
+/// Encrypted device installation holding an OpenMLS provider, leaf keypair,
+/// and persona-signed device authorization.
+///
+/// **Concurrency Note**: Instances wrap raw native pointers without internal
+/// locking. Do not access an instance concurrently across multiple isolates.
+class ChatDevice implements ffi.Finalizable {
+  /// Maximum UTF-8 byte length of the encrypted database path.
+  static const int maxPathBytes = 4096;
+
+  /// Maximum byte length of a group identifier.
+  static const int maxGroupIdBytes = 64;
+
+  /// Maximum UTF-8 byte length of an unsent per-group message draft.
+  static const int maxDraftBytes = 16 * 1024;
+
+  /// Maximum number of contacts persisted in a contact book.
+  static const int maxContacts = 4096;
+
+  static final ffi.NativeFinalizer _finalizer = ffi.NativeFinalizer(
+    MeshChatBindings.deviceFreePtr,
+  );
+
+  ffi.Pointer<ffi.Void> _handle;
+  bool _disposed = false;
+
+  ChatDevice._(this._handle) {
+    _finalizer.attach(this, _handle, detach: this);
+  }
+
+  /// Open or create an encrypted `redb` device vault at [dbPath].
+  ///
+  /// Both [masterKey] and [personaSeed] must be exactly 32 bytes.
+  ///
+  /// Note: In `mesh-chat` `0.1.0`, `ChatDevice::open_or_create` requires
+  /// [personaSeed] to verify or initialize the device authorization, and the
+  /// Dart binding currently passes `None` for the rollback `AnchorProvider`.
+  factory ChatDevice.openOrCreate({
+    required String dbPath,
+    required Uint8List masterKey,
+    required Uint8List personaSeed,
+    int issuedSeq = 0,
+  }) {
+    final pathBytes = Uint8List.fromList(utf8.encode(dbPath));
+    if (pathBytes.isEmpty) {
+      throw const InvalidArgumentsException('dbPath cannot be empty');
+    }
+    if (pathBytes.length > maxPathBytes) {
+      throw const TooLargeException('dbPath exceeds 4096 UTF-8 bytes');
+    }
+    if (masterKey.length != 32) {
+      throw const InvalidArgumentsException(
+        'masterKey must be exactly 32 bytes',
+      );
+    }
+    if (personaSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaSeed must be exactly 32 bytes',
+      );
+    }
+
+    return using((Arena arena) {
+      final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+
+      final masterPtr = arena<ffi.Uint8>(32);
+      masterPtr.asTypedList(32).setAll(0, masterKey);
+
+      final seedPtr = arena<ffi.Uint8>(32);
+      seedPtr.asTypedList(32).setAll(0, personaSeed);
+
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      try {
+        final res = mesh_chat_device_open_or_create(
+          pathPtr,
+          pathBytes.length,
+          masterPtr,
+          32,
+          seedPtr,
+          32,
+          issuedSeq,
+          outHandle,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to open or create device');
+      } finally {
+        masterPtr.asTypedList(32).fillRange(0, 32, 0);
+        seedPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+
+      final handle = outHandle.value;
+      if (handle == ffi.nullptr) {
+        throw const GenericMeshChatException(
+          'Native returned null device handle',
+        );
+      }
+      return ChatDevice._(handle);
+    });
+  }
+
+  ffi.Pointer<ffi.Void> get _activeHandle {
+    if (_disposed || _handle == ffi.nullptr) {
+      throw const DisposedException('ChatDevice has been disposed');
+    }
+    return _handle;
+  }
+
+  /// Dispose of native resources immediately.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _finalizer.detach(this);
+    if (_handle != ffi.nullptr) {
+      mesh_chat_device_free(_handle);
+      _handle = ffi.nullptr;
+    }
+  }
+
+  /// The 32-byte persona Ed25519 verifying key.
+  Uint8List get personaPk {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outPk = arena<ffi.Uint8>(32);
+      final res = mesh_chat_device_persona_pk(handle, outPk, 32);
+      MeshChatBindings.checkResult(res, 'Failed to read personaPk');
+      return Uint8List.fromList(outPk.asTypedList(32));
+    });
+  }
+
+  /// The 32-byte device MLS Ed25519 verifying key.
+  Uint8List get deviceMlsPk {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outPk = arena<ffi.Uint8>(32);
+      final res = mesh_chat_device_mls_pk(handle, outPk, 32);
+      MeshChatBindings.checkResult(res, 'Failed to read deviceMlsPk');
+      return Uint8List.fromList(outPk.asTypedList(32));
+    });
+  }
+
+  /// Create a serialized MLS `KeyPackage` for joining groups.
+  Uint8List createKeyPackage() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_create_key_package(handle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to create key package');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Load all contacts from the encrypted in-vault contact book.
+  List<ContactProfile> loadContacts() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_contacts_load_json(handle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to load contacts');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list.map(ContactProfile.fromJson).toList(growable: false);
+    });
+  }
+
+  /// Replace and persist the entire encrypted in-vault contact book.
+  void saveContacts(List<ContactProfile> contacts) {
+    final handle = _activeHandle;
+    if (contacts.length > maxContacts) {
+      throw const TooLargeException(
+        'contacts count exceeds maxContacts (4096)',
+      );
+    }
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode(contacts.map((c) => c.toJson()).toList(growable: false)),
+      ),
+    );
+    using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final res = mesh_chat_contacts_save_json(handle, ptr, jsonBytes.length);
+      MeshChatBindings.checkResult(res, 'Failed to save contacts');
+    });
+  }
+
+  /// Save an unsent UTF-8 draft for [groupId] in encrypted storage.
+  void saveDraft({required Uint8List groupId, required String text}) {
+    final handle = _activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds maxGroupIdBytes (64)');
+    }
+    final textBytes = Uint8List.fromList(utf8.encode(text));
+    if (textBytes.length > maxDraftBytes) {
+      throw const TooLargeException(
+        'draft text exceeds maxDraftBytes (16 KiB)',
+      );
+    }
+    using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final textPtr = MeshChatBindings.copyBytesToArena(arena, textBytes);
+      final res = mesh_chat_draft_save(
+        handle,
+        gidPtr,
+        groupId.length,
+        textPtr,
+        textBytes.length,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to save draft');
+    });
+  }
+
+  /// Load any stored draft for [groupId], or `null` if absent.
+  String? loadDraft({required Uint8List groupId}) {
+    final handle = _activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds maxGroupIdBytes (64)');
+    }
+    return using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final outFound = arena<ffi.Uint8>();
+      final res = mesh_chat_draft_load(
+        handle,
+        gidPtr,
+        groupId.length,
+        outBuf,
+        outLen,
+        outFound,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to load draft');
+      if (outFound.value == 0) {
+        return null;
+      }
+      return MeshChatBindings.takeOwnedUtf8(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Clear any stored draft for [groupId].
+  void clearDraft({required Uint8List groupId}) {
+    final handle = _activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds maxGroupIdBytes (64)');
+    }
+    using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final res = mesh_chat_draft_clear(handle, gidPtr, groupId.length);
+      MeshChatBindings.checkResult(res, 'Failed to clear draft');
+    });
+  }
+}

@@ -1,0 +1,71 @@
+name: Dart Bindings CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'bindings/dart/**'
+      - 'src/**'
+      - 'Cargo.*'
+      - '.github/workflows/dart.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'bindings/dart/**'
+      - 'src/**'
+      - 'Cargo.*'
+      - '.github/workflows/dart.yml'
+
+jobs:
+  test:
+    name: Dart Analyze & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Dart SDK
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/dart/mesh_chat/native
+
+      - name: Verify native Rust formatting
+        working-directory: bindings/dart/mesh_chat/native
+        run: cargo fmt --check
+
+      - name: Clippy native Rust crate
+        working-directory: bindings/dart/mesh_chat/native
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test native Rust crate
+        working-directory: bindings/dart/mesh_chat/native
+        run: cargo test
+
+      - name: Install Dart dependencies
+        working-directory: bindings/dart/mesh_chat
+        run: dart pub get
+
+      - name: Verify formatting
+        working-directory: bindings/dart/mesh_chat
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze code
+        working-directory: bindings/dart/mesh_chat
+        run: dart analyze --fatal-infos
+
+      - name: Run tests
+        working-directory: bindings/dart/mesh_chat
+        run: dart test

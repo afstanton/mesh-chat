@@ -7,6 +7,7 @@ license = "MIT"
 description = "Offline-first causal messaging, group authorization, and sync primitives."
 repository = "https://github.com/afstanton/mesh-chat"
 readme = "README.md"
+exclude = ["bindings/", ".github/"]
 keywords = ["messaging", "dag", "cbor", "ed25519", "offline-first"]
 categories = ["cryptography", "network-programming"]
 

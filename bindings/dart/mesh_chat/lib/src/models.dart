@@ -1,0 +1,665 @@
+import 'dart:typed_data';
+
+import 'exceptions.dart';
+
+String bytesToHex(Uint8List bytes) {
+  final sb = StringBuffer();
+  for (final b in bytes) {
+    sb.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return sb.toString();
+}
+
+int _hexNibble(int codeUnit) {
+  if (codeUnit >= 0x30 && codeUnit <= 0x39) return codeUnit - 0x30;
+  if (codeUnit >= 0x61 && codeUnit <= 0x66) return codeUnit - 0x61 + 10;
+  if (codeUnit >= 0x41 && codeUnit <= 0x46) return codeUnit - 0x41 + 10;
+  throw InvalidArgumentsException(
+    'Invalid hex character: 0x${codeUnit.toRadixString(16)}',
+  );
+}
+
+Uint8List hexToBytes(String hex, {int? expectedLength}) {
+  if (hex.length.isOdd) {
+    throw const InvalidArgumentsException('Hex string must have even length');
+  }
+  final len = hex.length ~/ 2;
+  if (expectedLength != null && len != expectedLength) {
+    throw InvalidArgumentsException('Expected $expectedLength bytes, got $len');
+  }
+  final out = Uint8List(len);
+  for (var i = 0; i < len; i++) {
+    final hi = _hexNibble(hex.codeUnitAt(i * 2));
+    final lo = _hexNibble(hex.codeUnitAt(i * 2 + 1));
+    out[i] = (hi << 4) | lo;
+  }
+  return out;
+}
+
+T _guardJson<T>(T Function() parse) {
+  try {
+    return parse();
+  } on MeshChatException {
+    rethrow;
+  } catch (e) {
+    throw InvalidArgumentsException('Malformed JSON payload: $e');
+  }
+}
+
+/// Result of [ChatGroupHandle.addLeaves], containing the MLS commit and welcome frames.
+final class AddLeavesResult {
+  const AddLeavesResult({
+    required this.commitFrame,
+    required this.welcomeFrame,
+  });
+
+  /// Broadcast commit wire frame for existing group members.
+  final Uint8List commitFrame;
+
+  /// Welcome wire frame for the newly added member(s).
+  final Uint8List welcomeFrame;
+}
+
+/// Rich structured payload carried inside `Channel::Chat` envelopes.
+sealed class ChatContent {
+  const ChatContent();
+
+  Map<String, Object?> toJson();
+
+  factory ChatContent.fromJson(Map<String, Object?> json) => _guardJson(() {
+    final type = json['type'] as String?;
+    return switch (type) {
+      'text' => TextContent(body: json['body'] as String),
+      'blob' => BlobContent(
+        pointerCbor: hexToBytes(json['pointer_cbor_hex'] as String),
+        caption: json['caption'] as String?,
+      ),
+      'reply' => ReplyContent(
+        targetMsgId: hexToBytes(
+          json['target_msg_id'] as String,
+          expectedLength: 32,
+        ),
+        body: json['body'] as String,
+      ),
+      'reaction' => ReactionContent(
+        targetMsgId: hexToBytes(
+          json['target_msg_id'] as String,
+          expectedLength: 32,
+        ),
+        emoji: json['emoji'] as String,
+        add: json['add'] as bool,
+      ),
+      'edit' => EditContent(
+        targetMsgId: hexToBytes(
+          json['target_msg_id'] as String,
+          expectedLength: 32,
+        ),
+        newBody: json['new_body'] as String,
+      ),
+      'delete' => DeleteContent(
+        targetMsgId: hexToBytes(
+          json['target_msg_id'] as String,
+          expectedLength: 32,
+        ),
+      ),
+      _ => throw InvalidArgumentsException('Unknown ChatContent type: $type'),
+    };
+  });
+}
+
+/// Standard UTF-8 chat message text.
+final class TextContent extends ChatContent {
+  const TextContent({required this.body});
+
+  final String body;
+
+  @override
+  Map<String, Object?> toJson() => {'type': 'text', 'body': body};
+}
+
+/// Lazy-pulled encrypted blob pointer with optional caption.
+final class BlobContent extends ChatContent {
+  const BlobContent({required this.pointerCbor, this.caption});
+
+  final Uint8List pointerCbor;
+  final String? caption;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'blob',
+    'pointer_cbor_hex': bytesToHex(pointerCbor),
+    'caption': caption,
+  };
+}
+
+/// Threaded reply referencing [targetMsgId].
+final class ReplyContent extends ChatContent {
+  const ReplyContent({required this.targetMsgId, required this.body});
+
+  final Uint8List targetMsgId;
+  final String body;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'reply',
+    'target_msg_id': bytesToHex(targetMsgId),
+    'body': body,
+  };
+}
+
+/// Emoji reaction toggle referencing [targetMsgId].
+final class ReactionContent extends ChatContent {
+  const ReactionContent({
+    required this.targetMsgId,
+    required this.emoji,
+    this.add = true,
+  });
+
+  final Uint8List targetMsgId;
+  final String emoji;
+  final bool add;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'reaction',
+    'target_msg_id': bytesToHex(targetMsgId),
+    'emoji': emoji,
+    'add': add,
+  };
+}
+
+/// Message edit referencing [targetMsgId].
+final class EditContent extends ChatContent {
+  const EditContent({required this.targetMsgId, required this.newBody});
+
+  final Uint8List targetMsgId;
+  final String newBody;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'edit',
+    'target_msg_id': bytesToHex(targetMsgId),
+    'new_body': newBody,
+  };
+}
+
+/// Author-issued deletion tombstone referencing [targetMsgId].
+final class DeleteContent extends ChatContent {
+  const DeleteContent({required this.targetMsgId});
+
+  final Uint8List targetMsgId;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'delete',
+    'target_msg_id': bytesToHex(targetMsgId),
+  };
+}
+
+/// Canonical causal message envelope.
+final class ChatEnvelope {
+  const ChatEnvelope({
+    required this.version,
+    required this.groupId,
+    required this.channel,
+    this.appNamespace,
+    required this.epoch,
+    required this.authorPersona,
+    required this.authorDeviceLeafPk,
+    required this.parents,
+    required this.body,
+    this.text,
+    this.content,
+    required this.msgId,
+  });
+
+  final int version;
+  final Uint8List groupId;
+  final String channel;
+  final String? appNamespace;
+  final int epoch;
+  final Uint8List authorPersona;
+  final Uint8List authorDeviceLeafPk;
+  final List<Uint8List> parents;
+  final Uint8List body;
+  final String? text;
+  final ChatContent? content;
+  final Uint8List msgId;
+
+  factory ChatEnvelope.fromJson(Map<String, Object?> json) {
+    final parentsRaw = (json['parents_hex'] as List<Object?>).cast<String>();
+    final contentJson = json['content'] as Map<String, Object?>?;
+    return ChatEnvelope(
+      version: (json['version'] as num).toInt(),
+      groupId: hexToBytes(json['group_id_hex'] as String),
+      channel: json['channel'] as String,
+      appNamespace: json['app_namespace'] as String?,
+      epoch: (json['epoch'] as num).toInt(),
+      authorPersona: hexToBytes(
+        json['author_persona_hex'] as String,
+        expectedLength: 32,
+      ),
+      authorDeviceLeafPk: hexToBytes(
+        json['author_device_leaf_pk_hex'] as String,
+        expectedLength: 32,
+      ),
+      parents: parentsRaw
+          .map((p) => hexToBytes(p, expectedLength: 32))
+          .toList(growable: false),
+      body: hexToBytes(json['body_hex'] as String),
+      text: json['text'] as String?,
+      content: contentJson == null ? null : ChatContent.fromJson(contentJson),
+      msgId: hexToBytes(json['msg_id_hex'] as String, expectedLength: 32),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'version': version,
+    'group_id_hex': bytesToHex(groupId),
+    'channel': channel,
+    'app_namespace': appNamespace,
+    'epoch': epoch,
+    'author_persona_hex': bytesToHex(authorPersona),
+    'author_device_leaf_pk_hex': bytesToHex(authorDeviceLeafPk),
+    'parents_hex': parents.map(bytesToHex).toList(growable: false),
+    'body_hex': bytesToHex(body),
+    'text': text,
+    'content': content?.toJson(),
+    'msg_id_hex': bytesToHex(msgId),
+  };
+}
+
+/// Result of [ChatGroupHandle.sendChat] or [ChatGroupHandle.sendContent].
+final class SendMessageResult {
+  const SendMessageResult({required this.envelope, required this.wireFrame});
+
+  final ChatEnvelope envelope;
+  final Uint8List wireFrame;
+}
+
+/// Events emitted by [ChatGroupHandle.receiveFrame].
+sealed class ChatEvent {
+  const ChatEvent();
+
+  factory ChatEvent.fromJson(Map<String, Object?> json) {
+    final kind = json['kind'] as String?;
+    return switch (kind) {
+      'chat_message_received' => ChatMessageReceivedEvent(
+        envelope: ChatEnvelope.fromJson(
+          json['envelope'] as Map<String, Object?>,
+        ),
+      ),
+      'app_state_received' => AppStateReceivedEvent(
+        envelope: ChatEnvelope.fromJson(
+          json['envelope'] as Map<String, Object?>,
+        ),
+        namespace: json['namespace'] as String,
+        payload: hexToBytes(json['payload_hex'] as String),
+      ),
+      'control_received' => ControlReceivedEvent(
+        envelope: ChatEnvelope.fromJson(
+          json['envelope'] as Map<String, Object?>,
+        ),
+      ),
+      'message_buffered' => MessageBufferedEvent(
+        msgId: hexToBytes(json['msg_id_hex'] as String, expectedLength: 32),
+        missingParents: (json['missing_parents_hex'] as List<Object?>)
+            .cast<String>()
+            .map((p) => hexToBytes(p, expectedLength: 32))
+            .toList(growable: false),
+      ),
+      'duplicate_ignored' => DuplicateIgnoredEvent(
+        msgId: hexToBytes(json['msg_id_hex'] as String, expectedLength: 32),
+      ),
+      'member_joined' => MemberJoinedEvent(
+        epoch: (json['epoch'] as num).toInt(),
+        addedPersonas: (json['added_personas_hex'] as List<Object?>)
+            .cast<String>()
+            .map((p) => hexToBytes(p, expectedLength: 32))
+            .toList(growable: false),
+      ),
+      'commit_merged' => CommitMergedEvent(
+        epoch: (json['epoch'] as num).toInt(),
+        removedPersonas: (json['removed_personas_hex'] as List<Object?>)
+            .cast<String>()
+            .map((p) => hexToBytes(p, expectedLength: 32))
+            .toList(growable: false),
+        selfRemoved: json['self_removed'] as bool,
+      ),
+      'group_archived' => const GroupArchivedEvent(),
+      'proposal_queued' => const ProposalQueuedEvent(),
+      _ => throw GenericMeshChatException('Unknown ChatEvent kind: $kind'),
+    };
+  }
+}
+
+final class ChatMessageReceivedEvent extends ChatEvent {
+  const ChatMessageReceivedEvent({required this.envelope});
+  final ChatEnvelope envelope;
+}
+
+final class AppStateReceivedEvent extends ChatEvent {
+  const AppStateReceivedEvent({
+    required this.envelope,
+    required this.namespace,
+    required this.payload,
+  });
+  final ChatEnvelope envelope;
+  final String namespace;
+  final Uint8List payload;
+}
+
+final class ControlReceivedEvent extends ChatEvent {
+  const ControlReceivedEvent({required this.envelope});
+  final ChatEnvelope envelope;
+}
+
+final class MessageBufferedEvent extends ChatEvent {
+  const MessageBufferedEvent({
+    required this.msgId,
+    required this.missingParents,
+  });
+  final Uint8List msgId;
+  final List<Uint8List> missingParents;
+}
+
+final class DuplicateIgnoredEvent extends ChatEvent {
+  const DuplicateIgnoredEvent({required this.msgId});
+  final Uint8List msgId;
+}
+
+final class MemberJoinedEvent extends ChatEvent {
+  const MemberJoinedEvent({required this.epoch, required this.addedPersonas});
+  final int epoch;
+  final List<Uint8List> addedPersonas;
+}
+
+final class CommitMergedEvent extends ChatEvent {
+  const CommitMergedEvent({
+    required this.epoch,
+    required this.removedPersonas,
+    required this.selfRemoved,
+  });
+  final int epoch;
+  final List<Uint8List> removedPersonas;
+  final bool selfRemoved;
+}
+
+final class GroupArchivedEvent extends ChatEvent {
+  const GroupArchivedEvent();
+}
+
+final class ProposalQueuedEvent extends ChatEvent {
+  const ProposalQueuedEvent();
+}
+
+/// Verification trust level recorded for a [ContactProfile].
+enum TrustLevel {
+  unverifiedTofu('unverified_tofu'),
+  verifiedSafetyNumber('verified_safety_number'),
+  verifiedInPersonQr('verified_in_person_qr');
+
+  const TrustLevel(this.wireName);
+  final String wireName;
+
+  static TrustLevel fromWire(String value) {
+    return TrustLevel.values.firstWhere(
+      (e) => e.wireName == value,
+      orElse: () =>
+          throw InvalidArgumentsException('Unknown TrustLevel: $value'),
+    );
+  }
+}
+
+/// Encrypted address-book profile for a Mesh persona.
+final class ContactProfile {
+  const ContactProfile({
+    required this.personaPk,
+    required this.displayName,
+    this.nickname,
+    this.notes = '',
+    this.tags = const [],
+    this.customFields = const {},
+    this.trustLevel = TrustLevel.unverifiedTofu,
+    this.relayHints = const [],
+    this.knockToken,
+  });
+
+  final Uint8List personaPk;
+  final String displayName;
+  final String? nickname;
+  final String notes;
+  final List<String> tags;
+  final Map<String, String> customFields;
+  final TrustLevel trustLevel;
+  final List<String> relayHints;
+  final Uint8List? knockToken;
+
+  factory ContactProfile.fromJson(Map<String, Object?> json) {
+    final knockHex = json['knock_token_hex'] as String?;
+    return ContactProfile(
+      personaPk: hexToBytes(
+        json['persona_pk_hex'] as String,
+        expectedLength: 32,
+      ),
+      displayName: json['display_name'] as String,
+      nickname: json['nickname'] as String?,
+      notes: json['notes'] as String? ?? '',
+      tags: (json['tags'] as List<Object?>? ?? const []).cast<String>(),
+      customFields: (json['custom_fields'] as Map<String, Object?>? ?? const {})
+          .map((k, v) => MapEntry(k, v as String)),
+      trustLevel: TrustLevel.fromWire(json['trust_level'] as String),
+      relayHints: (json['relay_hints'] as List<Object?>? ?? const [])
+          .cast<String>(),
+      knockToken: knockHex == null
+          ? null
+          : hexToBytes(knockHex, expectedLength: 16),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'persona_pk_hex': bytesToHex(personaPk),
+    'display_name': displayName,
+    'nickname': nickname,
+    'notes': notes,
+    'tags': tags,
+    'custom_fields': customFields,
+    'trust_level': trustLevel.wireName,
+    'relay_hints': relayHints,
+    'knock_token_hex': knockToken == null ? null : bytesToHex(knockToken!),
+  };
+}
+
+/// Per-group notification mute setting.
+enum MuteSetting {
+  all('all'),
+  mentionsOnly('mentions_only'),
+  muted('muted');
+
+  const MuteSetting(this.wireName);
+  final String wireName;
+
+  static MuteSetting fromWire(String value) {
+    return MuteSetting.values.firstWhere(
+      (e) => e.wireName == value,
+      orElse: () =>
+          throw InvalidArgumentsException('Unknown MuteSetting: $value'),
+    );
+  }
+}
+
+/// Per-group metadata exported inside a `.meshbak` [BackupArchive].
+final class BackupGroupMetadata {
+  const BackupGroupMetadata({
+    required this.groupId,
+    this.title,
+    this.relayHints = const [],
+    this.mute = MuteSetting.all,
+    this.retentionSecs,
+  });
+
+  final Uint8List groupId;
+  final String? title;
+  final List<String> relayHints;
+  final MuteSetting mute;
+  final int? retentionSecs;
+
+  factory BackupGroupMetadata.fromJson(Map<String, Object?> json) {
+    return BackupGroupMetadata(
+      groupId: hexToBytes(json['group_id_hex'] as String),
+      title: json['title'] as String?,
+      relayHints: (json['relay_hints'] as List<Object?>? ?? const [])
+          .cast<String>(),
+      mute: MuteSetting.fromWire(json['mute'] as String),
+      retentionSecs: (json['retention_secs'] as num?)?.toInt(),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'group_id_hex': bytesToHex(groupId),
+    'title': title,
+    'relay_hints': relayHints,
+    'mute': mute.wireName,
+    'retention_secs': retentionSecs,
+  };
+}
+
+/// Persisted notification and ephemeral-presence privacy preferences.
+final class NotificationPrefs {
+  const NotificationPrefs({
+    this.globalMute = false,
+    this.groupMutes = const {},
+    this.sendReadReceipts = false,
+    this.sendTypingIndicators = false,
+  });
+
+  final bool globalMute;
+  final Map<String, MuteSetting> groupMutes;
+  final bool sendReadReceipts;
+  final bool sendTypingIndicators;
+
+  factory NotificationPrefs.fromJson(Map<String, Object?> json) {
+    final rawMutes = json['group_mutes'] as Map<String, Object?>? ?? const {};
+    return NotificationPrefs(
+      globalMute: json['global_mute'] as bool? ?? false,
+      groupMutes: rawMutes.map(
+        (k, v) => MapEntry(k, MuteSetting.fromWire(v as String)),
+      ),
+      sendReadReceipts: json['send_read_receipts'] as bool? ?? false,
+      sendTypingIndicators: json['send_typing_indicators'] as bool? ?? false,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'global_mute': globalMute,
+    'group_mutes': groupMutes.map((k, v) => MapEntry(k, v.wireName)),
+    'send_read_receipts': sendReadReceipts,
+    'send_typing_indicators': sendTypingIndicators,
+  };
+}
+
+/// Signed application-state artifact exported inside a `.meshbak` [BackupArchive].
+final class AppArtifactRecord {
+  const AppArtifactRecord({
+    required this.groupId,
+    required this.namespace,
+    required this.authorPersona,
+    required this.payload,
+    required this.signature,
+  });
+
+  final Uint8List groupId;
+  final String namespace;
+  final Uint8List authorPersona;
+  final Uint8List payload;
+  final Uint8List signature;
+
+  factory AppArtifactRecord.fromJson(Map<String, Object?> json) {
+    return AppArtifactRecord(
+      groupId: hexToBytes(json['group_id_hex'] as String),
+      namespace: json['namespace'] as String,
+      authorPersona: hexToBytes(
+        json['author_persona_hex'] as String,
+        expectedLength: 32,
+      ),
+      payload: hexToBytes(json['payload_hex'] as String),
+      signature: hexToBytes(
+        json['signature_hex'] as String,
+        expectedLength: 64,
+      ),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+    'group_id_hex': bytesToHex(groupId),
+    'namespace': namespace,
+    'author_persona_hex': bytesToHex(authorPersona),
+    'payload_hex': bytesToHex(payload),
+    'signature_hex': bytesToHex(signature),
+  };
+}
+
+/// Portable, encrypted `.meshbak` archive payload.
+final class BackupArchive {
+  const BackupArchive({
+    this.schemaVersion = 1,
+    required this.exportedAt,
+    this.personaSeed,
+    this.contacts = const [],
+    this.groups = const [],
+    this.messages = const [],
+    this.artifacts = const [],
+    this.notificationPrefs = const NotificationPrefs(),
+  });
+
+  final int schemaVersion;
+  final int exportedAt;
+  final Uint8List? personaSeed;
+  final List<ContactProfile> contacts;
+  final List<BackupGroupMetadata> groups;
+  final List<ChatEnvelope> messages;
+  final List<AppArtifactRecord> artifacts;
+  final NotificationPrefs notificationPrefs;
+
+  factory BackupArchive.fromJson(
+    Map<String, Object?> json, {
+    Uint8List? personaSeed,
+  }) => _guardJson(() {
+    return BackupArchive(
+      schemaVersion: (json['schema_version'] as num).toInt(),
+      exportedAt: (json['exported_at'] as num).toInt(),
+      personaSeed: personaSeed,
+      contacts: (json['contacts'] as List<Object?>? ?? const [])
+          .cast<Map<String, Object?>>()
+          .map(ContactProfile.fromJson)
+          .toList(growable: false),
+      groups: (json['groups'] as List<Object?>? ?? const [])
+          .cast<Map<String, Object?>>()
+          .map(BackupGroupMetadata.fromJson)
+          .toList(growable: false),
+      messages: (json['messages'] as List<Object?>? ?? const [])
+          .cast<Map<String, Object?>>()
+          .map(ChatEnvelope.fromJson)
+          .toList(growable: false),
+      artifacts: (json['artifacts'] as List<Object?>? ?? const [])
+          .cast<Map<String, Object?>>()
+          .map(AppArtifactRecord.fromJson)
+          .toList(growable: false),
+      notificationPrefs: json['notification_prefs'] == null
+          ? const NotificationPrefs()
+          : NotificationPrefs.fromJson(
+              json['notification_prefs'] as Map<String, Object?>,
+            ),
+    );
+  });
+
+  Map<String, Object?> toJson() => {
+    'schema_version': schemaVersion,
+    'exported_at': exportedAt,
+    'contacts': contacts.map((c) => c.toJson()).toList(growable: false),
+    'groups': groups.map((g) => g.toJson()).toList(growable: false),
+    'messages': messages.map((m) => m.toJson()).toList(growable: false),
+    'artifacts': artifacts.map((a) => a.toJson()).toList(growable: false),
+    'notification_prefs': notificationPrefs.toJson(),
+  };
+}
