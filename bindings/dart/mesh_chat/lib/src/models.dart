@@ -538,17 +538,32 @@ final class NotificationPrefs {
   final bool sendReadReceipts;
   final bool sendTypingIndicators;
 
-  factory NotificationPrefs.fromJson(Map<String, Object?> json) {
-    final rawMutes = json['group_mutes'] as Map<String, Object?>? ?? const {};
-    return NotificationPrefs(
-      globalMute: json['global_mute'] as bool? ?? false,
-      groupMutes: rawMutes.map(
-        (k, v) => MapEntry(k, MuteSetting.fromWire(v as String)),
-      ),
-      sendReadReceipts: json['send_read_receipts'] as bool? ?? false,
-      sendTypingIndicators: json['send_typing_indicators'] as bool? ?? false,
-    );
+  /// Effective mute setting for [groupId] (global mute overrides per-group).
+  MuteSetting muteSetting(Uint8List groupId) {
+    if (globalMute) {
+      return MuteSetting.muted;
+    }
+    return groupMutes[bytesToHex(groupId)] ?? MuteSetting.all;
   }
+
+  /// Returns `true` if notifications for [groupId] are muted.
+  bool isGroupMuted(Uint8List groupId) {
+    return muteSetting(groupId) == MuteSetting.muted;
+  }
+
+  factory NotificationPrefs.fromJson(Map<String, Object?> json) => _guardJson(
+    () {
+      final rawMutes = json['group_mutes'] as Map<String, Object?>? ?? const {};
+      return NotificationPrefs(
+        globalMute: json['global_mute'] as bool? ?? false,
+        groupMutes: rawMutes.map(
+          (k, v) => MapEntry(k, MuteSetting.fromWire(v as String)),
+        ),
+        sendReadReceipts: json['send_read_receipts'] as bool? ?? false,
+        sendTypingIndicators: json['send_typing_indicators'] as bool? ?? false,
+      );
+    },
+  );
 
   Map<String, Object?> toJson() => {
     'global_mute': globalMute,
@@ -662,4 +677,158 @@ final class BackupArchive {
     'artifacts': artifacts.map((a) => a.toJson()).toList(growable: false),
     'notification_prefs': notificationPrefs.toJson(),
   };
+}
+
+/// Active MLS leaf node with its verified `DeviceAuthorization` metadata.
+final class ActiveLeaf {
+  const ActiveLeaf({
+    required this.leafIndex,
+    required this.personaPk,
+    required this.deviceMlsPk,
+    required this.deviceNonce,
+    required this.issuedSeq,
+    required this.signature,
+  });
+
+  final int leafIndex;
+  final Uint8List personaPk;
+  final Uint8List deviceMlsPk;
+  final Uint8List deviceNonce;
+  final int issuedSeq;
+  final Uint8List signature;
+
+  factory ActiveLeaf.fromJson(Map<String, Object?> json) => _guardJson(() {
+    return ActiveLeaf(
+      leafIndex: (json['leaf_index'] as num).toInt(),
+      personaPk: hexToBytes(
+        json['persona_pk_hex'] as String,
+        expectedLength: 32,
+      ),
+      deviceMlsPk: hexToBytes(
+        json['device_mls_pk_hex'] as String,
+        expectedLength: 32,
+      ),
+      deviceNonce: hexToBytes(
+        json['device_nonce_hex'] as String,
+        expectedLength: 16,
+      ),
+      issuedSeq: (json['issued_seq'] as num).toInt(),
+      signature: hexToBytes(
+        json['signature_hex'] as String,
+        expectedLength: 64,
+      ),
+    );
+  });
+}
+
+/// Persona-signed device revocation statement.
+final class DeviceRevocation {
+  const DeviceRevocation({
+    required this.personaPk,
+    required this.revokedDeviceMlsPk,
+    required this.revokedSeq,
+    required this.signature,
+  });
+
+  final Uint8List personaPk;
+  final Uint8List revokedDeviceMlsPk;
+  final int revokedSeq;
+  final Uint8List signature;
+
+  factory DeviceRevocation.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return DeviceRevocation(
+          personaPk: hexToBytes(
+            json['persona_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+          revokedDeviceMlsPk: hexToBytes(
+            json['revoked_device_mls_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+          revokedSeq: (json['revoked_seq'] as num).toInt(),
+          signature: hexToBytes(
+            json['signature_hex'] as String,
+            expectedLength: 64,
+          ),
+        );
+      });
+
+  Map<String, Object?> toJson() => {
+    'persona_pk_hex': bytesToHex(personaPk),
+    'revoked_device_mls_pk_hex': bytesToHex(revokedDeviceMlsPk),
+    'revoked_seq': revokedSeq,
+    'signature_hex': bytesToHex(signature),
+  };
+}
+
+/// Ephemeral presence control frame (never persisted to causal history).
+sealed class PresenceControl {
+  const PresenceControl();
+
+  /// Returns `true` if sending this presence control is permitted by [prefs].
+  bool shouldSend(NotificationPrefs prefs);
+
+  Map<String, Object?> toJson();
+
+  factory PresenceControl.fromJson(Map<String, Object?> json) => _guardJson(() {
+    final type = json['type'] as String?;
+    return switch (type) {
+      'typing' => TypingPresence(active: json['active'] as bool),
+      'read_receipt' => ReadReceiptPresence(
+        upToMsgId: hexToBytes(
+          json['up_to_msg_id_hex'] as String,
+          expectedLength: 32,
+        ),
+      ),
+      _ => throw InvalidArgumentsException(
+        'Unknown PresenceControl type: $type',
+      ),
+    };
+  });
+}
+
+/// Typing indicator state.
+final class TypingPresence extends PresenceControl {
+  const TypingPresence({required this.active});
+
+  final bool active;
+
+  @override
+  bool shouldSend(NotificationPrefs prefs) => prefs.sendTypingIndicators;
+
+  @override
+  Map<String, Object?> toJson() => {'type': 'typing', 'active': active};
+}
+
+/// Read receipt watermark up to [upToMsgId].
+final class ReadReceiptPresence extends PresenceControl {
+  const ReadReceiptPresence({required this.upToMsgId});
+
+  final Uint8List upToMsgId;
+
+  @override
+  bool shouldSend(NotificationPrefs prefs) => prefs.sendReadReceipts;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'read_receipt',
+    'up_to_msg_id_hex': bytesToHex(upToMsgId),
+  };
+}
+
+/// Matched envelope from [ChatGroupHandle.searchMessages], paired with its
+/// effective display text after applying any same-author edits.
+final class SearchHit {
+  const SearchHit({required this.envelope, required this.effectiveText});
+
+  final ChatEnvelope envelope;
+  final String effectiveText;
+
+  factory SearchHit.fromJson(Map<String, Object?> json) => _guardJson(() {
+    return SearchHit(
+      envelope: ChatEnvelope.fromJson(json['envelope'] as Map<String, Object?>),
+      effectiveText: json['effective_text'] as String,
+    );
+  });
 }

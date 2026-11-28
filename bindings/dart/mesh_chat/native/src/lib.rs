@@ -1,21 +1,27 @@
 use ed25519_dalek::SigningKey;
 use mesh_chat::{
-    AppArtifact, BackupArchive, BackupGroupMetadata, Channel, ChatContent, ChatDevice, ChatEvent,
-    ChatGroupHandle, ContactBook, ContactProfile, Envelope, HandleError, MAX_BACKUP_BYTES,
-    MAX_CAUSAL_PARENTS, MAX_CONTACTS, MAX_DRAFT_BYTES, MAX_ENVELOPE_BYTES, MAX_GROUP_ID_BYTES,
-    MAX_GROUP_LEAVES, MAX_IMPORT_FILE_BYTES, MAX_KEY_PACKAGE_BYTES, MAX_WELCOME_FRAME_BYTES,
-    MAX_WIRE_FRAME_BYTES, MasterKey, MuteSetting, NotificationPrefs, QolError, RecoveryKey,
-    SafetyNumber, StaticRoster, TrustLevel, clear_draft, export_backup, export_csv, export_vcard,
-    import_csv, import_vcard, load_draft, restore_backup, save_draft,
+    AnchorProvider, AppArtifact, BackupArchive, BackupGroupMetadata, Channel, ChatContent,
+    ChatDevice, ChatEvent, ChatGroupHandle, ContactBook, ContactProfile, DeviceRevocation,
+    Envelope, HandleError, MAX_ARTIFACT_PAYLOAD_BYTES, MAX_BACKUP_BYTES, MAX_CAUSAL_PARENTS,
+    MAX_CONTACTS, MAX_DRAFT_BYTES, MAX_ENVELOPE_BYTES, MAX_GROUP_ID_BYTES, MAX_GROUP_LEAVES,
+    MAX_IMPORT_FILE_BYTES, MAX_KEY_PACKAGE_BYTES, MAX_MIME_BYTES, MAX_WELCOME_FRAME_BYTES,
+    MAX_WIRE_FRAME_BYTES, MasterKey, MuteSetting, NotificationPrefs, PresenceControl, QolError,
+    RecoveryKey, SafetyNumber, StaticRoster, StorageError, TrustLevel, clear_draft, export_backup,
+    export_csv, export_vcard, import_csv, import_vcard, load_draft, restore_backup, save_draft,
+    search_messages,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::slice;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -35,7 +41,10 @@ pub const MESH_CHAT_ERR_RETRYABLE: i32 = -11;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_ROSTER_MEMBERS: usize = MAX_GROUP_LEAVES;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKUP_EXPORT_JSON_BYTES: usize = MAX_BACKUP_BYTES * 2 + 1024 * 1024;
 const MAX_ADD_LEAVES_JSON_BYTES: usize = MAX_GROUP_LEAVES * MAX_KEY_PACKAGE_BYTES * 2 + 65_536;
+const MAX_PRESENCE_BYTES: usize = 256;
+const MAX_SEARCH_RESULTS: usize = 10_000;
 
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -122,14 +131,98 @@ fn ffi_guard_group_device(
     }
 }
 
+struct FileAnchor {
+    path: PathBuf,
+    mu: Mutex<()>,
+}
+
+impl FileAnchor {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            mu: Mutex::new(()),
+        }
+    }
+}
+
+impl AnchorProvider for FileAnchor {
+    fn read_commit_seq(&self) -> Result<u64, StorageError> {
+        let _guard = self
+            .mu
+            .lock()
+            .map_err(|_| StorageError::Anchor("anchor mutex poisoned".into()))?;
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                if bytes.len() != 8 {
+                    return Err(StorageError::Anchor(format!(
+                        "corrupt anchor file length: {}",
+                        bytes.len()
+                    )));
+                }
+                let arr: [u8; 8] = bytes.try_into().expect("8 bytes");
+                Ok(u64::from_le_bytes(arr))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(StorageError::Anchor(format!("read anchor failed: {e}"))),
+        }
+    }
+
+    fn advance_commit_seq(&self, new_seq: u64) -> Result<(), StorageError> {
+        let _guard = self
+            .mu
+            .lock()
+            .map_err(|_| StorageError::Anchor("anchor mutex poisoned".into()))?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| StorageError::Anchor(format!("create anchor dir failed: {e}")))?;
+        }
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => {
+                if bytes.len() != 8 {
+                    return Err(StorageError::Anchor(format!(
+                        "corrupt anchor file length: {}",
+                        bytes.len()
+                    )));
+                }
+                u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(StorageError::Anchor(format!("read anchor failed: {e}"))),
+        };
+        if new_seq <= current {
+            return Ok(());
+        }
+        let tmp_path = self.path.with_extension("tmp");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| StorageError::Anchor(format!("open tmp anchor failed: {e}")))?;
+        f.write_all(&new_seq.to_le_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| StorageError::Anchor(format!("write tmp anchor failed: {e}")))?;
+        drop(f);
+        fs::rename(&tmp_path, &self.path)
+            .map_err(|e| StorageError::Anchor(format!("rename anchor failed: {e}")))?;
+        Ok(())
+    }
+}
+
 pub struct DeviceHandle {
     device_id: u64,
+    next_group_gen: u64,
+    active_group_generations: HashMap<Vec<u8>, u64>,
     inner: Option<ChatDevice>,
     poisoned: bool,
 }
 
 pub struct GroupHandle {
     owner_device_id: u64,
+    group_id: Vec<u8>,
+    handle_generation: u64,
     inner: Option<ChatGroupHandle>,
     poisoned: bool,
 }
@@ -316,6 +409,63 @@ fn with_device_mut<T>(
     f(wrapper.device_id, dev)
 }
 
+fn with_device_wrapper_mut<T>(
+    handle: *mut DeviceHandle,
+    f: impl FnOnce(&mut DeviceHandle, &mut ChatDevice) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if handle.is_null() {
+        set_last_error("null device handle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: Caller passes a unique mutable opaque handle on the owning isolate.
+    let wrapper = unsafe { &mut *handle };
+    if wrapper.poisoned {
+        set_last_error("device handle is poisoned after an earlier native panic");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    let Some(mut dev) = wrapper.inner.take() else {
+        set_last_error("device handle has been freed or moved");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    };
+    let res = f(wrapper, &mut dev);
+    wrapper.inner = Some(dev);
+    res
+}
+
+fn register_group_handle(wrapper: &mut DeviceHandle, group_id: Vec<u8>) -> u64 {
+    wrapper.next_group_gen = wrapper.next_group_gen.saturating_add(1);
+    let gen_id = wrapper.next_group_gen;
+    wrapper.active_group_generations.insert(group_id, gen_id);
+    gen_id
+}
+
+fn check_group_active(
+    owner_device_id: u64,
+    group_id: &[u8],
+    handle_generation: u64,
+    device_handle: *const DeviceHandle,
+) -> Result<(), i32> {
+    if device_handle.is_null() {
+        set_last_error("null device handle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: Caller passes an opaque handle created by `mesh_chat_device_open_or_create`.
+    let dev_wrapper = unsafe { &*device_handle };
+    if dev_wrapper.poisoned {
+        set_last_error("device handle is poisoned after an earlier native panic");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    if owner_device_id != dev_wrapper.device_id {
+        set_last_error("group handle does not belong to this device");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    if dev_wrapper.active_group_generations.get(group_id).copied() != Some(handle_generation) {
+        set_last_error("stale group handle superseded by a newer handle for this group");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    Ok(())
+}
+
 fn poison_device(handle: *mut DeviceHandle) {
     if !handle.is_null() {
         // SAFETY: Only called from catch_unwind after a panic on `handle`.
@@ -346,9 +496,10 @@ fn with_group_ref<T>(
     f(wrapper.owner_device_id, grp)
 }
 
-fn with_group_mut<T>(
+fn with_group_mut_checked<T>(
     handle: *mut GroupHandle,
-    f: impl FnOnce(u64, &mut ChatGroupHandle) -> Result<T, i32>,
+    device_handle: *const DeviceHandle,
+    f: impl FnOnce(&mut ChatGroupHandle) -> Result<T, i32>,
 ) -> Result<T, i32> {
     if handle.is_null() {
         set_last_error("null group handle");
@@ -360,11 +511,17 @@ fn with_group_mut<T>(
         set_last_error("group handle is poisoned after an earlier native panic");
         return Err(MESH_CHAT_ERR_POISONED);
     }
+    check_group_active(
+        wrapper.owner_device_id,
+        &wrapper.group_id,
+        wrapper.handle_generation,
+        device_handle,
+    )?;
     let Some(ref mut grp) = wrapper.inner else {
         set_last_error("group handle has been freed or moved");
         return Err(MESH_CHAT_ERR_INVALID_ARG);
     };
-    f(wrapper.owner_device_id, grp)
+    f(grp)
 }
 
 fn poison_group(handle: *mut GroupHandle) {
@@ -374,14 +531,6 @@ fn poison_group(handle: *mut GroupHandle) {
             (*handle).poisoned = true;
         }
     }
-}
-
-fn verify_group_owner(owner_device_id: u64, device_id: u64) -> Result<(), i32> {
-    if owner_device_id != device_id {
-        set_last_error("group handle does not belong to this device");
-        return Err(MESH_CHAT_ERR_INVALID_ARG);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +964,104 @@ struct AppArtifactDto {
     signature_hex: String,
 }
 
+impl AppArtifactDto {
+    fn from_domain(a: &AppArtifact) -> Self {
+        Self {
+            group_id_hex: encode_hex(&a.group_id),
+            namespace: a.namespace.clone(),
+            author_persona_hex: encode_hex(&a.author_persona),
+            payload_hex: encode_hex(&a.payload),
+            signature_hex: encode_hex(&a.signature),
+        }
+    }
+
+    fn to_domain(&self) -> Result<AppArtifact, String> {
+        let sig_bytes = decode_hex(&self.signature_hex)?;
+        let signature: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "signature_hex must be 64 bytes".to_owned())?;
+        Ok(AppArtifact {
+            group_id: decode_hex(&self.group_id_hex)?,
+            namespace: self.namespace.clone(),
+            author_persona: decode_hex_32(&self.author_persona_hex, "author_persona_hex")?,
+            payload: decode_hex(&self.payload_hex)?,
+            signature,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ActiveLeafDto {
+    leaf_index: u32,
+    persona_pk_hex: String,
+    device_mls_pk_hex: String,
+    device_nonce_hex: String,
+    issued_seq: u64,
+    signature_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DeviceRevocationDto {
+    persona_pk_hex: String,
+    revoked_device_mls_pk_hex: String,
+    revoked_seq: u64,
+    signature_hex: String,
+}
+
+impl DeviceRevocationDto {
+    fn from_domain(rev: &DeviceRevocation) -> Self {
+        Self {
+            persona_pk_hex: encode_hex(&rev.persona_pk),
+            revoked_device_mls_pk_hex: encode_hex(&rev.revoked_device_mls_pk),
+            revoked_seq: rev.revoked_seq,
+            signature_hex: encode_hex(&rev.signature),
+        }
+    }
+
+    fn to_domain(&self) -> Result<DeviceRevocation, String> {
+        let sig_bytes = decode_hex(&self.signature_hex)?;
+        let signature: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "signature_hex must be 64 bytes".to_owned())?;
+        Ok(DeviceRevocation {
+            persona_pk: decode_hex_32(&self.persona_pk_hex, "persona_pk_hex")?,
+            revoked_device_mls_pk: decode_hex_32(
+                &self.revoked_device_mls_pk_hex,
+                "revoked_device_mls_pk_hex",
+            )?,
+            revoked_seq: self.revoked_seq,
+            signature,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PresenceControlDto {
+    Typing { active: bool },
+    ReadReceipt { up_to_msg_id_hex: String },
+}
+
+impl PresenceControlDto {
+    fn from_domain(p: &PresenceControl) -> Self {
+        match p {
+            PresenceControl::Typing { active } => Self::Typing { active: *active },
+            PresenceControl::ReadReceipt { up_to_msg_id } => Self::ReadReceipt {
+                up_to_msg_id_hex: encode_hex(up_to_msg_id),
+            },
+        }
+    }
+
+    fn to_domain(&self) -> Result<PresenceControl, String> {
+        match self {
+            Self::Typing { active } => Ok(PresenceControl::Typing { active: *active }),
+            Self::ReadReceipt { up_to_msg_id_hex } => Ok(PresenceControl::ReadReceipt {
+                up_to_msg_id: decode_hex_32(up_to_msg_id_hex, "up_to_msg_id_hex")?,
+            }),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct BackupArchiveDto {
     schema_version: u32,
@@ -1021,10 +1268,61 @@ pub unsafe extern "C" fn mesh_chat_secret_buffer_free(buf: *mut u8, len: usize) 
 ///
 /// - `db_path_ptr`, `master_key_ptr`, `persona_seed_ptr` must be valid for their respective lengths.
 /// - `out_handle` must be a valid writable pointer.
+fn extract_effective_text(env: &Envelope, edits: &BTreeMap<[u8; 32], String>) -> String {
+    if let Some(edited) = edits.get(&env.msg_id) {
+        return edited.clone();
+    }
+    if let Ok(parsed) = ChatContent::from_bytes(&env.body) {
+        return match parsed {
+            ChatContent::Text { body } | ChatContent::Reply { body, .. } => body,
+            ChatContent::Edit { new_body, .. } => new_body,
+            ChatContent::Blob { caption, .. } => caption.unwrap_or_default(),
+            ChatContent::Reaction { emoji, .. } => emoji,
+            ChatContent::Delete { .. } => String::new(),
+        };
+    }
+    String::from_utf8_lossy(&env.body).into_owned()
+}
+
+fn build_edit_map(archive: &[Envelope]) -> BTreeMap<[u8; 32], String> {
+    let authors: BTreeMap<[u8; 32], [u8; 32]> = archive
+        .iter()
+        .map(|e| (e.msg_id, e.author_persona))
+        .collect();
+    let mut edits = BTreeMap::new();
+    for env in archive {
+        if matches!(env.channel, Channel::Chat)
+            && let Ok(ChatContent::Edit {
+                target_msg_id,
+                new_body,
+            }) = ChatContent::from_bytes(&env.body)
+            && authors.get(&target_msg_id) == Some(&env.author_persona)
+        {
+            edits.insert(target_msg_id, new_body);
+        }
+    }
+    edits
+}
+
+#[derive(Serialize)]
+struct SearchHitDto {
+    envelope: EnvelopeDto,
+    effective_text: String,
+}
+
+/// Open or create an encrypted `ChatDevice` vault at `db_path`, optionally with a file-backed rollback `anchor_path`.
+///
+/// # Safety
+///
+/// - `db_path_ptr`, `master_key_ptr`, `persona_seed_ptr` must be valid for their respective lengths.
+/// - `anchor_path_ptr` must be null (if `anchor_path_len == 0`) or valid UTF-8 for `anchor_path_len` bytes.
+/// - `out_handle` must be a valid writable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mesh_chat_device_open_or_create(
     db_path_ptr: *const u8,
     db_path_len: usize,
+    anchor_path_ptr: *const u8,
+    anchor_path_len: usize,
     master_key_ptr: *const u8,
     master_key_len: usize,
     persona_seed_ptr: *const u8,
@@ -1045,6 +1343,18 @@ pub unsafe extern "C" fn mesh_chat_device_open_or_create(
             }
             Err(code) => return code,
         };
+        let anchor: Option<Box<dyn AnchorProvider + Send + Sync>> = if anchor_path_len == 0 {
+            if !anchor_path_ptr.is_null() {
+                set_last_error("anchor_path cannot be empty when pointer is non-null");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            None
+        } else {
+            match read_utf8(anchor_path_ptr, anchor_path_len, MAX_PATH_BYTES) {
+                Ok(p) => Some(Box::new(FileAnchor::new(PathBuf::from(p)))),
+                Err(code) => return code,
+            }
+        };
         let mut master_bytes = match read_fixed_32(master_key_ptr, master_key_len, "master_key") {
             Ok(b) => b,
             Err(code) => return code,
@@ -1063,11 +1373,13 @@ pub unsafe extern "C" fn mesh_chat_device_open_or_create(
         master_bytes.zeroize();
         seed_bytes.zeroize();
 
-        match ChatDevice::open_or_create(db_path, &master_key, None, &persona_key, issued_seq) {
+        match ChatDevice::open_or_create(db_path, &master_key, anchor, &persona_key, issued_seq) {
             Ok(device) => {
                 let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
                 let boxed = Box::new(DeviceHandle {
                     device_id,
+                    next_group_gen: 0,
+                    active_group_generations: HashMap::new(),
                     inner: Some(device),
                     poisoned: false,
                 });
@@ -1232,13 +1544,18 @@ pub unsafe extern "C" fn mesh_chat_group_create(
             Ok(v) => v,
             Err(code) => return code,
         };
-        match with_device_ref(device_handle, |device_id, dev| {
+        match with_device_wrapper_mut(device_handle, |dev_wrapper, dev| {
             let mut roster = StaticRoster::from_members(roster_pks);
             roster.insert(dev.persona_pk());
             match ChatGroupHandle::create_group(dev, group_id, is_one_to_one != 0, &roster) {
                 Ok(grp) => {
+                    let gid = grp.group_id().to_vec();
+                    let device_id = dev_wrapper.device_id;
+                    let handle_generation = register_group_handle(dev_wrapper, gid.clone());
                     let boxed = Box::new(GroupHandle {
                         owner_device_id: device_id,
+                        group_id: gid,
+                        handle_generation,
                         inner: Some(grp),
                         poisoned: false,
                     });
@@ -1311,7 +1628,7 @@ pub unsafe extern "C" fn mesh_chat_group_join_from_welcome(
             Ok(v) => v,
             Err(code) => return code,
         };
-        match with_device_ref(device_handle, |device_id, dev| {
+        match with_device_wrapper_mut(device_handle, |dev_wrapper, dev| {
             let mut roster = StaticRoster::from_members(roster_pks);
             roster.insert(dev.persona_pk());
             match ChatGroupHandle::join_from_welcome(
@@ -1322,8 +1639,13 @@ pub unsafe extern "C" fn mesh_chat_group_join_from_welcome(
                 &roster,
             ) {
                 Ok(grp) => {
+                    let gid = grp.group_id().to_vec();
+                    let device_id = dev_wrapper.device_id;
+                    let handle_generation = register_group_handle(dev_wrapper, gid.clone());
                     let boxed = Box::new(GroupHandle {
                         owner_device_id: device_id,
+                        group_id: gid,
+                        handle_generation,
                         inner: Some(grp),
                         poisoned: false,
                     });
@@ -1372,11 +1694,16 @@ pub unsafe extern "C" fn mesh_chat_group_load(
             }
             Err(code) => return code,
         };
-        match with_device_ref(device_handle, |device_id, dev| {
+        match with_device_wrapper_mut(device_handle, |dev_wrapper, dev| {
             match ChatGroupHandle::load_from_storage(dev, group_id, is_one_to_one != 0) {
                 Ok(Some(grp)) => {
+                    let gid = grp.group_id().to_vec();
+                    let device_id = dev_wrapper.device_id;
+                    let handle_generation = register_group_handle(dev_wrapper, gid.clone());
                     let boxed = Box::new(GroupHandle {
                         owner_device_id: device_id,
+                        group_id: gid,
+                        handle_generation,
                         inner: Some(grp),
                         poisoned: false,
                     });
@@ -1549,9 +1876,8 @@ pub unsafe extern "C" fn mesh_chat_group_add_leaves(
             Err(code) => return code,
         };
 
-        let out = with_group_mut(handle, |owner_id, grp| {
-            with_device_ref(device_handle, |device_id, dev| {
-                verify_group_owner(owner_id, device_id)?;
+        let out = with_group_mut_checked(handle, device_handle, |grp| {
+            with_device_ref(device_handle, |_, dev| {
                 let mut roster = StaticRoster::from_members(roster_pks);
                 roster.insert(dev.persona_pk());
                 let (commit, welcome) = grp.add_leaves(dev, &kp_refs, &roster).map_err(|e| {
@@ -1605,9 +1931,8 @@ pub unsafe extern "C" fn mesh_chat_group_send_chat(
             Ok(p) => p,
             Err(code) => return code,
         };
-        let out = with_group_mut(handle, |owner_id, grp| {
-            with_device_ref(device_handle, |device_id, dev| {
-                verify_group_owner(owner_id, device_id)?;
+        let out = with_group_mut_checked(handle, device_handle, |grp| {
+            with_device_ref(device_handle, |_, dev| {
                 let (env, frame) = grp.send_chat(dev, &text, parents).map_err(|e| {
                     set_last_error(e.to_string());
                     map_handle_error(&e)
@@ -1676,9 +2001,8 @@ pub unsafe extern "C" fn mesh_chat_group_send_content(
                 Ok(p) => p,
                 Err(code) => return code,
             };
-            let out = with_group_mut(handle, |owner_id, grp| {
-                with_device_ref(device_handle, |device_id, dev| {
-                    verify_group_owner(owner_id, device_id)?;
+            let out = with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
                     let (env, frame) =
                         grp.send_chat_content(dev, &content, parents).map_err(|e| {
                             set_last_error(e.to_string());
@@ -1737,9 +2061,8 @@ pub unsafe extern "C" fn mesh_chat_group_receive_frame(
                     Ok(v) => v,
                     Err(code) => return code,
                 };
-            let out = with_group_mut(handle, |owner_id, grp| {
-                with_device_mut(device_handle, |device_id, dev| {
-                    verify_group_owner(owner_id, device_id)?;
+            let out = with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_mut(device_handle, |_, dev| {
                     let mut roster = StaticRoster::from_members(roster_pks);
                     roster.insert(dev.persona_pk());
                     let primary = grp.receive_frame(dev, frame, &roster).map_err(|e| {
@@ -1978,7 +2301,11 @@ pub unsafe extern "C" fn mesh_chat_backup_export(
             }
         };
 
-        let json_str = match read_utf8(archive_json_ptr, archive_json_len, MAX_JSON_BYTES) {
+        let json_str = match read_utf8(
+            archive_json_ptr,
+            archive_json_len,
+            MAX_BACKUP_EXPORT_JSON_BYTES,
+        ) {
             Ok(s) => Zeroizing::new(s),
             Err(code) => return code,
         };
@@ -2497,6 +2824,1142 @@ pub unsafe extern "C" fn mesh_chat_draft_clear(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Extended Group Governance, AppState, Search & Revocations
+// ---------------------------------------------------------------------------
+
+/// Rejoin an existing MLS group from a `Welcome` frame, replacing stale provider state.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `welcome_ptr`, `expected_group_id_ptr`, `roster_pks_ptr`, `out_handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_rejoin_from_welcome(
+    device_handle: *mut DeviceHandle,
+    welcome_ptr: *const u8,
+    welcome_len: usize,
+    expected_group_id_ptr: *const u8,
+    expected_group_id_len: usize,
+    is_one_to_one: u8,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    out_handle: *mut *mut GroupHandle,
+) -> i32 {
+    ffi_guard_device("mesh_chat_group_rejoin_from_welcome", device_handle, || {
+        if out_handle.is_null() {
+            set_last_error("null out_handle");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let welcome = match read_bytes(welcome_ptr, welcome_len, MAX_WELCOME_FRAME_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("welcome bytes cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let expected_group_id = if expected_group_id_len == 0 {
+            if !expected_group_id_ptr.is_null() {
+                set_last_error("expected_group_id cannot be empty when pointer is non-null");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            None
+        } else {
+            match read_bytes(
+                expected_group_id_ptr,
+                expected_group_id_len,
+                MAX_GROUP_ID_BYTES,
+            ) {
+                Ok(b) => Some(b),
+                Err(code) => return code,
+            }
+        };
+        let roster_pks = match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match with_device_wrapper_mut(device_handle, |dev_wrapper, dev| {
+            let mut roster = StaticRoster::from_members(roster_pks);
+            roster.insert(dev.persona_pk());
+            match ChatGroupHandle::rejoin_from_welcome(
+                dev,
+                welcome,
+                expected_group_id,
+                is_one_to_one != 0,
+                &roster,
+            ) {
+                Ok(grp) => {
+                    let gid = grp.group_id().to_vec();
+                    let device_id = dev_wrapper.device_id;
+                    let handle_generation = register_group_handle(dev_wrapper, gid.clone());
+                    let boxed = Box::new(GroupHandle {
+                        owner_device_id: device_id,
+                        group_id: gid,
+                        handle_generation,
+                        inner: Some(grp),
+                        poisoned: false,
+                    });
+                    // SAFETY: `out_handle` checked non-null above.
+                    unsafe {
+                        *out_handle = Box::into_raw(boxed);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    Err(map_handle_error(&e))
+                }
+            }
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Check whether `handle` has been archived (e.g., 1:1 departure).
+///
+/// # Safety
+///
+/// - `handle` must be a valid `GroupHandle`.
+/// - `out_archived` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_is_archived(
+    handle: *mut GroupHandle,
+    out_archived: *mut u8,
+) -> i32 {
+    ffi_guard_group("mesh_chat_group_is_archived", handle, || {
+        if out_archived.is_null() {
+            set_last_error("null out_archived");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        match with_group_ref(handle, |_, grp| {
+            // SAFETY: `out_archived` checked non-null above.
+            unsafe {
+                *out_archived = u8::from(grp.is_archived());
+            }
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Return the group's active MLS leaves as a JSON array of `ActiveLeafDto`.
+///
+/// # Safety
+///
+/// - `handle` must be a valid `GroupHandle`.
+/// - `out_json_buf` and `out_json_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_active_leaves_json(
+    handle: *mut GroupHandle,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_group(
+        "mesh_chat_group_active_leaves_json",
+        handle,
+        || match with_group_ref(handle, |_, grp| {
+            let leaves = grp.active_leaves().map_err(|e| {
+                set_last_error(e.to_string());
+                map_handle_error(&e)
+            })?;
+            let dtos: Vec<ActiveLeafDto> = leaves
+                .into_iter()
+                .map(|(idx, auth)| ActiveLeafDto {
+                    leaf_index: idx.u32(),
+                    persona_pk_hex: encode_hex(&auth.persona_pk),
+                    device_mls_pk_hex: encode_hex(&auth.device_mls_pk),
+                    device_nonce_hex: encode_hex(&auth.device_nonce),
+                    issued_seq: auth.issued_seq,
+                    signature_hex: encode_hex(&auth.signature),
+                })
+                .collect();
+            let json = serde_json::to_vec(&dtos).map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_INTERNAL
+            })?;
+            write_owned_bytes(json, out_json_buf, out_json_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        },
+    )
+}
+
+/// Issue a self-update Commit for PCS key rotation.
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning `DeviceHandle`.
+/// - `roster_pks_ptr`, `out_frame_buf`, and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_self_update_commit(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_self_update_commit",
+        handle,
+        device_handle,
+        || {
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            match with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
+                    let mut roster = StaticRoster::from_members(roster_pks);
+                    roster.insert(dev.persona_pk());
+                    let frame = grp.self_update_commit(dev, &roster).map_err(|e| {
+                        set_last_error(e.to_string());
+                        map_handle_error(&e)
+                    })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Commit any queued MLS proposals in `handle`.
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning `DeviceHandle`.
+/// - `roster_pks_ptr`, `out_frame_buf`, and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_commit_pending_proposals(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_commit_pending_proposals",
+        handle,
+        device_handle,
+        || {
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            match with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
+                    let mut roster = StaticRoster::from_members(roster_pks);
+                    roster.insert(dev.persona_pk());
+                    let frame = grp.commit_pending_proposals(dev, &roster).map_err(|e| {
+                        set_last_error(e.to_string());
+                        map_handle_error(&e)
+                    })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Produce a self-remove proposal / leave wire frame for `handle`.
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning `DeviceHandle`.
+/// - `out_frame_buf` and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_leave(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device("mesh_chat_group_leave", handle, device_handle, || {
+        match with_group_mut_checked(handle, device_handle, |grp| {
+            with_device_ref(device_handle, |_, dev| {
+                let frame = grp.leave_group(dev).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_handle_error(&e)
+                })?;
+                write_owned_bytes(frame, out_frame_buf, out_frame_len)
+            })
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Remove all leaves belonging to `target_persona_pk` (which must be absent from `roster_pks`).
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning `DeviceHandle`.
+/// - `target_persona_pk_ptr` (32 bytes), `roster_pks_ptr`, `out_frame_buf`, and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_remove_persona(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    target_persona_pk_ptr: *const u8,
+    target_persona_pk_len: usize,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_remove_persona",
+        handle,
+        device_handle,
+        || {
+            let target_pk = match read_fixed_32(
+                target_persona_pk_ptr,
+                target_persona_pk_len,
+                "target_persona_pk",
+            ) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            match with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
+                    let roster = StaticRoster::from_members(roster_pks);
+                    let frame = grp.remove_persona(dev, target_pk, &roster).map_err(|e| {
+                        set_last_error(e.to_string());
+                        map_handle_error(&e)
+                    })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Revoke a specific device leaf in `handle` using a signed `DeviceRevocation` JSON payload.
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning mutable `DeviceHandle`.
+/// - `rev_json_ptr`, `roster_pks_ptr`, `out_frame_buf`, and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_revoke_device(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    rev_json_ptr: *const u8,
+    rev_json_len: usize,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_revoke_device",
+        handle,
+        device_handle,
+        || {
+            let json_str = match read_utf8(rev_json_ptr, rev_json_len, MAX_ENVELOPE_BYTES) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let dto: DeviceRevocationDto = match serde_json::from_str(&json_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(format!("invalid DeviceRevocation JSON: {e}"));
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            let rev = match dto.to_domain() {
+                Ok(r) => r,
+                Err(e) => {
+                    set_last_error(e);
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            match with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_mut(device_handle, |_, dev| {
+                    let mut roster = StaticRoster::from_members(roster_pks);
+                    roster.insert(dev.persona_pk());
+                    let frame = grp.revoke_device(dev, &rev, &roster).map_err(|e| {
+                        set_last_error(e.to_string());
+                        map_handle_error(&e)
+                    })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Encrypt and persist a `Channel::AppState` message carrying a signed `AppArtifact`.
+///
+/// # Safety
+///
+/// - `handle` must be a valid mutable `GroupHandle`.
+/// - `device_handle` must be the owning `DeviceHandle`.
+/// - `artifact_json_ptr`, `parents_ptr`, and output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_send_app_state(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    artifact_json_ptr: *const u8,
+    artifact_json_len: usize,
+    parents_ptr: *const u8,
+    parents_count: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+    out_env_json_buf: *mut *mut u8,
+    out_env_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_send_app_state",
+        handle,
+        device_handle,
+        || {
+            let json_str =
+                match read_utf8(artifact_json_ptr, artifact_json_len, MAX_ENVELOPE_BYTES * 2) {
+                    Ok(s) => s,
+                    Err(code) => return code,
+                };
+            let dto: AppArtifactDto = match serde_json::from_str(&json_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(format!("invalid AppArtifact JSON: {e}"));
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            let artifact = match dto.to_domain() {
+                Ok(a) => a,
+                Err(e) => {
+                    set_last_error(e);
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            let parents = match read_key_list_32(parents_ptr, parents_count, MAX_CAUSAL_PARENTS) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            match with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
+                    if artifact.author_persona != dev.persona_pk() {
+                        set_last_error("AppArtifact author_persona does not match sending device");
+                        return Err(MESH_CHAT_ERR_AUTH);
+                    }
+                    let (env, frame) =
+                        grp.send_app_state(dev, &artifact, parents).map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_handle_error(&e)
+                        })?;
+                    let env_json =
+                        serde_json::to_vec(&EnvelopeDto::from_domain(&env)).map_err(|e| {
+                            set_last_error(e.to_string());
+                            MESH_CHAT_ERR_INTERNAL
+                        })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)?;
+                    write_owned_bytes(env_json, out_env_json_buf, out_env_json_len)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Return all delivered `AppArtifact`s for `handle` as a JSON array.
+///
+/// # Safety
+///
+/// - `handle` must be a valid `GroupHandle`.
+/// - `out_json_buf` and `out_json_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_app_artifacts_json(
+    handle: *mut GroupHandle,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_group(
+        "mesh_chat_group_app_artifacts_json",
+        handle,
+        || match with_group_ref(handle, |_, grp| {
+            let dtos: Vec<AppArtifactDto> = grp
+                .app_artifacts()
+                .iter()
+                .map(AppArtifactDto::from_domain)
+                .collect();
+            let json = serde_json::to_vec(&dtos).map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_INTERNAL
+            })?;
+            write_owned_bytes(json, out_json_buf, out_json_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        },
+    )
+}
+
+/// Search `handle`'s released chat archive for `query` (case-insensitive, honoring edits/deletes).
+///
+/// # Safety
+///
+/// - `handle` must be a valid `GroupHandle`.
+/// - `query_ptr`, `out_json_buf`, and `out_json_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_search_messages_json(
+    handle: *mut GroupHandle,
+    query_ptr: *const u8,
+    query_len: usize,
+    max_results: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_group("mesh_chat_group_search_messages_json", handle, || {
+        if max_results > MAX_SEARCH_RESULTS {
+            set_last_error(format!(
+                "max_results {max_results} exceeds MAX_SEARCH_RESULTS ({MAX_SEARCH_RESULTS})"
+            ));
+            return MESH_CHAT_ERR_TOO_LARGE;
+        }
+        let query = match read_utf8(query_ptr, query_len, MAX_ENVELOPE_BYTES) {
+            Ok(q) => q,
+            Err(code) => return code,
+        };
+        match with_group_ref(handle, |_, grp| {
+            let archive = grp.chat_archive();
+            let edits = build_edit_map(archive);
+            let matches = search_messages(archive, &query, max_results);
+            let dtos: Vec<SearchHitDto> = matches
+                .into_iter()
+                .map(|env| SearchHitDto {
+                    effective_text: extract_effective_text(env, &edits),
+                    envelope: EnvelopeDto::from_domain(env),
+                })
+                .collect();
+            let json = serde_json::to_vec(&dtos).map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_INTERNAL
+            })?;
+            write_owned_bytes(json, out_json_buf, out_json_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sign a `DeviceRevocation` using `persona_seed` and return its JSON representation.
+///
+/// # Safety
+///
+/// - `persona_seed_ptr` and `revoked_device_mls_pk_ptr` must be valid for 32 bytes.
+/// - `out_json_buf` and `out_json_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_revocation_sign(
+    persona_seed_ptr: *const u8,
+    persona_seed_len: usize,
+    revoked_device_mls_pk_ptr: *const u8,
+    revoked_device_mls_pk_len: usize,
+    revoked_seq: u64,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_device_revocation_sign", || {
+        let mut seed_bytes = match read_fixed_32(persona_seed_ptr, persona_seed_len, "persona_seed")
+        {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let revoked_pk = match read_fixed_32(
+            revoked_device_mls_pk_ptr,
+            revoked_device_mls_pk_len,
+            "revoked_device_mls_pk",
+        ) {
+            Ok(b) => b,
+            Err(code) => {
+                seed_bytes.zeroize();
+                return code;
+            }
+        };
+        let signing_key = SigningKey::from_bytes(&seed_bytes);
+        seed_bytes.zeroize();
+        let rev = match DeviceRevocation::sign(&signing_key, revoked_pk, revoked_seq) {
+            Ok(r) => r,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_AUTH;
+            }
+        };
+        let json = match serde_json::to_vec(&DeviceRevocationDto::from_domain(&rev)) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Record a verified `DeviceRevocation` in `device_handle`'s persistent registry.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid mutable `DeviceHandle`.
+/// - `rev_json_ptr` and `roster_pks_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_record_revocation(
+    device_handle: *mut DeviceHandle,
+    rev_json_ptr: *const u8,
+    rev_json_len: usize,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+) -> i32 {
+    ffi_guard_device("mesh_chat_device_record_revocation", device_handle, || {
+        let json_str = match read_utf8(rev_json_ptr, rev_json_len, MAX_ENVELOPE_BYTES) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let dto: DeviceRevocationDto = match serde_json::from_str(&json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid DeviceRevocation JSON: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let rev = match dto.to_domain() {
+            Ok(r) => r,
+            Err(e) => {
+                set_last_error(e);
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let roster_pks = match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match with_device_mut(device_handle, |_, dev| {
+            let mut roster = StaticRoster::from_members(roster_pks);
+            roster.insert(dev.persona_pk());
+            dev.record_revocation(&rev, &roster).map_err(|e| {
+                set_last_error(e.to_string());
+                map_handle_error(&e)
+            })
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sign a group-bound `AppArtifact` using `author_seed` and return its JSON representation.
+///
+/// # Safety
+///
+/// - `author_seed_ptr` must be valid for 32 bytes.
+/// - `group_id_ptr`, `namespace_ptr`, `payload_ptr`, `out_json_buf`, `out_json_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_app_artifact_sign(
+    author_seed_ptr: *const u8,
+    author_seed_len: usize,
+    group_id_ptr: *const u8,
+    group_id_len: usize,
+    namespace_ptr: *const u8,
+    namespace_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_app_artifact_sign", || {
+        let mut seed_bytes = match read_fixed_32(author_seed_ptr, author_seed_len, "author_seed") {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
+            Ok(b) if !b.is_empty() => b.to_vec(),
+            Ok(_) => {
+                seed_bytes.zeroize();
+                set_last_error("group_id cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => {
+                seed_bytes.zeroize();
+                return code;
+            }
+        };
+        let namespace = match read_utf8(namespace_ptr, namespace_len, MAX_MIME_BYTES) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                seed_bytes.zeroize();
+                set_last_error("namespace cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => {
+                seed_bytes.zeroize();
+                return code;
+            }
+        };
+        let payload = match read_bytes(payload_ptr, payload_len, MAX_ARTIFACT_PAYLOAD_BYTES) {
+            Ok(b) => b.to_vec(),
+            Err(code) => {
+                seed_bytes.zeroize();
+                return code;
+            }
+        };
+        let signing_key = SigningKey::from_bytes(&seed_bytes);
+        seed_bytes.zeroize();
+        let artifact = match AppArtifact::sign(&signing_key, group_id, namespace, payload) {
+            Ok(a) => a,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_PROTOCOL;
+            }
+        };
+        let json = match serde_json::to_vec(&AppArtifactDto::from_domain(&artifact)) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Insert or update a single `ContactProfile` in `device_handle`'s encrypted contact book.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `profile_json_ptr` must be valid for `profile_json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_contacts_upsert_json(
+    device_handle: *mut DeviceHandle,
+    profile_json_ptr: *const u8,
+    profile_json_len: usize,
+) -> i32 {
+    ffi_guard_device("mesh_chat_contacts_upsert_json", device_handle, || {
+        let json_str = match read_utf8(profile_json_ptr, profile_json_len, MAX_ENVELOPE_BYTES) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let dto: ContactProfileDto = match serde_json::from_str(&json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid ContactProfile JSON: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let profile = match dto.to_domain() {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(e);
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        match with_device_ref(device_handle, |_, dev| {
+            let mut book = ContactBook::load(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })?;
+            book.upsert(profile).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })?;
+            book.save(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Merge an imported `ContactProfile` without overwriting existing trust levels or notes.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `profile_json_ptr` must be valid for `profile_json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_contacts_merge_imported_json(
+    device_handle: *mut DeviceHandle,
+    profile_json_ptr: *const u8,
+    profile_json_len: usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_contacts_merge_imported_json",
+        device_handle,
+        || {
+            let json_str = match read_utf8(profile_json_ptr, profile_json_len, MAX_ENVELOPE_BYTES) {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let dto: ContactProfileDto = match serde_json::from_str(&json_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(format!("invalid ContactProfile JSON: {e}"));
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            let profile = match dto.to_domain() {
+                Ok(p) => p,
+                Err(e) => {
+                    set_last_error(e);
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            match with_device_ref(device_handle, |_, dev| {
+                let mut book = ContactBook::load(dev.storage()).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_qol_error(&e)
+                })?;
+                book.merge_imported(profile).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_qol_error(&e)
+                })?;
+                book.save(dev.storage()).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_qol_error(&e)
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Remove a contact by 32-byte `persona_pk` from `device_handle`'s encrypted contact book.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `persona_pk_ptr` (32 bytes) and `out_removed` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_contacts_remove(
+    device_handle: *mut DeviceHandle,
+    persona_pk_ptr: *const u8,
+    persona_pk_len: usize,
+    out_removed: *mut u8,
+) -> i32 {
+    ffi_guard_device("mesh_chat_contacts_remove", device_handle, || {
+        if out_removed.is_null() {
+            set_last_error("null out_removed");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let pk = match read_fixed_32(persona_pk_ptr, persona_pk_len, "persona_pk") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        match with_device_ref(device_handle, |_, dev| {
+            let mut book = ContactBook::load(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })?;
+            let removed = book.remove(&pk).is_some();
+            if removed {
+                book.save(dev.storage()).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_qol_error(&e)
+                })?;
+            }
+            // SAFETY: `out_removed` checked non-null above.
+            unsafe {
+                *out_removed = u8::from(removed);
+            }
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Update `trust_level` (`0`=UnverifiedTofu, `1`=VerifiedSafetyNumber, `2`=VerifiedInPersonQr) for a contact.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `persona_pk_ptr` (32 bytes) and `out_updated` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_contacts_set_trust_level(
+    device_handle: *mut DeviceHandle,
+    persona_pk_ptr: *const u8,
+    persona_pk_len: usize,
+    trust_level_u8: u8,
+    out_updated: *mut u8,
+) -> i32 {
+    ffi_guard_device("mesh_chat_contacts_set_trust_level", device_handle, || {
+        if out_updated.is_null() {
+            set_last_error("null out_updated");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let pk = match read_fixed_32(persona_pk_ptr, persona_pk_len, "persona_pk") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let level = match trust_level_u8 {
+            0 => TrustLevel::UnverifiedTofu,
+            1 => TrustLevel::VerifiedSafetyNumber,
+            2 => TrustLevel::VerifiedInPersonQr,
+            _ => {
+                set_last_error(format!("invalid trust_level code: {trust_level_u8}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        match with_device_ref(device_handle, |_, dev| {
+            let mut book = ContactBook::load(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })?;
+            let updated = book.set_trust_level(&pk, level);
+            if updated {
+                book.save(dev.storage()).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_qol_error(&e)
+                })?;
+            }
+            // SAFETY: `out_updated` checked non-null above.
+            unsafe {
+                *out_updated = u8::from(updated);
+            }
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Load encrypted `NotificationPrefs` from `device_handle` as JSON.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `out_json_buf` and `out_json_len` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_prefs_load_json(
+    device_handle: *mut DeviceHandle,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_prefs_load_json",
+        device_handle,
+        || match with_device_ref(device_handle, |_, dev| {
+            let prefs = NotificationPrefs::load(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })?;
+            let mut group_mutes = BTreeMap::new();
+            for (gid, setting) in &prefs.group_mutes {
+                group_mutes.insert(encode_hex(gid), (*setting).into());
+            }
+            let dto = NotificationPrefsDto {
+                global_mute: prefs.global_mute,
+                group_mutes,
+                send_read_receipts: prefs.send_read_receipts,
+                send_typing_indicators: prefs.send_typing_indicators,
+            };
+            let json = serde_json::to_vec(&dto).map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_INTERNAL
+            })?;
+            write_owned_bytes(json, out_json_buf, out_json_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        },
+    )
+}
+
+/// Persist `NotificationPrefs` JSON into `device_handle`'s encrypted storage.
+///
+/// # Safety
+///
+/// - `device_handle` must be a valid `DeviceHandle`.
+/// - `json_ptr` must be valid for `json_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_prefs_save_json(
+    device_handle: *mut DeviceHandle,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    ffi_guard_device("mesh_chat_prefs_save_json", device_handle, || {
+        let json_str = match read_utf8(json_ptr, json_len, MAX_JSON_BYTES) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let dto: NotificationPrefsDto = match serde_json::from_str(&json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid NotificationPrefs JSON: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let mut group_mutes = BTreeMap::new();
+        for (gid_hex, setting) in &dto.group_mutes {
+            let gid = match decode_hex(gid_hex) {
+                Ok(b) if !b.is_empty() && b.len() <= MAX_GROUP_ID_BYTES => b,
+                Ok(_) => {
+                    set_last_error("group_id in group_mutes must be 1..=64 bytes");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(e) => {
+                    set_last_error(e);
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+            };
+            group_mutes.insert(gid, (*setting).into());
+        }
+        let prefs = NotificationPrefs {
+            global_mute: dto.global_mute,
+            group_mutes,
+            send_read_receipts: dto.send_read_receipts,
+            send_typing_indicators: dto.send_typing_indicators,
+        };
+        match with_device_ref(device_handle, |_, dev| {
+            prefs.save(dev.storage()).map_err(|e| {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            })
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Encode a `PresenceControl` JSON payload into canonical CBOR (`<= 256` bytes).
+///
+/// # Safety
+///
+/// - `json_ptr`, `out_buf`, and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_presence_encode(
+    json_ptr: *const u8,
+    json_len: usize,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_presence_encode", || {
+        let json_str = match read_utf8(json_ptr, json_len, 4096) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let dto: PresenceControlDto = match serde_json::from_str(&json_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(format!("invalid PresenceControl JSON: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let presence = match dto.to_domain() {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(e);
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        match presence.to_bytes() {
+            Ok(bytes) => match write_owned_bytes(bytes, out_buf, out_len) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            },
+            Err(e) => {
+                set_last_error(e.to_string());
+                map_qol_error(&e)
+            }
+        }
+    })
+}
+
+/// Decode canonical CBOR (`<= 256` bytes) into a `PresenceControl` JSON payload.
+///
+/// # Safety
+///
+/// - `bytes_ptr`, `out_json_buf`, and `out_json_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_presence_decode(
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_presence_decode", || {
+        let bytes = match read_bytes(bytes_ptr, bytes_len, MAX_PRESENCE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("presence bytes cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let presence = match PresenceControl::from_bytes(bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return map_qol_error(&e);
+            }
+        };
+        let json = match serde_json::to_vec(&PresenceControlDto::from_domain(&presence)) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2527,6 +3990,8 @@ mod tests {
                 mesh_chat_device_open_or_create(
                     path_a.as_ptr(),
                     path_a.len(),
+                    std::ptr::null(),
+                    0,
                     master.as_ptr(),
                     32,
                     seed_a.as_ptr(),
@@ -2542,6 +4007,8 @@ mod tests {
                 mesh_chat_device_open_or_create(
                     path_b.as_ptr(),
                     path_b.len(),
+                    std::ptr::null(),
+                    0,
                     master.as_ptr(),
                     32,
                     seed_b.as_ptr(),
@@ -2592,6 +4059,28 @@ mod tests {
         assert_eq!(rc, MESH_CHAT_ERR_INVALID_ARG);
         assert!(read_last_err_string().contains("does not belong"));
 
+        let mut leave_frame: *mut u8 = std::ptr::null_mut();
+        let mut leave_len: usize = 0;
+        let rc_leave =
+            unsafe { mesh_chat_group_leave(grp_a, dev_b, &mut leave_frame, &mut leave_len) };
+        assert_eq!(rc_leave, MESH_CHAT_ERR_INVALID_ARG);
+        assert!(read_last_err_string().contains("does not belong"));
+
+        let mut upd_frame: *mut u8 = std::ptr::null_mut();
+        let mut upd_len: usize = 0;
+        let rc_upd = unsafe {
+            mesh_chat_group_self_update_commit(
+                grp_a,
+                dev_b,
+                std::ptr::null(),
+                0,
+                &mut upd_frame,
+                &mut upd_len,
+            )
+        };
+        assert_eq!(rc_upd, MESH_CHAT_ERR_INVALID_ARG);
+        assert!(read_last_err_string().contains("does not belong"));
+
         // Neither vault has any archived chat messages
         let mut arch_buf: *mut u8 = std::ptr::null_mut();
         let mut arch_len: usize = 0;
@@ -2617,6 +4106,8 @@ mod tests {
                 std::ptr::null(),
                 0,
                 std::ptr::null(),
+                0,
+                std::ptr::null(),
                 16,
                 std::ptr::null(),
                 32,
@@ -2629,6 +4120,8 @@ mod tests {
 
         let mut poisoned = DeviceHandle {
             device_id: 999,
+            next_group_gen: 0,
+            active_group_generations: HashMap::new(),
             inner: None,
             poisoned: true,
         };
@@ -2644,5 +4137,102 @@ mod tests {
         set_last_error("before\0after");
         let msg = read_last_err_string();
         assert_eq!(msg, "before after");
+    }
+
+    #[test]
+    fn stale_group_handle_after_reopen_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dev.redb").to_string_lossy().into_owned();
+        let master = [9u8; 32];
+        let seed = [3u8; 32];
+        let mut dev: *mut DeviceHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                mesh_chat_device_open_or_create(
+                    path.as_ptr(),
+                    path.len(),
+                    std::ptr::null(),
+                    0,
+                    master.as_ptr(),
+                    32,
+                    seed.as_ptr(),
+                    32,
+                    0,
+                    &mut dev,
+                )
+            },
+            MESH_CHAT_OK
+        );
+
+        let gid = b"room-stale";
+        let mut grp1: *mut GroupHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                mesh_chat_group_create(
+                    dev,
+                    gid.as_ptr(),
+                    gid.len(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &mut grp1,
+                )
+            },
+            MESH_CHAT_OK
+        );
+
+        let mut grp2: *mut GroupHandle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { mesh_chat_group_load(dev, gid.as_ptr(), gid.len(), 0, &mut grp2) },
+            MESH_CHAT_OK
+        );
+
+        let text = b"stale";
+        let mut out_frame: *mut u8 = std::ptr::null_mut();
+        let mut out_frame_len: usize = 0;
+        let mut out_env: *mut u8 = std::ptr::null_mut();
+        let mut out_env_len: usize = 0;
+        let rc = unsafe {
+            mesh_chat_group_send_chat(
+                grp1,
+                dev,
+                text.as_ptr(),
+                text.len(),
+                std::ptr::null(),
+                0,
+                &mut out_frame,
+                &mut out_frame_len,
+                &mut out_env,
+                &mut out_env_len,
+            )
+        };
+        assert_eq!(rc, MESH_CHAT_ERR_INVALID_ARG);
+        assert!(read_last_err_string().contains("stale group handle"));
+
+        // Newer handle still works
+        assert_eq!(
+            unsafe {
+                mesh_chat_group_send_chat(
+                    grp2,
+                    dev,
+                    text.as_ptr(),
+                    text.len(),
+                    std::ptr::null(),
+                    0,
+                    &mut out_frame,
+                    &mut out_frame_len,
+                    &mut out_env,
+                    &mut out_env_len,
+                )
+            },
+            MESH_CHAT_OK
+        );
+        unsafe {
+            mesh_chat_buffer_free(out_frame, out_frame_len);
+            mesh_chat_buffer_free(out_env, out_env_len);
+            mesh_chat_group_free(grp1);
+            mesh_chat_group_free(grp2);
+            mesh_chat_device_free(dev);
+        }
     }
 }

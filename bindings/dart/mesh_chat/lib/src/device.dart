@@ -41,13 +41,18 @@ class ChatDevice implements ffi.Finalizable {
 
   /// Open or create an encrypted `redb` device vault at [dbPath].
   ///
-  /// Both [masterKey] and [personaSeed] must be exactly 32 bytes.
+  /// Both [masterKey] and [personaSeed] must be exactly 32 bytes. Callers
+  /// should zeroize their [masterKey] and [personaSeed] `Uint8List` buffers
+  /// once this call returns.
+  ///
+  /// When [anchorPath] is provided, a file-backed monotonic commit-sequence
+  /// anchor is used to detect vault rollback (restoring an older `.redb` file).
   ///
   /// Note: In `mesh-chat` `0.1.0`, `ChatDevice::open_or_create` requires
-  /// [personaSeed] to verify or initialize the device authorization, and the
-  /// Dart binding currently passes `None` for the rollback `AnchorProvider`.
+  /// [personaSeed] to verify or initialize the device authorization.
   factory ChatDevice.openOrCreate({
     required String dbPath,
+    String? anchorPath,
     required Uint8List masterKey,
     required Uint8List personaSeed,
     int issuedSeq = 0,
@@ -58,6 +63,16 @@ class ChatDevice implements ffi.Finalizable {
     }
     if (pathBytes.length > maxPathBytes) {
       throw const TooLargeException('dbPath exceeds 4096 UTF-8 bytes');
+    }
+    Uint8List? anchorBytes;
+    if (anchorPath != null) {
+      anchorBytes = Uint8List.fromList(utf8.encode(anchorPath));
+      if (anchorBytes.isEmpty) {
+        throw const InvalidArgumentsException('anchorPath cannot be empty');
+      }
+      if (anchorBytes.length > maxPathBytes) {
+        throw const TooLargeException('anchorPath exceeds 4096 UTF-8 bytes');
+      }
     }
     if (masterKey.length != 32) {
       throw const InvalidArgumentsException(
@@ -72,6 +87,9 @@ class ChatDevice implements ffi.Finalizable {
 
     return using((Arena arena) {
       final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+      final anchorPtr = anchorBytes == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, anchorBytes);
 
       final masterPtr = arena<ffi.Uint8>(32);
       masterPtr.asTypedList(32).setAll(0, masterKey);
@@ -84,6 +102,8 @@ class ChatDevice implements ffi.Finalizable {
         final res = mesh_chat_device_open_or_create(
           pathPtr,
           pathBytes.length,
+          anchorPtr,
+          anchorBytes?.length ?? 0,
           masterPtr,
           32,
           seedPtr,
@@ -269,6 +289,142 @@ class ChatDevice implements ffi.Finalizable {
       final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
       final res = mesh_chat_draft_clear(handle, gidPtr, groupId.length);
       MeshChatBindings.checkResult(res, 'Failed to clear draft');
+    });
+  }
+
+  /// Record a verified [DeviceRevocation] in this device's persistent registry.
+  ///
+  /// [rosterPersonaPks] represents the application's certified authorization
+  /// decision; this device's persona key is automatically included.
+  void recordRevocation({
+    required DeviceRevocation revocation,
+    required List<Uint8List> rosterPersonaPks,
+  }) {
+    final handle = _activeHandle;
+    final revBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(revocation.toJson())),
+    );
+    using((Arena arena) {
+      final revPtr = MeshChatBindings.copyBytesToArena(arena, revBytes);
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final res = mesh_chat_device_record_revocation(
+        handle,
+        revPtr,
+        revBytes.length,
+        rosterPtr,
+        rosterPersonaPks.length,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to record revocation');
+    });
+  }
+
+  /// Insert or update a single [ContactProfile] in the encrypted contact book.
+  void upsertContact(ContactProfile profile) {
+    final handle = _activeHandle;
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(profile.toJson())),
+    );
+    using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final res = mesh_chat_contacts_upsert_json(handle, ptr, jsonBytes.length);
+      MeshChatBindings.checkResult(res, 'Failed to upsert contact');
+    });
+  }
+
+  /// Merge an imported [ContactProfile] without overwriting existing trust levels or notes.
+  void mergeImportedContact(ContactProfile profile) {
+    final handle = _activeHandle;
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(profile.toJson())),
+    );
+    using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final res = mesh_chat_contacts_merge_imported_json(
+        handle,
+        ptr,
+        jsonBytes.length,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to merge imported contact');
+    });
+  }
+
+  /// Remove a contact by 32-byte [personaPk], returning `true` if one existed.
+  bool removeContact(Uint8List personaPk) {
+    final handle = _activeHandle;
+    if (personaPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaPk must be exactly 32 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final pkPtr = MeshChatBindings.copyBytesToArena(arena, personaPk);
+      final outRemoved = arena<ffi.Uint8>();
+      final res = mesh_chat_contacts_remove(handle, pkPtr, 32, outRemoved);
+      MeshChatBindings.checkResult(res, 'Failed to remove contact');
+      return outRemoved.value != 0;
+    });
+  }
+
+  /// Update [trustLevel] for the contact identified by [personaPk].
+  bool setContactTrustLevel(Uint8List personaPk, TrustLevel trustLevel) {
+    final handle = _activeHandle;
+    if (personaPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaPk must be exactly 32 bytes',
+      );
+    }
+    final code = switch (trustLevel) {
+      TrustLevel.unverifiedTofu => 0,
+      TrustLevel.verifiedSafetyNumber => 1,
+      TrustLevel.verifiedInPersonQr => 2,
+    };
+    return using((Arena arena) {
+      final pkPtr = MeshChatBindings.copyBytesToArena(arena, personaPk);
+      final outUpdated = arena<ffi.Uint8>();
+      final res = mesh_chat_contacts_set_trust_level(
+        handle,
+        pkPtr,
+        32,
+        code,
+        outUpdated,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to set contact trust level');
+      return outUpdated.value != 0;
+    });
+  }
+
+  /// Load encrypted [NotificationPrefs] (returning defaults if absent).
+  NotificationPrefs loadNotificationPrefs() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_prefs_load_json(handle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to load notification prefs');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return NotificationPrefs.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
+    });
+  }
+
+  /// Persist [prefs] atomically in encrypted storage.
+  void saveNotificationPrefs(NotificationPrefs prefs) {
+    final handle = _activeHandle;
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(prefs.toJson())),
+    );
+    using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final res = mesh_chat_prefs_save_json(handle, ptr, jsonBytes.length);
+      MeshChatBindings.checkResult(res, 'Failed to save notification prefs');
     });
   }
 }

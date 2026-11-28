@@ -394,12 +394,14 @@ void main() {
       expect(
         () => grp.receiveFrame(
           frame: Uint8List(ChatGroupHandle.maxWireFrameBytes + 1),
+          rosterPersonaPks: const [],
         ),
         throwsA(isA<TooLargeException>()),
       );
       expect(
         () => grp.addLeaves(
           keyPackages: [Uint8List(ChatGroupHandle.maxKeyPackageBytes + 1)],
+          rosterPersonaPks: const [],
         ),
         throwsA(isA<TooLargeException>()),
       );
@@ -435,4 +437,373 @@ void main() {
       grp.dispose();
     },
   );
+
+  test(
+    'Group governance: activeLeaves, selfUpdateCommit, AppState, searchMessages, leave, removePersona, revokeDevice, rejoin',
+    () {
+      final aliceSeed = _fillKey(21);
+      final bobSeed = _fillKey(22);
+      final carolSeed = _fillKey(23);
+
+      final alice = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/gov_alice.redb',
+        masterKey: _fillKey(31),
+        personaSeed: aliceSeed,
+      );
+      final bob = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/gov_bob.redb',
+        masterKey: _fillKey(32),
+        personaSeed: bobSeed,
+      );
+      final carol = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/gov_carol.redb',
+        masterKey: _fillKey(33),
+        personaSeed: carolSeed,
+      );
+
+      final roster = [alice.personaPk, bob.personaPk, carol.personaPk];
+      final gid = Uint8List.fromList(utf8.encode('gov-room'));
+      final aliceGroup = ChatGroupHandle.create(
+        device: alice,
+        groupId: gid,
+        rosterPersonaPks: roster,
+      );
+      final added = aliceGroup.addLeaves(
+        keyPackages: [bob.createKeyPackage(), carol.createKeyPackage()],
+        rosterPersonaPks: roster,
+      );
+      final bobGroup = ChatGroupHandle.joinFromWelcome(
+        device: bob,
+        welcomeFrame: added.welcomeFrame,
+        expectedGroupId: gid,
+        rosterPersonaPks: roster,
+      );
+      final carolGroup = ChatGroupHandle.joinFromWelcome(
+        device: carol,
+        welcomeFrame: added.welcomeFrame,
+        expectedGroupId: gid,
+        rosterPersonaPks: roster,
+      );
+
+      expect(aliceGroup.isArchived, isFalse);
+      expect(aliceGroup.activeLeaves().length, 3);
+
+      // Self-update commit for PCS rotation
+      final updateFrame = bobGroup.selfUpdateCommit(rosterPersonaPks: roster);
+      aliceGroup.receiveFrame(frame: updateFrame, rosterPersonaPks: roster);
+      carolGroup.receiveFrame(frame: updateFrame, rosterPersonaPks: roster);
+      expect(aliceGroup.epoch, 2);
+
+      // Signed AppArtifact delivery
+      final artifact = AppArtifactSigner.sign(
+        authorSeed: aliceSeed,
+        groupId: gid,
+        namespace: 'app.board/v1',
+        payload: Uint8List.fromList(utf8.encode('{"tile":42}')),
+      );
+      final appMsg = aliceGroup.sendAppState(artifact: artifact);
+      final appEv = bobGroup.receiveFrame(
+        frame: appMsg.wireFrame,
+        rosterPersonaPks: roster,
+      );
+      expect(appEv.first, isA<AppStateReceivedEvent>());
+      expect(bobGroup.appArtifacts().length, 1);
+      expect(bobGroup.appArtifacts().first.namespace, 'app.board/v1');
+
+      // Search messages (case-insensitive, honoring edits and returning effectiveText)
+      final m1 = aliceGroup.sendChat(text: 'Alpha Beta Gamma');
+      bobGroup.receiveFrame(frame: m1.wireFrame, rosterPersonaPks: roster);
+      final m2 = aliceGroup.sendContent(
+        content: EditContent(
+          targetMsgId: m1.envelope.msgId,
+          newBody: 'Delta Epsilon',
+        ),
+        parents: [m1.envelope.msgId],
+      );
+      bobGroup.receiveFrame(frame: m2.wireFrame, rosterPersonaPks: roster);
+      final hits = bobGroup.searchMessages(query: 'delta');
+      expect(hits.length, 1);
+      expect(hits.first.envelope.msgId, m1.envelope.msgId);
+      expect(hits.first.effectiveText, 'Delta Epsilon');
+      expect(bobGroup.searchMessages(query: 'alpha'), isEmpty);
+      expect(bobGroup.searchMessages(query: 'delta', maxResults: 0), isEmpty);
+      expect(
+        () => bobGroup.searchMessages(
+          query: 'delta',
+          maxResults: ChatGroupHandle.maxSearchResults + 1,
+        ),
+        throwsA(isA<TooLargeException>()),
+      );
+
+      // Carol leaves -> Alice and Bob receive leave proposal, Alice commits it
+      final leaveFrame = carolGroup.leaveGroup();
+      aliceGroup.receiveFrame(frame: leaveFrame, rosterPersonaPks: roster);
+      bobGroup.receiveFrame(frame: leaveFrame, rosterPersonaPks: roster);
+      final commitLeave = aliceGroup.commitPendingProposals(
+        rosterPersonaPks: roster,
+      );
+      bobGroup.receiveFrame(frame: commitLeave, rosterPersonaPks: roster);
+      expect(aliceGroup.activeLeaves().length, 2);
+
+      // Alice revokes Bob's device and records revocation on device
+      final rev = DeviceRevocationSigner.sign(
+        personaSeed: bobSeed,
+        revokedDeviceMlsPk: bob.deviceMlsPk,
+        revokedSeq: 1,
+      );
+      alice.recordRevocation(revocation: rev, rosterPersonaPks: roster);
+      final revFrame = aliceGroup.revokeDevice(
+        revocation: rev,
+        rosterPersonaPks: roster,
+      );
+      expect(revFrame, isNotEmpty);
+      expect(aliceGroup.activeLeaves().length, 1);
+      final bobRevEvents = bobGroup.receiveFrame(
+        frame: revFrame,
+        rosterPersonaPks: roster,
+      );
+      expect(bobRevEvents.first, isA<CommitMergedEvent>());
+      expect((bobRevEvents.first as CommitMergedEvent).selfRemoved, isTrue);
+
+      // Re-add Carol and rejoinFromWelcome; older carolGroup handle must be invalidated
+      final reAdded = aliceGroup.addLeaves(
+        keyPackages: [carol.createKeyPackage()],
+        rosterPersonaPks: [alice.personaPk, carol.personaPk],
+      );
+      final carolRejoined = ChatGroupHandle.rejoinFromWelcome(
+        device: carol,
+        welcomeFrame: reAdded.welcomeFrame,
+        expectedGroupId: gid,
+        rosterPersonaPks: [alice.personaPk, carol.personaPk],
+      );
+      expect(carolRejoined.groupId, gid);
+      expect(
+        () => carolGroup.sendChat(text: 'stale handle'),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+
+      // Remove persona
+      final rmFrame = aliceGroup.removePersona(
+        targetPersonaPk: carol.personaPk,
+        rosterPersonaPks: [alice.personaPk],
+      );
+      expect(rmFrame, isNotEmpty);
+      expect(aliceGroup.activeLeaves().length, 1);
+
+      carolRejoined.dispose();
+      carolGroup.dispose();
+      bobGroup.dispose();
+      aliceGroup.dispose();
+      carol.dispose();
+      bob.dispose();
+      alice.dispose();
+    },
+  );
+
+  test('Incremental contacts, NotificationPrefs, and PresenceCodec', () {
+    final dev = ChatDevice.openOrCreate(
+      dbPath: '${tempDir.path}/qol2.redb',
+      masterKey: _fillKey(41),
+      personaSeed: _fillKey(42),
+    );
+
+    final pk = _fillKey(88);
+    dev.upsertContact(
+      ContactProfile(
+        personaPk: pk,
+        displayName: 'Dave',
+        notes: 'Original note',
+        trustLevel: TrustLevel.verifiedSafetyNumber,
+      ),
+    );
+    dev.mergeImportedContact(
+      ContactProfile(
+        personaPk: pk,
+        displayName: 'Dave Imported',
+        notes: 'Imported note',
+        trustLevel: TrustLevel.unverifiedTofu,
+      ),
+    );
+    var contacts = dev.loadContacts();
+    expect(contacts.length, 1);
+    expect(contacts.first.displayName, 'Dave Imported');
+    expect(contacts.first.trustLevel, TrustLevel.verifiedSafetyNumber);
+
+    expect(dev.setContactTrustLevel(pk, TrustLevel.verifiedInPersonQr), isTrue);
+    contacts = dev.loadContacts();
+    expect(contacts.first.trustLevel, TrustLevel.verifiedInPersonQr);
+
+    expect(dev.removeContact(pk), isTrue);
+    expect(dev.removeContact(pk), isFalse);
+    expect(dev.loadContacts(), isEmpty);
+
+    final gid = Uint8List.fromList(utf8.encode('prefs-room'));
+    final prefs = NotificationPrefs(
+      globalMute: false,
+      groupMutes: {bytesToHex(gid): MuteSetting.mentionsOnly},
+      sendReadReceipts: true,
+      sendTypingIndicators: false,
+    );
+    dev.saveNotificationPrefs(prefs);
+    final loadedPrefs = dev.loadNotificationPrefs();
+    expect(loadedPrefs.muteSetting(gid), MuteSetting.mentionsOnly);
+    expect(loadedPrefs.isGroupMuted(gid), isFalse);
+
+    const typing = TypingPresence(active: true);
+    final receipt = ReadReceiptPresence(upToMsgId: _fillKey(99));
+    expect(typing.shouldSend(loadedPrefs), isFalse);
+    expect(receipt.shouldSend(loadedPrefs), isTrue);
+
+    final encoded = PresenceCodec.encode(receipt);
+    final decoded = PresenceCodec.decode(encoded);
+    expect(decoded, isA<ReadReceiptPresence>());
+    expect((decoded as ReadReceiptPresence).upToMsgId, receipt.upToMsgId);
+
+    expect(
+      () => PresenceCodec.decode(Uint8List(PresenceCodec.maxPresenceBytes + 1)),
+      throwsA(isA<TooLargeException>()),
+    );
+
+    dev.dispose();
+  });
+
+  test(
+    'Tampered AppArtifact signature, tampered .meshbak, and >16 MiB JSON backup round-trip',
+    () {
+      final seed = _fillKey(51);
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/tamper.redb',
+        masterKey: _fillKey(52),
+        personaSeed: seed,
+      );
+      final gid = Uint8List.fromList(utf8.encode('tamper-room'));
+      final grp = ChatGroupHandle.create(
+        device: dev,
+        groupId: gid,
+        rosterPersonaPks: [dev.personaPk],
+      );
+
+      final validArtifact = AppArtifactSigner.sign(
+        authorSeed: seed,
+        groupId: gid,
+        namespace: 'app/v1',
+        payload: Uint8List.fromList([1, 2, 3]),
+      );
+      final badSig = Uint8List.fromList(validArtifact.signature)..[0] ^= 0xFF;
+      final tamperedArtifact = AppArtifactRecord(
+        groupId: validArtifact.groupId,
+        namespace: validArtifact.namespace,
+        authorPersona: validArtifact.authorPersona,
+        payload: validArtifact.payload,
+        signature: badSig,
+      );
+      expect(
+        () => grp.sendAppState(artifact: tamperedArtifact),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      // Wrong author persona rejected at boundary
+      final spoofedArtifact = AppArtifactRecord(
+        groupId: validArtifact.groupId,
+        namespace: validArtifact.namespace,
+        authorPersona: _fillKey(77),
+        payload: validArtifact.payload,
+        signature: validArtifact.signature,
+      );
+      expect(
+        () => grp.sendAppState(artifact: spoofedArtifact),
+        throwsA(isA<AuthException>()),
+      );
+
+      // >16 MiB JSON backup round-trip (uses 65 MiB export bridge limit)
+      final bigNotes = 'x' * 4000;
+      final bigContacts = List.generate(
+        4050,
+        (i) => ContactProfile(
+          personaPk: _fillKey((i % 250) + 1)
+            ..[0] = i & 0xFF
+            ..[1] = (i >> 8) & 0xFF,
+          displayName: 'Contact $i',
+          notes: bigNotes,
+        ),
+      );
+      final bigArchive = BackupArchive(
+        exportedAt: 1732800001,
+        contacts: bigContacts,
+      );
+      final jsonLen = utf8.encode(jsonEncode(bigArchive.toJson())).length;
+      expect(jsonLen, greaterThan(16 * 1024 * 1024));
+
+      final key = RecoveryKey.generate();
+      final blob = key.exportBackup(bigArchive);
+      final restored = key.restoreBackup(blob);
+      expect(restored.contacts.length, 4050);
+
+      final tamperedBlob = Uint8List.fromList(blob)..[blob.length - 1] ^= 0xFF;
+      expect(
+        () => key.restoreBackup(tamperedBlob),
+        throwsA(isA<QolException>()),
+      );
+      key.zeroize();
+
+      grp.dispose();
+      dev.dispose();
+    },
+  );
+
+  test('File-backed anchorPath detects vault rollback', () {
+    final dbPath = '${tempDir.path}/anchored.redb';
+    final staleCopyPath = '${tempDir.path}/anchored_stale.redb';
+    final anchorPath = '${tempDir.path}/anchored.anchor';
+    final master = _fillKey(61);
+    final seed = _fillKey(62);
+
+    final dev1 = ChatDevice.openOrCreate(
+      dbPath: dbPath,
+      anchorPath: anchorPath,
+      masterKey: master,
+      personaSeed: seed,
+    );
+    final gid = Uint8List.fromList(utf8.encode('anchor-room'));
+    final grp1 = ChatGroupHandle.create(
+      device: dev1,
+      groupId: gid,
+      rosterPersonaPks: [dev1.personaPk],
+    );
+    grp1.dispose();
+    dev1.dispose();
+
+    // Save an older valid snapshot of the vault
+    File(dbPath).copySync(staleCopyPath);
+
+    // Advance the vault + monotonic anchor
+    final dev2 = ChatDevice.openOrCreate(
+      dbPath: dbPath,
+      anchorPath: anchorPath,
+      masterKey: master,
+      personaSeed: seed,
+    );
+    final grp2 = ChatGroupHandle.load(device: dev2, groupId: gid);
+    grp2.sendChat(text: 'advancing commit_seq');
+    grp2.dispose();
+    dev2.dispose();
+
+    // Restore the older vault snapshot and reopen against the advanced anchor
+    File(staleCopyPath).copySync(dbPath);
+    expect(
+      () => ChatDevice.openOrCreate(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: master,
+        personaSeed: seed,
+      ),
+      throwsA(
+        isA<MeshChatException>().having(
+          (e) => e.message,
+          'message',
+          contains('rollback detected'),
+        ),
+      ),
+    );
+  });
 }

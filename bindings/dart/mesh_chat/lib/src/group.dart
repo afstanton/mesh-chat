@@ -23,6 +23,15 @@ class ChatGroupHandle implements ffi.Finalizable {
   /// Maximum serialized byte length of an envelope payload (64 KiB).
   static const int maxEnvelopeBytes = 64 * 1024;
 
+  /// Maximum byte length of an `AppArtifact` payload (32 KiB).
+  static const int maxArtifactPayloadBytes = 32 * 1024;
+
+  /// Maximum byte length of a namespace or MIME label (128 bytes).
+  static const int maxMimeBytes = 128;
+
+  /// Maximum number of search hits returned by [searchMessages].
+  static const int maxSearchResults = 10000;
+
   static final ffi.NativeFinalizer _finalizer = ffi.NativeFinalizer(
     MeshChatBindings.groupFreePtr,
   );
@@ -156,6 +165,61 @@ class ChatGroupHandle implements ffi.Finalizable {
     });
   }
 
+  /// Rejoin an existing MLS group from a [welcomeFrame], replacing stale local
+  /// group state for the same group ID (e.g. after `re-add` fork recovery).
+  factory ChatGroupHandle.rejoinFromWelcome({
+    required ChatDevice device,
+    required Uint8List welcomeFrame,
+    Uint8List? expectedGroupId,
+    bool isOneToOne = false,
+    List<Uint8List> rosterPersonaPks = const [],
+  }) {
+    final devHandle = device._activeHandle;
+    if (welcomeFrame.isEmpty) {
+      throw const InvalidArgumentsException('welcomeFrame cannot be empty');
+    }
+    if (welcomeFrame.length > maxWelcomeFrameBytes) {
+      throw const TooLargeException(
+        'welcomeFrame exceeds maxWelcomeFrameBytes (2 MiB)',
+      );
+    }
+    if (expectedGroupId != null) {
+      _validateGroupId(expectedGroupId, name: 'expectedGroupId');
+    }
+    _validateRoster(rosterPersonaPks);
+    return using((Arena arena) {
+      final welcomePtr = MeshChatBindings.copyBytesToArena(arena, welcomeFrame);
+      final expectedPtr = expectedGroupId == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, expectedGroupId);
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      final res = mesh_chat_group_rejoin_from_welcome(
+        devHandle,
+        welcomePtr,
+        welcomeFrame.length,
+        expectedPtr,
+        expectedGroupId?.length ?? 0,
+        isOneToOne ? 1 : 0,
+        rosterPtr,
+        rosterPersonaPks.length,
+        outHandle,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to rejoin group from welcome');
+      final handle = outHandle.value;
+      if (handle == ffi.nullptr) {
+        throw const GenericMeshChatException(
+          'Native returned null group handle',
+        );
+      }
+      return ChatGroupHandle._(device, handle);
+    });
+  }
+
   /// Reload a persisted [ChatGroupHandle] for [groupId] from [device] storage.
   factory ChatGroupHandle.load({
     required ChatDevice device,
@@ -232,7 +296,7 @@ class ChatGroupHandle implements ffi.Finalizable {
   /// decision for which personas may join.
   AddLeavesResult addLeaves({
     required List<Uint8List> keyPackages,
-    List<Uint8List> rosterPersonaPks = const [],
+    required List<Uint8List> rosterPersonaPks,
   }) {
     final handle = _activeHandle;
     final devHandle = _device._activeHandle;
@@ -416,7 +480,7 @@ class ChatGroupHandle implements ffi.Finalizable {
   /// decision for validating commits against the group roster.
   List<ChatEvent> receiveFrame({
     required Uint8List frame,
-    List<Uint8List> rosterPersonaPks = const [],
+    required List<Uint8List> rosterPersonaPks,
   }) {
     final handle = _activeHandle;
     final devHandle = _device._activeHandle;
@@ -474,6 +538,300 @@ class ChatGroupHandle implements ffi.Finalizable {
       final list = (jsonDecode(jsonStr) as List<Object?>)
           .cast<Map<String, Object?>>();
       return list.map(ChatEnvelope.fromJson).toList(growable: false);
+    });
+  }
+
+  /// Whether this group has been archived (e.g. after 1:1 departure).
+  bool get isArchived {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outArchived = arena<ffi.Uint8>();
+      final res = mesh_chat_group_is_archived(handle, outArchived);
+      MeshChatBindings.checkResult(res, 'Failed to read isArchived');
+      return outArchived.value != 0;
+    });
+  }
+
+  /// List all active MLS leaves and their verified device authorizations.
+  List<ActiveLeaf> activeLeaves() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_active_leaves_json(handle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to list active leaves');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list.map(ActiveLeaf.fromJson).toList(growable: false);
+    });
+  }
+
+  /// Issue a self-update Commit for PCS key rotation.
+  Uint8List selfUpdateCommit({required List<Uint8List> rosterPersonaPks}) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    _validateRoster(rosterPersonaPks);
+    return using((Arena arena) {
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_self_update_commit(
+        handle,
+        devHandle,
+        rosterPtr,
+        rosterPersonaPks.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to create self-update commit');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Commit any queued MLS proposals in this group.
+  Uint8List commitPendingProposals({
+    required List<Uint8List> rosterPersonaPks,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    _validateRoster(rosterPersonaPks);
+    return using((Arena arena) {
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_commit_pending_proposals(
+        handle,
+        devHandle,
+        rosterPtr,
+        rosterPersonaPks.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to commit pending proposals');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Produce a self-remove proposal / leave wire frame for this group.
+  Uint8List leaveGroup() {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_leave(handle, devHandle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to leave group');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Remove all leaves belonging to [targetPersonaPk] (must be absent from [rosterPersonaPks]).
+  Uint8List removePersona({
+    required Uint8List targetPersonaPk,
+    required List<Uint8List> rosterPersonaPks,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (targetPersonaPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'targetPersonaPk must be exactly 32 bytes',
+      );
+    }
+    _validateRoster(rosterPersonaPks);
+    return using((Arena arena) {
+      final targetPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        targetPersonaPk,
+      );
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_remove_persona(
+        handle,
+        devHandle,
+        targetPtr,
+        32,
+        rosterPtr,
+        rosterPersonaPks.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to remove persona');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Revoke a specific device leaf using a signed [revocation].
+  Uint8List revokeDevice({
+    required DeviceRevocation revocation,
+    required List<Uint8List> rosterPersonaPks,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    _validateRoster(rosterPersonaPks);
+    final revBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(revocation.toJson())),
+    );
+    return using((Arena arena) {
+      final revPtr = MeshChatBindings.copyBytesToArena(arena, revBytes);
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_revoke_device(
+        handle,
+        devHandle,
+        revPtr,
+        revBytes.length,
+        rosterPtr,
+        rosterPersonaPks.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to revoke device');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Encrypt and persist a `Channel::AppState` message carrying a signed [artifact].
+  SendMessageResult sendAppState({
+    required AppArtifactRecord artifact,
+    List<Uint8List> parents = const [],
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (parents.length > maxCausalParents) {
+      throw const TooLargeException(
+        'parents count exceeds maxCausalParents (16)',
+      );
+    }
+    if (artifact.payload.length > maxArtifactPayloadBytes) {
+      throw const TooLargeException(
+        'artifact payload exceeds maxArtifactPayloadBytes (32 KiB)',
+      );
+    }
+    final nsBytes = utf8.encode(artifact.namespace);
+    if (nsBytes.isEmpty || nsBytes.length > maxMimeBytes) {
+      throw const InvalidArgumentsException(
+        'artifact namespace must be 1..=128 UTF-8 bytes',
+      );
+    }
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(artifact.toJson())),
+    );
+    return using((Arena arena) {
+      final jsonPtr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final parentsPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        parents,
+        label: 'parents',
+      );
+      final outFrameBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outFrameLen = arena<ffi.Size>();
+      final outEnvBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outEnvLen = arena<ffi.Size>();
+      final res = mesh_chat_group_send_app_state(
+        handle,
+        devHandle,
+        jsonPtr,
+        jsonBytes.length,
+        parentsPtr,
+        parents.length,
+        outFrameBuf,
+        outFrameLen,
+        outEnvBuf,
+        outEnvLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to send app state');
+      final frame = MeshChatBindings.takeOwnedBytes(
+        outFrameBuf.value,
+        outFrameLen.value,
+      );
+      final envJson = MeshChatBindings.takeOwnedUtf8(
+        outEnvBuf.value,
+        outEnvLen.value,
+      );
+      return SendMessageResult(
+        envelope: ChatEnvelope.fromJson(
+          jsonDecode(envJson) as Map<String, Object?>,
+        ),
+        wireFrame: frame,
+      );
+    });
+  }
+
+  /// Return all delivered `AppArtifactRecord`s for this group.
+  List<AppArtifactRecord> appArtifacts() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_app_artifacts_json(handle, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to read app artifacts');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list.map(AppArtifactRecord.fromJson).toList(growable: false);
+    });
+  }
+
+  /// Search the released chat archive (case-insensitive, honoring edits and deletes).
+  List<SearchHit> searchMessages({required String query, int maxResults = 50}) {
+    final handle = _activeHandle;
+    if (maxResults < 0) {
+      throw const InvalidArgumentsException('maxResults must be non-negative');
+    }
+    if (maxResults > maxSearchResults) {
+      throw const TooLargeException(
+        'maxResults exceeds maxSearchResults (10000)',
+      );
+    }
+    final queryBytes = Uint8List.fromList(utf8.encode(query));
+    if (queryBytes.length > maxEnvelopeBytes) {
+      throw const TooLargeException('query exceeds maxEnvelopeBytes (64 KiB)');
+    }
+    return using((Arena arena) {
+      final queryPtr = MeshChatBindings.copyBytesToArena(arena, queryBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_search_messages_json(
+        handle,
+        queryPtr,
+        queryBytes.length,
+        maxResults,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to search messages');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list.map(SearchHit.fromJson).toList(growable: false);
     });
   }
 }

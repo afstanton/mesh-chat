@@ -28,6 +28,8 @@ external void mesh_chat_secret_buffer_free(ffi.Pointer<ffi.Uint8> buf, int len);
     ffi.Size,
     ffi.Pointer<ffi.Uint8>,
     ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
     ffi.Uint64,
     ffi.Pointer<ffi.Pointer<ffi.Void>>,
   )
@@ -35,6 +37,8 @@ external void mesh_chat_secret_buffer_free(ffi.Pointer<ffi.Uint8> buf, int len);
 external int mesh_chat_device_open_or_create(
   ffi.Pointer<ffi.Uint8> dbPathPtr,
   int dbPathLen,
+  ffi.Pointer<ffi.Uint8> anchorPathPtr,
+  int anchorPathLen,
   ffi.Pointer<ffi.Uint8> masterKeyPtr,
   int masterKeyLen,
   ffi.Pointer<ffi.Uint8> personaSeedPtr,
@@ -517,6 +521,375 @@ external int mesh_chat_draft_clear(
   ffi.Pointer<ffi.Void> deviceHandle,
   ffi.Pointer<ffi.Uint8> groupIdPtr,
   int groupIdLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint8,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+  )
+>()
+external int mesh_chat_group_rejoin_from_welcome(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> welcomePtr,
+  int welcomeLen,
+  ffi.Pointer<ffi.Uint8> expectedGroupIdPtr,
+  int expectedGroupIdLen,
+  int isOneToOne,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>)>()
+external int mesh_chat_group_is_archived(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> outArchived,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_active_leaves_json(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_self_update_commit(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_commit_pending_proposals(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_leave(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_remove_persona(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> targetPersonaPkPtr,
+  int targetPersonaPkLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_revoke_device(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> revJsonPtr,
+  int revJsonLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_send_app_state(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> artifactJsonPtr,
+  int artifactJsonLen,
+  ffi.Pointer<ffi.Uint8> parentsPtr,
+  int parentsCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outEnvJsonBuf,
+  ffi.Pointer<ffi.Size> outEnvJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_app_artifacts_json(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_search_messages_json(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> queryPtr,
+  int queryLen,
+  int maxResults,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_revocation_sign(
+  ffi.Pointer<ffi.Uint8> personaSeedPtr,
+  int personaSeedLen,
+  ffi.Pointer<ffi.Uint8> revokedDeviceMlsPkPtr,
+  int revokedDeviceMlsPkLen,
+  int revokedSeq,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+  )
+>()
+external int mesh_chat_device_record_revocation(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> revJsonPtr,
+  int revJsonLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_app_artifact_sign(
+  ffi.Pointer<ffi.Uint8> authorSeedPtr,
+  int authorSeedLen,
+  ffi.Pointer<ffi.Uint8> groupIdPtr,
+  int groupIdLen,
+  ffi.Pointer<ffi.Uint8> namespacePtr,
+  int namespaceLen,
+  ffi.Pointer<ffi.Uint8> payloadPtr,
+  int payloadLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.Size)
+>()
+external int mesh_chat_contacts_upsert_json(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> profileJsonPtr,
+  int profileJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.Size)
+>()
+external int mesh_chat_contacts_merge_imported_json(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> profileJsonPtr,
+  int profileJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_contacts_remove(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> personaPkPtr,
+  int personaPkLen,
+  ffi.Pointer<ffi.Uint8> outRemoved,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint8,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_contacts_set_trust_level(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> personaPkPtr,
+  int personaPkLen,
+  int trustLevelU8,
+  ffi.Pointer<ffi.Uint8> outUpdated,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_prefs_load_json(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.Size)
+>()
+external int mesh_chat_prefs_save_json(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> jsonPtr,
+  int jsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_presence_encode(
+  ffi.Pointer<ffi.Uint8> jsonPtr,
+  int jsonLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_presence_decode(
+  ffi.Pointer<ffi.Uint8> bytesPtr,
+  int bytesLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
 );
 
 /// Internal helpers for FFI error handling and buffer management.

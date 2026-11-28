@@ -69,6 +69,9 @@ final class RecoveryKey {
   /// Maximum encrypted `.meshbak` backup archive size (32 MiB).
   static const int maxBackupBytes = 32 * 1024 * 1024;
 
+  /// Maximum JSON bridge size when exporting a `.meshbak` archive (65 MiB).
+  static const int maxBackupExportJsonBytes = 65 * 1024 * 1024;
+
   RecoveryKey._(this._bytes);
 
   final Uint8List _bytes;
@@ -176,6 +179,12 @@ final class RecoveryKey {
     final jsonBytes = Uint8List.fromList(
       utf8.encode(jsonEncode(archive.toJson())),
     );
+    if (jsonBytes.length > maxBackupExportJsonBytes) {
+      jsonBytes.fillRange(0, jsonBytes.length, 0);
+      throw const TooLargeException(
+        'Backup JSON exceeds maxBackupExportJsonBytes (65 MiB)',
+      );
+    }
     return using((Arena arena) {
       final keyPtr = arena<ffi.Uint8>(32);
       keyPtr.asTypedList(32).setAll(0, _bytes);
@@ -375,6 +384,178 @@ abstract final class ContactCodec {
       final list = (jsonDecode(jsonStr) as List<Object?>)
           .cast<Map<String, Object?>>();
       return list.map(ContactProfile.fromJson).toList(growable: false);
+    });
+  }
+}
+
+/// Signing helpers for [DeviceRevocation] statements.
+abstract final class DeviceRevocationSigner {
+  /// Sign a [DeviceRevocation] using the 32-byte [personaSeed].
+  ///
+  /// Callers should zeroize [personaSeed] once this call returns.
+  static DeviceRevocation sign({
+    required Uint8List personaSeed,
+    required Uint8List revokedDeviceMlsPk,
+    required int revokedSeq,
+  }) {
+    if (personaSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaSeed must be exactly 32 bytes',
+      );
+    }
+    if (revokedDeviceMlsPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'revokedDeviceMlsPk must be exactly 32 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final seedPtr = arena<ffi.Uint8>(32);
+      seedPtr.asTypedList(32).setAll(0, personaSeed);
+      final pkPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        revokedDeviceMlsPk,
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_device_revocation_sign(
+          seedPtr,
+          32,
+          pkPtr,
+          32,
+          revokedSeq,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to sign device revocation');
+        final jsonStr = MeshChatBindings.takeOwnedUtf8(
+          outBuf.value,
+          outLen.value,
+        );
+        return DeviceRevocation.fromJson(
+          jsonDecode(jsonStr) as Map<String, Object?>,
+        );
+      } finally {
+        seedPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+    });
+  }
+}
+
+/// Signing helpers for group-bound [AppArtifactRecord] payloads.
+abstract final class AppArtifactSigner {
+  /// Sign an [AppArtifactRecord] using the 32-byte [authorSeed].
+  ///
+  /// Callers should zeroize [authorSeed] once this call returns.
+  static AppArtifactRecord sign({
+    required Uint8List authorSeed,
+    required Uint8List groupId,
+    required String namespace,
+    required Uint8List payload,
+  }) {
+    if (authorSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'authorSeed must be exactly 32 bytes',
+      );
+    }
+    if (groupId.isEmpty || groupId.length > 64) {
+      throw const InvalidArgumentsException('groupId must be 1..=64 bytes');
+    }
+    final nsBytes = Uint8List.fromList(utf8.encode(namespace));
+    if (nsBytes.isEmpty || nsBytes.length > 128) {
+      throw const InvalidArgumentsException(
+        'namespace must be 1..=128 UTF-8 bytes',
+      );
+    }
+    if (payload.length > 32 * 1024) {
+      throw const TooLargeException(
+        'payload exceeds maxArtifactPayloadBytes (32 KiB)',
+      );
+    }
+    return using((Arena arena) {
+      final seedPtr = arena<ffi.Uint8>(32);
+      seedPtr.asTypedList(32).setAll(0, authorSeed);
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final nsPtr = MeshChatBindings.copyBytesToArena(arena, nsBytes);
+      final payloadPtr = MeshChatBindings.copyBytesToArena(arena, payload);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_app_artifact_sign(
+          seedPtr,
+          32,
+          gidPtr,
+          groupId.length,
+          nsPtr,
+          nsBytes.length,
+          payloadPtr,
+          payload.length,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to sign app artifact');
+        final jsonStr = MeshChatBindings.takeOwnedUtf8(
+          outBuf.value,
+          outLen.value,
+        );
+        return AppArtifactRecord.fromJson(
+          jsonDecode(jsonStr) as Map<String, Object?>,
+        );
+      } finally {
+        seedPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+    });
+  }
+}
+
+/// Canonical CBOR encoder/decoder for [PresenceControl] frames (<= 256 bytes).
+abstract final class PresenceCodec {
+  /// Maximum canonical CBOR byte length of a [PresenceControl] frame.
+  static const int maxPresenceBytes = 256;
+
+  /// Encode [presence] to canonical CBOR (`<= 256` bytes).
+  static Uint8List encode(PresenceControl presence) {
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(presence.toJson())),
+    );
+    return using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, jsonBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_presence_encode(
+        ptr,
+        jsonBytes.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to encode presence control');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Decode canonical CBOR [bytes] (`1..=256` bytes) into a [PresenceControl].
+  static PresenceControl decode(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      throw const InvalidArgumentsException('presence bytes cannot be empty');
+    }
+    if (bytes.length > maxPresenceBytes) {
+      throw const TooLargeException(
+        'presence bytes exceed maxPresenceBytes (256)',
+      );
+    }
+    return using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, bytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_presence_decode(ptr, bytes.length, outBuf, outLen);
+      MeshChatBindings.checkResult(res, 'Failed to decode presence control');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return PresenceControl.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
     });
   }
 }

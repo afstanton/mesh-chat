@@ -17,7 +17,8 @@
    - **Pre-Allocation Input Validation:** Always enforce defensive bounds on untrusted input in both Dart and Rust before allocating native memory.
    - **Error Channel Hygiene:** Every native entry point must invoke `clear_last_error()` immediately upon entry to prevent stale TLS error text leakage.
    - **Secret Zeroization:** Native buffers holding `masterKey`, `personaSeed`, or `RecoveryKey` bytes, plus temporary Dart `Arena` and `Uint8List` buffers, are explicitly zeroized immediately after use. `personaSeed` in `.meshbak` export/restore is passed through a dedicated wipeable binary buffer rather than JSON strings (note that Dart `String` values such as Base32 recovery keys are immutable on the Dart VM heap).
-   - **Concurrency Constraint:** Native handles wrap raw pointers without internal locking. `ChatDevice` and `ChatGroupHandle` instances must not be accessed concurrently across multiple Dart isolates.
+   - **Concurrency Constraint:** Native handles wrap raw synchronous pointers without internal locking. `ChatDevice` and `ChatGroupHandle` instances must not be accessed concurrently across multiple Dart isolates; UI apps should host all handles inside a single dedicated background `Isolate`.
+   - **Rollback Protection & Seeds:** `ChatDevice.openOrCreate` supports an optional `anchorPath` file-backed monotonic commit-sequence anchor. Because `mesh-chat` `0.1.0` requires `personaSeed` on `open_or_create`, callers are responsible for zeroizing their Dart `Uint8List` seed buffers after calls return.
 
 3. **Strict Library Privacy & Ownership:**
    - Raw pointers (`ffi.Pointer<ffi.Void>`) and internal state machine handles must never be exposed to consumers.
@@ -32,9 +33,9 @@
 ## 2. Roadmap Slices
 
 - [x] **Slice 1: Core Device, Group Messaging & QoL**
-  - `ChatDevice` (`openOrCreate`, `personaPk`, `deviceMlsPk`, `createKeyPackage`)
-  - `ChatGroupHandle` (`create`, `joinFromWelcome` with `expectedGroupId`, `load`, `addLeaves`, `sendChat`, `sendContent`, `receiveFrame`, `chatArchive`, `epoch`, `groupId`)
-  - QoL: `SafetyNumber`, `RecoveryKey` + `.meshbak` backup export/restore, `ContactProfile` encrypted storage + `.vcf`/`.csv` import/export, and encrypted drafts.
+  - `ChatDevice` (`openOrCreate`, `personaPk`, `deviceMlsPk`, `createKeyPackage`, `recordRevocation`)
+  - `ChatGroupHandle` (`create`, `joinFromWelcome` with `expectedGroupId`, `rejoinFromWelcome`, `load`, `addLeaves`, `selfUpdateCommit`, `commitPendingProposals`, `leaveGroup`, `removePersona`, `revokeDevice`, `sendChat`, `sendContent`, `sendAppState`, `receiveFrame`, `chatArchive`, `appArtifacts`, `searchMessages`, `activeLeaves`, `isArchived`, `epoch`, `groupId`)
+  - QoL: `SafetyNumber`, `RecoveryKey` + `.meshbak` backup export/restore, `ContactProfile` encrypted storage (full + incremental) + `.vcf`/`.csv` import/export, `NotificationPrefs`, `PresenceControl`, and encrypted drafts.
 - [ ] **Slice 2: Blobs & History Backfill**
   - `BlobEncoder`, `BlobPuller`, `HistoryOffer` / `HistoryBundle` export and import.
 - [ ] **Slice 3: Transport & Relay Client**
