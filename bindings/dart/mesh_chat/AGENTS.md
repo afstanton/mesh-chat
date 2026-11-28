@@ -36,8 +36,9 @@
   - `ChatDevice` (`openOrCreate`, `personaPk`, `deviceMlsPk`, `createKeyPackage`, `recordRevocation`)
   - `ChatGroupHandle` (`create`, `joinFromWelcome` with `expectedGroupId`, `rejoinFromWelcome`, `load`, `addLeaves`, `selfUpdateCommit`, `commitPendingProposals`, `leaveGroup`, `removePersona`, `revokeDevice`, `sendChat`, `sendContent`, `sendAppState`, `receiveFrame`, `chatArchive`, `appArtifacts`, `searchMessages`, `activeLeaves`, `isArchived`, `epoch`, `groupId`)
   - QoL: `SafetyNumber`, `RecoveryKey` + `.meshbak` backup export/restore, `ContactProfile` encrypted storage (full + incremental) + `.vcf`/`.csv` import/export, `NotificationPrefs`, `PresenceControl`, and encrypted drafts.
-- [ ] **Slice 2: Blobs & History Backfill**
-  - `BlobEncoder`, `BlobPuller`, `HistoryOffer` / `HistoryBundle` export and import.
+- [x] **Slice 2: Blobs & History Bundle Import**
+  - `BlobEncoder` (`encodeBytes`, `inspectPointer`, `serveRange`), `BlobPuller` (`start`, `resume`, `nextRequests`, `ingestRange`, `saveProgress`, `finish` with `SparseMemoryStore` or `VaultChunkStore`), and `ChatGroupHandle.importHistoryBundle`.
+  - (`BackfillExporter` / `PendingBackfillRequest` await `Signer`-based device constructors in `mesh-chat` `0.1.1`.)
 - [ ] **Slice 3: Transport & Relay Client**
   - `RelayClient`, `ChatTransportDriver`, WebSocket mailbox session.
 

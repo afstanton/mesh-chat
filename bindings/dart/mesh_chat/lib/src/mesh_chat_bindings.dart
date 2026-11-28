@@ -892,6 +892,214 @@ external int mesh_chat_presence_decode(
   ffi.Pointer<ffi.Size> outJsonLen,
 );
 
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_encode(
+  ffi.Pointer<ffi.Uint8> plaintextPtr,
+  int plaintextLen,
+  ffi.Pointer<ffi.Uint8> mimePtr,
+  int mimeLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outPtrCborBuf,
+  ffi.Pointer<ffi.Size> outPtrCborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCtBuf,
+  ffi.Pointer<ffi.Size> outCtLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_pointer_inspect(
+  ffi.Pointer<ffi.Uint8> ptrCborPtr,
+  int ptrCborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_serve_range(
+  ffi.Pointer<ffi.Uint8> ctPtr,
+  int ctLen,
+  ffi.Pointer<ffi.Uint8> blobHashPtr,
+  int blobHashLen,
+  int totalPlaintextBytes,
+  int startChunk,
+  int chunkCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBaoBuf,
+  ffi.Pointer<ffi.Size> outBaoLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+  )
+>()
+external int mesh_chat_blob_puller_start(
+  ffi.Pointer<ffi.Uint8> ptrCborPtr,
+  int ptrCborLen,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> chunkDirPtr,
+  int chunkDirLen,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+  )
+>()
+external int mesh_chat_blob_puller_resume(
+  ffi.Pointer<ffi.Uint8> ptrCborPtr,
+  int ptrCborLen,
+  ffi.Pointer<ffi.Uint8> checkpointPtr,
+  int checkpointLen,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> chunkDirPtr,
+  int chunkDirLen,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>()
+external void mesh_chat_blob_puller_free(ffi.Pointer<ffi.Void> handle);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint64>,
+    ffi.Pointer<ffi.Uint64>,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_blob_puller_status(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint64> outReceived,
+  ffi.Pointer<ffi.Uint64> outTotal,
+  ffi.Pointer<ffi.Uint8> outIsComplete,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_puller_next_requests(
+  ffi.Pointer<ffi.Void> handle,
+  int maxBatch,
+  int maxChunksPerRange,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+  )
+>()
+external int mesh_chat_blob_puller_ingest_range(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  int startChunk,
+  int chunkCount,
+  ffi.Pointer<ffi.Uint8> baoPtr,
+  int baoLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_puller_save_progress(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_puller_finish(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outPtBuf,
+  ffi.Pointer<ffi.Size> outPtLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_import_history_bundle(
+  ffi.Pointer<ffi.Void> groupHandle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  int personaJoinEpoch,
+  ffi.Pointer<ffi.Uint8> bundlePtr,
+  int bundleLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
 /// Internal helpers for FFI error handling and buffer management.
 abstract final class MeshChatBindings {
   static const int ok = 0;
@@ -916,6 +1124,11 @@ abstract final class MeshChatBindings {
       ffi.Native.addressOf<
         ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
       >(mesh_chat_group_free);
+
+  static final ffi.Pointer<ffi.NativeFinalizerFunction> blobPullerFreePtr =
+      ffi.Native.addressOf<
+        ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
+      >(mesh_chat_blob_puller_free);
 
   static String readLastError() {
     return using((Arena arena) {

@@ -806,4 +806,286 @@ void main() {
       ),
     );
   });
+
+  test(
+    'Lazy blob encode, inspect, BlobContent delivery, VaultChunkStore pull/resume, and tamper rejection',
+    () {
+      final alice = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/blob_alice.redb',
+        masterKey: _fillKey(71),
+        personaSeed: _fillKey(72),
+      );
+      final bob = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/blob_bob.redb',
+        masterKey: _fillKey(73),
+        personaSeed: _fillKey(74),
+      );
+
+      final roster = [alice.personaPk, bob.personaPk];
+      final gid = Uint8List.fromList(utf8.encode('blob-room'));
+      final aliceGroup = ChatGroupHandle.create(
+        device: alice,
+        groupId: gid,
+        rosterPersonaPks: roster,
+      );
+      final added = aliceGroup.addLeaves(
+        keyPackages: [bob.createKeyPackage()],
+        rosterPersonaPks: roster,
+      );
+      final bobGroup = ChatGroupHandle.joinFromWelcome(
+        device: bob,
+        welcomeFrame: added.welcomeFrame,
+        expectedGroupId: gid,
+        rosterPersonaPks: roster,
+      );
+
+      // 100 KiB payload -> 7 chunks
+      final plaintext = Uint8List.fromList(
+        List.generate(100 * 1024, (i) => (i * 31 + 7) & 0xFF),
+      );
+      final encoded = BlobEncoder.encodeBytes(
+        plaintext: plaintext,
+        mimeType: 'application/octet-stream',
+      );
+      final meta = BlobEncoder.inspectPointer(encoded.pointerCbor);
+      expect(meta.mimeType, 'application/octet-stream');
+      expect(meta.totalPlaintextBytes, plaintext.length);
+      expect(meta.totalChunks, greaterThanOrEqualTo(6));
+
+      // Send BlobContent through the encrypted MLS group
+      final sent = aliceGroup.sendContent(
+        content: BlobContent(
+          pointerCbor: encoded.pointerCbor,
+          caption: 'attachment.bin',
+        ),
+      );
+      final events = bobGroup.receiveFrame(
+        frame: sent.wireFrame,
+        rosterPersonaPks: roster,
+      );
+      final recvEnv = (events.first as ChatMessageReceivedEvent).envelope;
+      expect(recvEnv.content, isA<BlobContent>());
+      final recvPtr = (recvEnv.content! as BlobContent).pointerCbor;
+
+      // Pull first 2 chunks into VaultChunkStore, save checkpoint, dispose, resume, and finish
+      final chunkDir = '${tempDir.path}/bob_chunks';
+      final puller1 = BlobPuller.start(
+        pointerCbor: recvPtr,
+        device: bob,
+        chunkDir: chunkDir,
+      );
+      final firstReqs = puller1.nextRequests(maxBatch: 2, maxChunksPerRange: 1);
+      expect(firstReqs.length, 2);
+
+      // Tampered Bao range must be rejected
+      final validBao0 = BlobEncoder.serveRange(
+        ciphertext: encoded.ciphertext,
+        blobHash: meta.blobHash,
+        totalPlaintextBytes: meta.totalPlaintextBytes,
+        startChunk: firstReqs.first.startChunk,
+        chunkCount: firstReqs.first.chunkCount,
+      );
+      final badBao = Uint8List.fromList(validBao0)..[0] ^= 0xFF;
+      expect(
+        () => puller1.ingestRange(
+          startChunk: firstReqs.first.startChunk,
+          chunkCount: firstReqs.first.chunkCount,
+          baoBytes: badBao,
+        ),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      for (final req in firstReqs) {
+        final bao = BlobEncoder.serveRange(
+          ciphertext: encoded.ciphertext,
+          blobHash: meta.blobHash,
+          totalPlaintextBytes: meta.totalPlaintextBytes,
+          startChunk: req.startChunk,
+          chunkCount: req.chunkCount,
+        );
+        puller1.ingestRange(
+          startChunk: req.startChunk,
+          chunkCount: req.chunkCount,
+          baoBytes: bao,
+        );
+      }
+      expect(puller1.receivedChunks, 2);
+      expect(puller1.isComplete, isFalse);
+
+      final checkpoint = puller1.saveProgress();
+      puller1.dispose();
+
+      // Corrupted checkpoint must be rejected
+      final badCheckpoint = Uint8List.fromList(checkpoint)..[0] ^= 0xFF;
+      expect(
+        () => BlobPuller.resume(
+          pointerCbor: recvPtr,
+          checkpoint: badCheckpoint,
+          device: bob,
+          chunkDir: chunkDir,
+        ),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      final puller2 = BlobPuller.resume(
+        pointerCbor: recvPtr,
+        checkpoint: checkpoint,
+        device: bob,
+        chunkDir: chunkDir,
+      );
+      expect(puller2.receivedChunks, 2);
+      while (!puller2.isComplete) {
+        final reqs = puller2.nextRequests(maxBatch: 4, maxChunksPerRange: 2);
+        for (final req in reqs) {
+          final bao = BlobEncoder.serveRange(
+            ciphertext: encoded.ciphertext,
+            blobHash: meta.blobHash,
+            totalPlaintextBytes: meta.totalPlaintextBytes,
+            startChunk: req.startChunk,
+            chunkCount: req.chunkCount,
+          );
+          puller2.ingestRange(
+            startChunk: req.startChunk,
+            chunkCount: req.chunkCount,
+            baoBytes: bao,
+          );
+        }
+      }
+      expect(puller2.finish(), plaintext);
+      puller2.dispose();
+
+      // Two simultaneously live BlobPullers sharing the same chunkDir
+      final ptA = Uint8List.fromList(List.generate(32 * 1024, (i) => i & 0xFF));
+      final ptB = Uint8List.fromList(
+        List.generate(32 * 1024, (i) => (i ^ 0x5A) & 0xFF),
+      );
+      final encA = BlobEncoder.encodeBytes(
+        plaintext: ptA,
+        mimeType: 'application/octet-stream',
+      );
+      final encB = BlobEncoder.encodeBytes(
+        plaintext: ptB,
+        mimeType: 'application/octet-stream',
+      );
+      final metaA = BlobEncoder.inspectPointer(encA.pointerCbor);
+      final metaB = BlobEncoder.inspectPointer(encB.pointerCbor);
+      final liveA = BlobPuller.start(
+        pointerCbor: encA.pointerCbor,
+        device: bob,
+        chunkDir: chunkDir,
+      );
+      final liveB = BlobPuller.start(
+        pointerCbor: encB.pointerCbor,
+        device: bob,
+        chunkDir: chunkDir,
+      );
+      final baoA = BlobEncoder.serveRange(
+        ciphertext: encA.ciphertext,
+        blobHash: metaA.blobHash,
+        totalPlaintextBytes: metaA.totalPlaintextBytes,
+        startChunk: 0,
+        chunkCount: liveA.totalChunks,
+      );
+      final baoB = BlobEncoder.serveRange(
+        ciphertext: encB.ciphertext,
+        blobHash: metaB.blobHash,
+        totalPlaintextBytes: metaB.totalPlaintextBytes,
+        startChunk: 0,
+        chunkCount: liveB.totalChunks,
+      );
+      liveA.ingestRange(
+        startChunk: 0,
+        chunkCount: liveA.totalChunks,
+        baoBytes: baoA,
+      );
+      liveB.ingestRange(
+        startChunk: 0,
+        chunkCount: liveB.totalChunks,
+        baoBytes: baoB,
+      );
+      expect(liveA.finish(), ptA);
+      expect(liveB.finish(), ptB);
+      liveA.dispose();
+      liveB.dispose();
+
+      // In-memory BlobPuller also works cleanly + argument bounds checks
+      final memPuller = BlobPuller.start(pointerCbor: recvPtr);
+      expect(
+        () => memPuller.nextRequests(maxBatch: 1, maxChunksPerRange: 0),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => memPuller.nextRequests(maxBatch: 1, maxChunksPerRange: 65),
+        throwsA(isA<TooLargeException>()),
+      );
+      expect(
+        () => memPuller.ingestRange(
+          startChunk: -1,
+          chunkCount: 1,
+          baoBytes: Uint8List(1),
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => memPuller.ingestRange(
+          startChunk: 0,
+          chunkCount: 0,
+          baoBytes: Uint8List(1),
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => BlobEncoder.serveRange(
+          ciphertext: encoded.ciphertext,
+          blobHash: meta.blobHash,
+          totalPlaintextBytes: meta.totalPlaintextBytes,
+          startChunk: -1,
+          chunkCount: 1,
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => BlobEncoder.serveRange(
+          ciphertext: encoded.ciphertext,
+          blobHash: meta.blobHash,
+          totalPlaintextBytes: meta.totalPlaintextBytes,
+          startChunk: 0,
+          chunkCount: 0,
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      final memBao = BlobEncoder.serveRange(
+        ciphertext: encoded.ciphertext,
+        blobHash: meta.blobHash,
+        totalPlaintextBytes: meta.totalPlaintextBytes,
+        startChunk: 0,
+        chunkCount: memPuller.totalChunks,
+      );
+      memPuller.ingestRange(
+        startChunk: 0,
+        chunkCount: memPuller.totalChunks,
+        baoBytes: memBao,
+      );
+      expect(memPuller.finish(), plaintext);
+      memPuller.dispose();
+
+      // Pre-allocation ceiling checks
+      expect(
+        () => BlobEncoder.encodeBytes(
+          plaintext: Uint8List(0),
+          mimeType: 'a' * 129,
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => BlobPuller.start(pointerCbor: Uint8List(513)),
+        throwsA(isA<TooLargeException>()),
+      );
+
+      bobGroup.dispose();
+      aliceGroup.dispose();
+      bob.dispose();
+      alice.dispose();
+    },
+  );
 }

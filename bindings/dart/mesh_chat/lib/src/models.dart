@@ -832,3 +832,28 @@ final class SearchHit {
     );
   });
 }
+
+/// Summary of an imported `HistoryBundle` applied to a [ChatGroupHandle].
+final class HistoryBackfillApplied {
+  const HistoryBackfillApplied({
+    required this.importedCount,
+    required this.deduplicatedCount,
+    this.nextCursor,
+  });
+
+  final int importedCount;
+  final int deduplicatedCount;
+  final Uint8List? nextCursor;
+
+  factory HistoryBackfillApplied.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        final cursorHex = json['next_cursor_hex'] as String?;
+        return HistoryBackfillApplied(
+          importedCount: (json['imported_count'] as num).toInt(),
+          deduplicatedCount: (json['deduplicated_count'] as num).toInt(),
+          nextCursor: cursorHex == null
+              ? null
+              : hexToBytes(cursorHex, expectedLength: 32),
+        );
+      });
+}

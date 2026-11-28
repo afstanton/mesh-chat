@@ -32,6 +32,9 @@ class ChatGroupHandle implements ffi.Finalizable {
   /// Maximum number of search hits returned by [searchMessages].
   static const int maxSearchResults = 10000;
 
+  /// Maximum canonical CBOR byte length of a `HistoryBundle` (16 MiB).
+  static const int maxHistoryBundleBytes = 16 * 1024 * 1024;
+
   static final ffi.NativeFinalizer _finalizer = ffi.NativeFinalizer(
     MeshChatBindings.groupFreePtr,
   );
@@ -832,6 +835,48 @@ class ChatGroupHandle implements ffi.Finalizable {
       final list = (jsonDecode(jsonStr) as List<Object?>)
           .cast<Map<String, Object?>>();
       return list.map(SearchHit.fromJson).toList(growable: false);
+    });
+  }
+
+  /// Import a verified, HPKE-unsealed `HistoryBundle` into this group's history.
+  ///
+  /// [personaJoinEpoch] is the epoch at which this persona first joined the
+  /// group; records from earlier epochs are rejected.
+  HistoryBackfillApplied importHistoryBundle({
+    required int personaJoinEpoch,
+    required Uint8List bundleBytes,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (bundleBytes.isEmpty) {
+      throw const InvalidArgumentsException('bundleBytes cannot be empty');
+    }
+    if (bundleBytes.length > maxHistoryBundleBytes) {
+      throw const TooLargeException(
+        'bundleBytes exceeds maxHistoryBundleBytes (16 MiB)',
+      );
+    }
+    return using((Arena arena) {
+      final ptr = MeshChatBindings.copyBytesToArena(arena, bundleBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_import_history_bundle(
+        handle,
+        devHandle,
+        personaJoinEpoch,
+        ptr,
+        bundleBytes.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to import history bundle');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return HistoryBackfillApplied.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
     });
   }
 }

@@ -25,6 +25,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::{Zeroize, Zeroizing};
 
+mod blobs;
+
 pub const MESH_CHAT_OK: i32 = 0;
 pub const MESH_CHAT_ERR_PANIC: i32 = -1;
 pub const MESH_CHAT_ERR_INVALID_ARG: i32 = -2;
@@ -38,8 +40,8 @@ pub const MESH_CHAT_ERR_INTERNAL: i32 = -9;
 pub const MESH_CHAT_ERR_POISONED: i32 = -10;
 pub const MESH_CHAT_ERR_RETRYABLE: i32 = -11;
 
-const MAX_PATH_BYTES: usize = 4096;
-const MAX_ROSTER_MEMBERS: usize = MAX_GROUP_LEAVES;
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_ROSTER_MEMBERS: usize = MAX_GROUP_LEAVES;
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BACKUP_EXPORT_JSON_BYTES: usize = MAX_BACKUP_BYTES * 2 + 1024 * 1024;
 const MAX_ADD_LEAVES_JSON_BYTES: usize = MAX_GROUP_LEAVES * MAX_KEY_PACKAGE_BYTES * 2 + 65_536;
@@ -47,24 +49,25 @@ const MAX_PRESENCE_BYTES: usize = 256;
 const MAX_SEARCH_RESULTS: usize = 10_000;
 
 static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+static ANCHOR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn clear_last_error() {
+pub(crate) fn clear_last_error() {
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = None;
     });
 }
 
-fn set_last_error(msg: impl Into<String>) {
+pub(crate) fn set_last_error(msg: impl Into<String>) {
     LAST_ERROR.with(|cell| {
         *cell.borrow_mut() = Some(msg.into());
     });
 }
 
-fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
+pub(crate) fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -74,7 +77,7 @@ fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-fn ffi_guard(op_name: &str, f: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn ffi_guard(op_name: &str, f: impl FnOnce() -> i32) -> i32 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(code) => code,
@@ -86,7 +89,11 @@ fn ffi_guard(op_name: &str, f: impl FnOnce() -> i32) -> i32 {
     }
 }
 
-fn ffi_guard_device(op_name: &str, device: *mut DeviceHandle, f: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn ffi_guard_device(
+    op_name: &str,
+    device: *mut DeviceHandle,
+    f: impl FnOnce() -> i32,
+) -> i32 {
     clear_last_error();
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(code) => code,
@@ -112,7 +119,7 @@ fn ffi_guard_group(op_name: &str, group: *mut GroupHandle, f: impl FnOnce() -> i
     }
 }
 
-fn ffi_guard_group_device(
+pub(crate) fn ffi_guard_group_device(
     op_name: &str,
     group: *mut GroupHandle,
     device: *mut DeviceHandle,
@@ -194,7 +201,10 @@ impl AnchorProvider for FileAnchor {
         if new_seq <= current {
             return Ok(());
         }
-        let tmp_path = self.path.with_extension("tmp");
+        let seq = ANCHOR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -227,7 +237,7 @@ pub struct GroupHandle {
     poisoned: bool,
 }
 
-fn map_handle_error(err: &HandleError) -> i32 {
+pub(crate) fn map_handle_error(err: &HandleError) -> i32 {
     if err.is_retryable() {
         return MESH_CHAT_ERR_RETRYABLE;
     }
@@ -248,7 +258,7 @@ fn map_qol_error(err: &QolError) -> i32 {
     }
 }
 
-fn read_bytes<'a>(ptr: *const u8, len: usize, max_len: usize) -> Result<&'a [u8], i32> {
+pub(crate) fn read_bytes<'a>(ptr: *const u8, len: usize, max_len: usize) -> Result<&'a [u8], i32> {
     if len > max_len {
         set_last_error(format!("input length {len} exceeds ceiling {max_len}"));
         return Err(MESH_CHAT_ERR_TOO_LARGE);
@@ -264,7 +274,7 @@ fn read_bytes<'a>(ptr: *const u8, len: usize, max_len: usize) -> Result<&'a [u8]
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-fn read_utf8(ptr: *const u8, len: usize, max_len: usize) -> Result<String, i32> {
+pub(crate) fn read_utf8(ptr: *const u8, len: usize, max_len: usize) -> Result<String, i32> {
     let bytes = read_bytes(ptr, len, max_len)?;
     std::str::from_utf8(bytes)
         .map(|s| s.to_owned())
@@ -274,7 +284,7 @@ fn read_utf8(ptr: *const u8, len: usize, max_len: usize) -> Result<String, i32> 
         })
 }
 
-fn read_fixed_32(ptr: *const u8, len: usize, label: &str) -> Result<[u8; 32], i32> {
+pub(crate) fn read_fixed_32(ptr: *const u8, len: usize, label: &str) -> Result<[u8; 32], i32> {
     if len != 32 {
         set_last_error(format!("{label} must be exactly 32 bytes (got {len})"));
         return Err(MESH_CHAT_ERR_INVALID_ARG);
@@ -285,7 +295,11 @@ fn read_fixed_32(ptr: *const u8, len: usize, label: &str) -> Result<[u8; 32], i3
     Ok(out)
 }
 
-fn read_key_list_32(ptr: *const u8, count: usize, max_count: usize) -> Result<Vec<[u8; 32]>, i32> {
+pub(crate) fn read_key_list_32(
+    ptr: *const u8,
+    count: usize,
+    max_count: usize,
+) -> Result<Vec<[u8; 32]>, i32> {
     if count > max_count {
         set_last_error(format!("key count {count} exceeds ceiling {max_count}"));
         return Err(MESH_CHAT_ERR_TOO_LARGE);
@@ -305,7 +319,11 @@ fn read_key_list_32(ptr: *const u8, count: usize, max_count: usize) -> Result<Ve
     Ok(out)
 }
 
-fn write_owned_bytes(data: Vec<u8>, out_buf: *mut *mut u8, out_len: *mut usize) -> Result<(), i32> {
+pub(crate) fn write_owned_bytes(
+    data: Vec<u8>,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> Result<(), i32> {
     if out_buf.is_null() || out_len.is_null() {
         set_last_error("null output buffer pointer");
         return Err(MESH_CHAT_ERR_INVALID_ARG);
@@ -321,7 +339,27 @@ fn write_owned_bytes(data: Vec<u8>, out_buf: *mut *mut u8, out_len: *mut usize) 
     Ok(())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn write_two_owned_bytes(
+    first: Vec<u8>,
+    out_first_buf: *mut *mut u8,
+    out_first_len: *mut usize,
+    second: Vec<u8>,
+    out_second_buf: *mut *mut u8,
+    out_second_len: *mut usize,
+) -> Result<(), i32> {
+    if out_first_buf.is_null()
+        || out_first_len.is_null()
+        || out_second_buf.is_null()
+        || out_second_len.is_null()
+    {
+        set_last_error("null output buffer pointer");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    write_owned_bytes(first, out_first_buf, out_first_len)?;
+    write_owned_bytes(second, out_second_buf, out_second_len)
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -367,7 +405,7 @@ fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn with_device_ref<T>(
+pub(crate) fn with_device_ref<T>(
     handle: *const DeviceHandle,
     f: impl FnOnce(u64, &ChatDevice) -> Result<T, i32>,
 ) -> Result<T, i32> {
@@ -439,7 +477,7 @@ fn register_group_handle(wrapper: &mut DeviceHandle, group_id: Vec<u8>) -> u64 {
     gen_id
 }
 
-fn check_group_active(
+pub(crate) fn check_group_active(
     owner_device_id: u64,
     group_id: &[u8],
     handle_generation: u64,
@@ -475,7 +513,7 @@ fn poison_device(handle: *mut DeviceHandle) {
     }
 }
 
-fn with_group_ref<T>(
+pub(crate) fn with_group_ref<T>(
     handle: *const GroupHandle,
     f: impl FnOnce(u64, &ChatGroupHandle) -> Result<T, i32>,
 ) -> Result<T, i32> {
@@ -496,7 +534,7 @@ fn with_group_ref<T>(
     f(wrapper.owner_device_id, grp)
 }
 
-fn with_group_mut_checked<T>(
+pub(crate) fn with_group_mut_checked<T>(
     handle: *mut GroupHandle,
     device_handle: *const DeviceHandle,
     f: impl FnOnce(&mut ChatGroupHandle) -> Result<T, i32>,
@@ -1942,8 +1980,14 @@ pub unsafe extern "C" fn mesh_chat_group_send_chat(
                         set_last_error(e.to_string());
                         MESH_CHAT_ERR_INTERNAL
                     })?;
-                write_owned_bytes(frame, out_frame_buf, out_frame_len)?;
-                write_owned_bytes(env_json, out_env_json_buf, out_env_json_len)
+                write_two_owned_bytes(
+                    frame,
+                    out_frame_buf,
+                    out_frame_len,
+                    env_json,
+                    out_env_json_buf,
+                    out_env_json_len,
+                )
             })
         });
         match out {
@@ -2013,8 +2057,14 @@ pub unsafe extern "C" fn mesh_chat_group_send_content(
                             set_last_error(e.to_string());
                             MESH_CHAT_ERR_INTERNAL
                         })?;
-                    write_owned_bytes(frame, out_frame_buf, out_frame_len)?;
-                    write_owned_bytes(env_json, out_env_json_buf, out_env_json_len)
+                    write_two_owned_bytes(
+                        frame,
+                        out_frame_buf,
+                        out_frame_len,
+                        env_json,
+                        out_env_json_buf,
+                        out_env_json_len,
+                    )
                 })
             });
             match out {
@@ -3289,8 +3339,14 @@ pub unsafe extern "C" fn mesh_chat_group_send_app_state(
                             set_last_error(e.to_string());
                             MESH_CHAT_ERR_INTERNAL
                         })?;
-                    write_owned_bytes(frame, out_frame_buf, out_frame_len)?;
-                    write_owned_bytes(env_json, out_env_json_buf, out_env_json_len)
+                    write_two_owned_bytes(
+                        frame,
+                        out_frame_buf,
+                        out_frame_len,
+                        env_json,
+                        out_env_json_buf,
+                        out_env_json_len,
+                    )
                 })
             }) {
                 Ok(()) => MESH_CHAT_OK,

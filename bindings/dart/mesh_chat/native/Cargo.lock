@@ -1309,6 +1309,8 @@ dependencies = [
 name = "mesh_chat_ffi"
 version = "0.1.0"
 dependencies = [
+ "bao-tree",
+ "blake3",
  "ed25519-dalek",
  "mesh-chat",
  "serde",

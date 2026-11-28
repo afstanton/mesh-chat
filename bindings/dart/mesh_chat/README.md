@@ -16,6 +16,14 @@ Pure-Dart bindings for [`mesh-chat`](https://crates.io/crates/mesh-chat) using D
   - `NotificationPrefs` & `PresenceCodec`: Encrypted mute/privacy preferences, typing/read-receipt gating, and canonical CBOR presence framing.
   - Encrypted unsent message drafts (`saveDraft`, `loadDraft`, `clearDraft`).
 
+## Features (Slice 2)
+
+- **Lazy Encrypted Blobs (`BlobEncoder`, `BlobPuller`)**:
+  - `BlobEncoder.encodeBytes`, `inspectPointer`, and `serveRange` (a stateless `O(blob size)` convenience/demo helper for chunked ChaCha20Poly1305 + Bao-verified range serving without needing the blob decryption key).
+  - `BlobPuller` supporting both in-memory (`SparseMemoryStore`) and persistent `VaultChunkStore` (`FsChunkStore` + `EncryptedRedbStorage`) resumable pulls (`start`, `resume`, `nextRequests`, `ingestRange`, `saveProgress`, `finish`).
+- **History Bundle Import (`ChatGroupHandle.importHistoryBundle`)**:
+  - Transactional import of verified `HistoryBundle` pages into a group's causal history. (Slice 2 covers lazy blobs and `importHistoryBundle`; `BackfillExporter` and `PendingBackfillRequest` await `Signer`-based device constructors in `mesh-chat` `0.1.1`.)
+
 ## Concurrency & Secret Handling
 
 - Native handles wrap synchronous `redb` / OpenMLS state without internal locking. In GUI applications (such as Flutter), run all `ChatDevice` and `ChatGroupHandle` operations on a single dedicated background `Isolate`.

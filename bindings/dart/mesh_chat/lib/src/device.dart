@@ -8,6 +8,7 @@ import 'exceptions.dart';
 import 'mesh_chat_bindings.dart';
 import 'models.dart';
 
+part 'blobs.dart';
 part 'group.dart';
 
 /// Encrypted device installation holding an OpenMLS provider, leaf keypair,
@@ -47,6 +48,9 @@ class ChatDevice implements ffi.Finalizable {
   ///
   /// When [anchorPath] is provided, a file-backed monotonic commit-sequence
   /// anchor is used to detect vault rollback (restoring an older `.redb` file).
+  /// Note: a local anchor file protects against partial restores; full-device
+  /// rollback resistance requires storing the anchor in an external store such
+  /// as a platform keychain.
   ///
   /// Note: In `mesh-chat` `0.1.0`, `ChatDevice::open_or_create` requires
   /// [personaSeed] to verify or initialize the device authorization.
