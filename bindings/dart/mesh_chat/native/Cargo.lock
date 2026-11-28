@@ -1264,6 +1264,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e920cfa4fc0af83f9539636aeafe6ae88f17d40d649f4f2b9b1bedb994a28631"
 dependencies = [
  "bao-tree",
+ "base64",
  "blake3",
  "cbor2",
  "chacha20poly1305 0.10.1",
@@ -1310,6 +1311,7 @@ name = "mesh_chat_ffi"
 version = "0.1.0"
 dependencies = [
  "bao-tree",
+ "base64",
  "blake3",
  "ed25519-dalek",
  "mesh-chat",

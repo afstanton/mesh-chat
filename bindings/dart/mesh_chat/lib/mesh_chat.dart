@@ -6,3 +6,4 @@ export 'src/device.dart';
 export 'src/exceptions.dart';
 export 'src/models.dart';
 export 'src/qol.dart';
+export 'src/relay_client.dart';

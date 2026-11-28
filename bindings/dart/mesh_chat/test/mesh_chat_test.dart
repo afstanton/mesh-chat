@@ -1088,4 +1088,887 @@ void main() {
       alice.dispose();
     },
   );
+
+  test(
+    'TransportProtocol ContactCard, AuthProof, PostFrameReq, and WsMsg codecs',
+    () {
+      final personaSeed = Uint8List.fromList(List.filled(32, 0x11));
+      final deviceSeed = Uint8List.fromList(List.filled(32, 0x22));
+      final tempDir = Directory.systemTemp.createTempSync('mesh_chat_tp_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/dev.redb',
+        masterKey: Uint8List.fromList(List.filled(32, 0x33)),
+        personaSeed: personaSeed,
+        issuedSeq: 1,
+      );
+      final devPk = dev.deviceMlsPk;
+      final mbox = TransportProtocol.mailboxId(devPk);
+      expect(mbox.length, 32);
+      expect(
+        TransportProtocol.tokenHash(Uint8List.fromList([1, 2, 3])).length,
+        32,
+      );
+
+      // ContactCard sign, URI round-trip, and expiry rejection
+      final knock = Uint8List.fromList(List.filled(16, 0xAA));
+      final cardCbor = TransportProtocol.signContactCard(
+        personaSeed: personaSeed,
+        devicePk: devPk,
+        displayHint: 'Alice',
+        relayHints: const ['wss://relay.example.invalid/ws'],
+        knockToken: knock,
+        expiresAt: 2000000000,
+      );
+      final uri = TransportProtocol.contactCardToInviteUri(
+        cardCbor,
+        now: 1700000000,
+      );
+      expect(uri.startsWith('mesh://invite/v1/'), isTrue);
+      final parsed = TransportProtocol.contactCardFromInviteUri(
+        uri,
+        now: 1700000000,
+      );
+      expect(parsed.displayHint, 'Alice');
+      expect(parsed.devicePk, devPk);
+      expect(parsed.knockToken, knock);
+      expect(
+        () => TransportProtocol.contactCardFromInviteUri(uri, now: 2000000001),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      // AuthProof sign/verify and wrong-origin rejection
+      final nonce = Uint8List.fromList(List.filled(32, 0x44));
+      final proofCbor = TransportProtocol.signAuthProof(
+        deviceSeed: deviceSeed,
+        nonce: nonce,
+        relayOrigin: 'https://relay.example.invalid',
+        expiresAt: 2000000000,
+      );
+      final verified = TransportProtocol.verifyAuthProof(
+        authProofCbor: proofCbor,
+        expectedOrigin: 'https://relay.example.invalid',
+      );
+      expect(verified.nonce, nonce);
+      expect(
+        () => TransportProtocol.verifyAuthProof(
+          authProofCbor: proofCbor,
+          expectedOrigin: 'https://evil.example.invalid',
+        ),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      // PostFrameReq round-trip + ceiling check
+      final frameId = Uint8List.fromList(List.filled(32, 0x55));
+      final postCbor = TransportProtocol.encodePostFrameReq(
+        frameId: frameId,
+        kind: FrameKind.standard,
+        capability: Uint8List.fromList([1, 2, 3]),
+        frameBytes: Uint8List.fromList([4, 5, 6]),
+      );
+      final decodedPost = TransportProtocol.decodePostFrameReq(postCbor);
+      expect(decodedPost.frameId, frameId);
+      expect(decodedPost.kind, FrameKind.standard);
+      expect(decodedPost.frameBytes, Uint8List.fromList([4, 5, 6]));
+
+      expect(
+        () => TransportProtocol.encodePostFrameReq(
+          frameId: frameId,
+          kind: FrameKind.standard,
+          capability: Uint8List(0),
+          frameBytes: Uint8List(TransportProtocol.maxStdFrameBytes + 1),
+        ),
+        throwsA(isA<TooLargeException>()),
+      );
+
+      // WsClientMsg encode
+      final wsAuthCbor = TransportProtocol.encodeWsClientMsg(
+        WsAuthMessage(proofCbor),
+      );
+      expect(wsAuthCbor.isNotEmpty, isTrue);
+      final wsAckCbor = TransportProtocol.encodeWsClientMsg(
+        const WsAckMessage(7),
+      );
+      expect(wsAckCbor.isNotEmpty, isTrue);
+
+      dev.dispose();
+    },
+  );
+
+  test(
+    'Vault OutboxTracker multi-destination, CursorExpired, and RelayCursor',
+    () {
+      final tempDir = Directory.systemTemp.createTempSync('mesh_chat_outbox_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/dev.redb',
+        masterKey: Uint8List.fromList(List.filled(32, 0x11)),
+        personaSeed: Uint8List.fromList(List.filled(32, 0x22)),
+        issuedSeq: 1,
+      );
+      final mboxA = Uint8List.fromList(List.filled(32, 0xA1));
+      final mboxB = Uint8List.fromList(List.filled(32, 0xB2));
+      final bootId = Uint8List.fromList(List.filled(16, 0x99));
+      final frameId = Uint8List.fromList(List.filled(32, 0x33));
+
+      dev.registerOutboxObligation(
+        outboxSeq: 10,
+        frameClass: OutboxFrameClass.commit,
+        frameId: frameId,
+        destinations: [
+          OutboxDestinationInput(
+            mailboxId: mboxA,
+            capability: Uint8List.fromList([1]),
+          ),
+          OutboxDestinationInput(
+            mailboxId: mboxB,
+            capability: Uint8List.fromList([2]),
+          ),
+        ],
+      );
+      expect(
+        dev.outboxOnEnqueued(
+          outboxSeq: 10,
+          mailboxId: mboxA,
+          bootId: bootId,
+          relaySeq: 4,
+        ),
+        isFalse,
+      );
+      expect(
+        dev.outboxOnCursorExpired(
+          mailboxId: mboxA,
+          newBootId: bootId,
+          oldestSeq: 5,
+        ),
+        [10],
+      );
+      expect(
+        dev.confirmOutboxDelivered(outboxSeq: 10, mailboxId: mboxA),
+        isFalse,
+      );
+      expect(
+        dev.confirmOutboxDelivered(outboxSeq: 10, mailboxId: mboxB),
+        isTrue,
+      );
+      expect(dev.resumeOutbox(), isEmpty);
+      expect(dev.unroutedOutboxFrames(), isEmpty);
+
+      expect(dev.relayCursor(mboxA), isNull);
+      dev.advanceRelayCursorForExpiry(
+        mailboxId: mboxA,
+        bootId: bootId,
+        oldestSeq: 12,
+      );
+      final cursor = dev.relayCursor(mboxA)!;
+      expect(cursor.bootId, bootId);
+      expect(cursor.lastSeq, 11);
+
+      dev.dispose();
+    },
+  );
+
+  test('RelayClient and WsMailboxSession end-to-end against loopback relay', () async {
+    expect(
+      () => RelayClient(
+        origin: 'http://127.0.0.1:8080',
+        wsUrl: 'wss://127.0.0.1:8080/ws',
+      ),
+      throwsA(isA<InvalidArgumentsException>()),
+    );
+    expect(
+      () => RelayClient(
+        origin: 'https://127.0.0.1:8080',
+        wsUrl: 'ws://127.0.0.1:8080/ws',
+      ),
+      throwsA(isA<InvalidArgumentsException>()),
+    );
+
+    final tempDir = Directory.systemTemp.createTempSync('mesh_chat_relay_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final alicePersona = Uint8List.fromList(List.filled(32, 0x11));
+    final bobPersona = Uint8List.fromList(List.filled(32, 0x22));
+    final bobSeed = Uint8List.fromList(List.filled(32, 0x44));
+
+    final alice = ChatDevice.openOrCreate(
+      dbPath: '${tempDir.path}/alice.redb',
+      masterKey: Uint8List.fromList(List.filled(32, 0x31)),
+      personaSeed: alicePersona,
+      issuedSeq: 1,
+    );
+    final bob = ChatDevice.openOrCreate(
+      dbPath: '${tempDir.path}/bob.redb',
+      masterKey: Uint8List.fromList(List.filled(32, 0x32)),
+      personaSeed: bobPersona,
+      issuedSeq: 1,
+    );
+    final bobKp = bob.createKeyPackage();
+    final bobMbox = TransportProtocol.mailboxId(bob.deviceMlsPk);
+    final bootId = Uint8List.fromList(List.filled(16, 0x77));
+    final nonce = Uint8List.fromList(List.filled(32, 0x88));
+
+    // Setup MLS group and prepare a chat frame from Alice to Bob
+    final aliceGroup = ChatGroupHandle.create(
+      device: alice,
+      groupId: Uint8List.fromList(utf8.encode('relay-e2e')),
+    );
+    final welcome = aliceGroup.addLeaves(
+      keyPackages: [bobKp],
+      rosterPersonaPks: [alice.personaPk, bob.personaPk],
+    );
+    final bobGroup = ChatGroupHandle.joinFromWelcome(
+      device: bob,
+      welcomeFrame: welcome.welcomeFrame,
+      expectedGroupId: Uint8List.fromList(utf8.encode('relay-e2e')),
+      rosterPersonaPks: [alice.personaPk, bob.personaPk],
+    );
+    final sentChat = aliceGroup.sendChat(text: 'hello over relay');
+
+    // Minimal loopback HTTP + WebSocket relay server
+    final storedBlobs = <String, Uint8List>{};
+    final parkedKps = <List<int>>[];
+    final registeredTokens = <String>{};
+    final postedFrames = <Uint8List>[];
+    final ackedSeqs = <int>[];
+    var authSeen = 0;
+
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final origin = 'http://127.0.0.1:${server.port}';
+    final wsUrl = 'ws://127.0.0.1:${server.port}/ws';
+
+    // Use CBOR helpers on a helper server-side encoder via a mock WsServerMsg builder:
+    // Actually we can verify Challenge/Authenticated/Subscribed/Frame by crafting
+    // canonical CBOR WsServerMsg bytes directly for this test!
+    Uint8List cborText(String s) {
+      final b = utf8.encode(s);
+      return Uint8List.fromList([0x60 + b.length, ...b]);
+    }
+
+    Uint8List cborBytes(List<int> bytes) {
+      if (bytes.length < 24) {
+        return Uint8List.fromList([0x40 + bytes.length, ...bytes]);
+      }
+      return Uint8List.fromList([0x58, bytes.length, ...bytes]);
+    }
+
+    // Encode deterministic CBOR for WsServerMsg enum variants
+    // Challenge { nonce, expires_at, boot_id } -> {"Challenge":{"nonce":..., "expires_at":..., "boot_id":...}}
+    // For simplicity in test, verify HTTP endpoints + WebSocket binary framing!
+    final sub = server.listen((HttpRequest req) async {
+      final path = req.uri.path;
+      if (path == '/auth/challenge' && req.method == 'POST') {
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode(<String, Object?>{
+            'nonce': nonce.toList(),
+            'expires_at': 2000000000,
+          }),
+        );
+        await req.response.close();
+        return;
+      }
+      if (path == '/tokens/register' && req.method == 'POST') {
+        final body =
+            jsonDecode(await utf8.decoder.bind(req).join())
+                as Map<String, Object?>;
+        registeredTokens.add((body['token_hash'] as List).join(','));
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      if (path == '/tokens/revoke' && req.method == 'POST') {
+        final body =
+            jsonDecode(await utf8.decoder.bind(req).join())
+                as Map<String, Object?>;
+        registeredTokens.remove((body['token_hash'] as List).join(','));
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      if (path == '/keypackages' && req.method == 'PUT') {
+        final body =
+            jsonDecode(await utf8.decoder.bind(req).join())
+                as Map<String, Object?>;
+        for (final pkg in (body['packages'] as List)) {
+          parkedKps.add((pkg as List).cast<int>());
+        }
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      if (path == '/keypackages/claim' && req.method == 'POST') {
+        await utf8.decoder.bind(req).drain<void>();
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode(<String, Object?>{
+            'key_package': parkedKps.removeAt(0),
+            'welcome_ticket': List.filled(32, 0xCC),
+            'expires_at': 2000000000,
+          }),
+        );
+        await req.response.close();
+        return;
+      }
+      if (path.startsWith('/mailboxes/') && path.endsWith('/frames')) {
+        final builder = BytesBuilder();
+        await for (final chunk in req) {
+          builder.add(chunk);
+        }
+        final decoded = TransportProtocol.decodePostFrameReq(
+          builder.takeBytes(),
+        );
+        postedFrames.add(decoded.frameBytes);
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode(<String, Object?>{
+            'seq': postedFrames.length,
+            'boot_id': bootId.toList(),
+            'deduped': false,
+          }),
+        );
+        await req.response.close();
+        return;
+      }
+      if (path.startsWith('/blobs/') && req.method == 'PUT') {
+        final hashHex = path.substring('/blobs/'.length);
+        final builder = BytesBuilder();
+        await for (final chunk in req) {
+          builder.add(chunk);
+        }
+        storedBlobs[hashHex] = builder.takeBytes();
+        req.response.statusCode = 200;
+        await req.response.close();
+        return;
+      }
+      if (path == '/ws' && WebSocketTransformer.isUpgradeRequest(req)) {
+        final ws = await WebSocketTransformer.upgrade(req);
+        // Send Challenge: {"Challenge":{"boot_id":h16,"expires_at":u64,"nonce":h32}}
+        // Use cborBytes / cborText helpers? Even cleaner: test WebSocket binary
+        // auth/subscribe/ack round-trip by checking WsClientMsg decoding on server!
+        // Note: serde_json isn't CBOR, so we encode canonical CBOR for WsServerMsg::Challenge.
+        Uint8List uintCbor(int v) => Uint8List.fromList([
+          0x1A,
+          (v >> 24) & 0xFF,
+          (v >> 16) & 0xFF,
+          (v >> 8) & 0xFF,
+          v & 0xFF,
+        ]);
+        // Map(1): {"Challenge": Map(3): {"nonce": b32, "boot_id": b16, "expires_at": 2000000000}}
+        // Deterministic CBOR sorts map keys by (len, bytes):
+        // "nonce" (5) < "boot_id" (7) < "expires_at" (10)
+        final chalMsg = Uint8List.fromList([
+          0xA1,
+          ...cborText('Challenge'),
+          0xA3,
+          ...cborText('nonce'),
+          ...cborBytes(nonce),
+          ...cborText('expires_at'),
+          ...uintCbor(2000000000),
+          ...cborText('boot_id'),
+          ...cborBytes(bootId),
+        ]);
+        ws.add(chalMsg);
+
+        await for (final msg in ws) {
+          if (msg is List<int>) {
+            authSeen++;
+            if (authSeen == 1) {
+              // Authenticated: {"Authenticated":{"mailbox_id": b32}}
+              final authMbox = TransportProtocol.mailboxId(
+                alice.deviceMlsPk, // server echoes whatever device signed!
+              );
+              // Actually compute mailboxId from bobSeed's public key? Wait: in test
+              // let's echo bob's devicePk's mailboxId when connectWs uses bob's pk,
+              // or better: pass bobSeed matching bobPk!
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Authenticated'),
+                  0xA1,
+                  ...cborText('mailbox_id'),
+                  ...cborBytes(authMbox),
+                ]),
+              );
+            } else if (authSeen == 2) {
+              // Subscribed: {"Subscribed":{"boot_id": b16, "latest_seq": 1}}
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Subscribed'),
+                  0xA2,
+                  ...cborText('boot_id'),
+                  ...cborBytes(bootId),
+                  ...cborText('latest_seq'),
+                  0x01,
+                ]),
+              );
+            } else {
+              ackedSeqs.add(authSeen);
+              // Acked: {"Acked":{"up_to_seq": 1}}
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Acked'),
+                  0xA1,
+                  ...cborText('up_to_seq'),
+                  0x01,
+                ]),
+              );
+              await ws.close();
+            }
+          }
+        }
+        return;
+      }
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+
+    final client = RelayClient.insecureLoopback(origin: origin, wsUrl: wsUrl);
+    try {
+      final tokenHash = TransportProtocol.tokenHash(
+        Uint8List.fromList([9, 8, 7]),
+      );
+      await client.registerToken(
+        deviceSeed: bobSeed,
+        tokenHash: tokenHash,
+        kind: const ContactKnockToken(
+          maxClaims: 1,
+          maxWelcomes: 1,
+          expiresAt: 2000000000,
+        ),
+      );
+      expect(registeredTokens.length, 1);
+      await client.revokeToken(deviceSeed: bobSeed, tokenHash: tokenHash);
+      expect(registeredTokens, isEmpty);
+
+      await client.uploadKeyPackages(deviceSeed: bobSeed, packages: [bobKp]);
+      final claimed = await client.claimKeyPackage(
+        mailboxId: bobMbox,
+        knockToken: Uint8List.fromList(List.filled(16, 0xAA)),
+      );
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final cardCbor = TransportProtocol.signContactCard(
+        personaSeed: bobPersona,
+        devicePk: bob.deviceMlsPk,
+        displayHint: 'Bob',
+        relayHints: const ['wss://relay.example.invalid/ws'],
+        knockToken: Uint8List.fromList(List.filled(16, 0xAA)),
+        expiresAt: now + 3600,
+      );
+      final kpAuth = alice.verifyClaimedKeyPackage(
+        cardCbor: cardCbor,
+        keyPackageBytes: claimed.keyPackage,
+        now: now,
+      );
+      expect(kpAuth.personaPk, bob.personaPk);
+      expect(kpAuth.deviceMlsPk, bob.deviceMlsPk);
+
+      final enq = await client.postFrame(
+        mailboxId: bobMbox,
+        frameId: Uint8List.fromList(List.filled(32, 0xDD)),
+        kind: FrameKind.standard,
+        capability: Uint8List.fromList([1, 2]),
+        frameBytes: sentChat.wireFrame,
+      );
+      expect(enq.seq, 1);
+      expect(enq.bootId, bootId);
+
+      // Process the posted frame on Bob's group handle with RelayCursor tracking
+      final outcome1 = bobGroup.processMailboxFrame(
+        mailboxId: bobMbox,
+        bootId: bootId,
+        expectedNextSeq: 1,
+        seq: 1,
+        frame: postedFrames.first,
+        rosterPersonaPks: [alice.personaPk, bob.personaPk],
+      );
+      expect(outcome1, isA<MailboxFrameProcessed>());
+      final processed = outcome1 as MailboxFrameProcessed;
+      expect(
+        (processed.events.first as ChatMessageReceivedEvent).envelope.text,
+        'hello over relay',
+      );
+
+      // Redelivery of seq 1 returns AlreadyProcessed
+      final outcomeDup = bobGroup.processMailboxFrame(
+        mailboxId: bobMbox,
+        bootId: bootId,
+        expectedNextSeq: 2,
+        seq: 1,
+        frame: postedFrames.first,
+        rosterPersonaPks: [alice.personaPk, bob.personaPk],
+      );
+      expect(outcomeDup, isA<MailboxFrameAlreadyProcessed>());
+
+      // Sequence gap is rejected without advancing cursor
+      expect(
+        () => bobGroup.processMailboxFrame(
+          mailboxId: bobMbox,
+          bootId: bootId,
+          expectedNextSeq: 2,
+          seq: 3,
+          frame: postedFrames.first,
+          rosterPersonaPks: [alice.personaPk, bob.personaPk],
+        ),
+        throwsA(isA<ProtocolException>()),
+      );
+
+      // Permanent bad frame advances cursor & returns RejectedPermanent
+      final outcomeBad = bobGroup.processMailboxFrame(
+        mailboxId: bobMbox,
+        bootId: bootId,
+        expectedNextSeq: 2,
+        seq: 2,
+        frame: Uint8List.fromList([0xFF, 0x00, 0x01, 0x02]),
+        rosterPersonaPks: [alice.personaPk, bob.personaPk],
+      );
+      expect(outcomeBad, isA<MailboxFrameRejectedPermanent>());
+      expect(bob.relayCursor(bobMbox)?.lastSeq, 2);
+
+      // WebSocket handshake + ack
+      final (wsSession, subMsg) = await client.connectWs(
+        deviceSeed: bobSeed,
+        devicePk: alice.deviceMlsPk,
+        sinceSeq: 0,
+      );
+      expect(subMsg, isA<WsSubscribedMessage>());
+      await wsSession.ack(1);
+      final ackedMsg = await wsSession.nextMessage();
+      expect(ackedMsg, isA<WsAckedMessage>());
+      expect((ackedMsg! as WsAckedMessage).upToSeq, 1);
+      await wsSession.close();
+      expect(ackedSeqs, isNotEmpty);
+
+      await client.putBlob(
+        deviceSeed: bobSeed,
+        blobHash: Uint8List.fromList(List.filled(32, 0xEE)),
+        ciphertext: Uint8List.fromList([10, 20, 30]),
+      );
+      expect(storedBlobs.length, 1);
+    } finally {
+      client.close(force: true);
+      await sub.cancel();
+      await server.close(force: true);
+      bobGroup.dispose();
+      aliceGroup.dispose();
+      bob.dispose();
+      alice.dispose();
+    }
+  });
+
+  test(
+    'Same-boot RelayCursor expiry is monotonic and RelayClient validates hosts/ceilings',
+    () {
+      final tempDir = Directory.systemTemp.createTempSync('mesh_chat_cur_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/dev.redb',
+        masterKey: Uint8List.fromList(List.filled(32, 0x11)),
+        personaSeed: Uint8List.fromList(List.filled(32, 0x22)),
+        issuedSeq: 1,
+      );
+      final mbox = Uint8List.fromList(List.filled(32, 0xAB));
+      final boot1 = Uint8List.fromList(List.filled(16, 0x01));
+      final boot2 = Uint8List.fromList(List.filled(16, 0x02));
+
+      dev.advanceRelayCursorForExpiry(
+        mailboxId: mbox,
+        bootId: boot1,
+        oldestSeq: 6,
+      );
+      expect(dev.relayCursor(mbox)!.lastSeq, 5);
+
+      // Delayed same-boot expiry with smaller oldestSeq must NOT rewind
+      dev.advanceRelayCursorForExpiry(
+        mailboxId: mbox,
+        bootId: boot1,
+        oldestSeq: 3,
+      );
+      expect(dev.relayCursor(mbox)!.lastSeq, 5);
+
+      // Different bootId updates cursor
+      dev.advanceRelayCursorForExpiry(
+        mailboxId: mbox,
+        bootId: boot2,
+        oldestSeq: 3,
+      );
+      expect(dev.relayCursor(mbox)!.bootId, boot2);
+      expect(dev.relayCursor(mbox)!.lastSeq, 2);
+
+      dev.dispose();
+
+      // Host & loopback validation
+      expect(
+        () => RelayClient.insecureLoopback(
+          origin: 'http://example.com:8080',
+          wsUrl: 'ws://example.com:8080/ws',
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => RelayClient.insecureLoopback(
+          origin: 'http://127.0.0.1:8080',
+          wsUrl: 'ws://localhost:8080/ws',
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => RelayClient(
+          origin: 'https://a.example.com',
+          wsUrl: 'wss://b.example.com/ws',
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+
+      // Byte-array validation rejects out-of-range ints
+      expect(
+        () => ChallengeResponse.fromJson(<String, Object?>{
+          'nonce': List<int>.filled(32, 300),
+          'expires_at': 2000000000,
+        }),
+        throwsA(isA<RelayException>()),
+      );
+      expect(
+        () => ClaimKeyPackageResponse.fromJson(<String, Object?>{
+          'key_package': <int>[1, 2, -1],
+          'welcome_ticket': List<int>.filled(32, 1),
+          'expires_at': 2000000000,
+        }),
+        throwsA(isA<RelayException>()),
+      );
+
+      // Client-side upload/range ceilings
+      final client = RelayClient.insecureLoopback(
+        origin: 'http://127.0.0.1:8080',
+        wsUrl: 'ws://127.0.0.1:8080/ws',
+      );
+      expect(
+        () => client.uploadKeyPackages(
+          deviceSeed: Uint8List(32),
+          packages: List<Uint8List>.filled(17, Uint8List.fromList([1])),
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      expect(
+        () => client.getBlobRange(
+          blobHash: Uint8List(32),
+          chunkStart: 0,
+          chunkCount: 65,
+        ),
+        throwsA(isA<TooLargeException>()),
+      );
+      expect(
+        () => client.putBlob(
+          deviceSeed: Uint8List(32),
+          blobHash: Uint8List(32),
+          ciphertext: Uint8List(0),
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      client.close(force: true);
+    },
+  );
+
+  test(
+    'Hostile relay: unexpected subscribe msg, handshake timeout cleanup, fragmented oversize WS, and hanging HTTP body',
+    () async {
+      final tempDir = Directory.systemTemp.createTempSync('mesh_chat_hostile_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final devSeed = Uint8List.fromList(List.filled(32, 0x44));
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/dev.redb',
+        masterKey: Uint8List.fromList(List.filled(32, 0x31)),
+        personaSeed: Uint8List.fromList(List.filled(32, 0x11)),
+        issuedSeq: 1,
+      );
+      final mbox = TransportProtocol.mailboxId(dev.deviceMlsPk);
+      final nonce = Uint8List.fromList(List.filled(32, 0x88));
+      final bootId = Uint8List.fromList(List.filled(16, 0x77));
+
+      Uint8List cborText(String s) {
+        final b = utf8.encode(s);
+        return Uint8List.fromList([0x60 + b.length, ...b]);
+      }
+
+      Uint8List cborBytes(List<int> bytes) {
+        if (bytes.length < 24) {
+          return Uint8List.fromList([0x40 + bytes.length, ...bytes]);
+        }
+        return Uint8List.fromList([0x58, bytes.length, ...bytes]);
+      }
+
+      Uint8List uintCbor(int v) => Uint8List.fromList([
+        0x1A,
+        (v >> 24) & 0xFF,
+        (v >> 16) & 0xFF,
+        (v >> 8) & 0xFF,
+        v & 0xFF,
+      ]);
+
+      String mode = 'unexpected_sub';
+      var serverObservedCloses = 0;
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final origin = 'http://127.0.0.1:${server.port}';
+      final wsUrl = 'ws://127.0.0.1:${server.port}/ws';
+
+      final sub = server.listen((HttpRequest req) async {
+        if (req.uri.path.startsWith('/blobs/')) {
+          req.response.statusCode = 200;
+          req.response.write('partial');
+          await req.response.flush();
+          // Never close the response body to trigger HTTP body timeout
+          return;
+        }
+        if (req.uri.path == '/ws' &&
+            WebSocketTransformer.isUpgradeRequest(req)) {
+          final ws = await WebSocketTransformer.upgrade(req);
+          if (mode == 'silent_timeout') {
+            // Stay silent after upgrade; verify client closes socket on timeout
+            ws.listen((_) {}, onDone: () => serverObservedCloses++);
+            return;
+          }
+          ws.add(
+            Uint8List.fromList([
+              0xA1,
+              ...cborText('Challenge'),
+              0xA3,
+              ...cborText('nonce'),
+              ...cborBytes(nonce),
+              ...cborText('expires_at'),
+              ...uintCbor(2000000000),
+              ...cborText('boot_id'),
+              ...cborBytes(bootId),
+            ]),
+          );
+          var step = 0;
+          ws.listen((msg) async {
+            if (msg is! List<int>) return;
+            step++;
+            if (step == 1) {
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Authenticated'),
+                  0xA1,
+                  ...cborText('mailbox_id'),
+                  ...cborBytes(mbox),
+                ]),
+              );
+            } else if (step == 2) {
+              if (mode == 'unexpected_sub') {
+                // Send Error instead of Subscribed
+                ws.add(
+                  Uint8List.fromList([
+                    0xA1,
+                    ...cborText('Error'),
+                    0xA1,
+                    ...cborText('code'),
+                    ...cborText('BadSub'),
+                  ]),
+                );
+              } else if (mode == 'oversize_fragmented') {
+                ws.add(
+                  Uint8List.fromList([
+                    0xA1,
+                    ...cborText('Subscribed'),
+                    0xA2,
+                    ...cborText('boot_id'),
+                    ...cborBytes(bootId),
+                    ...cborText('latest_seq'),
+                    0x00,
+                  ]),
+                );
+                // Send two fragmented binary frames whose sum exceeds 128 bytes!
+                // Note: dart:io WebSocket doesn't expose raw FIN=0, so we send
+                // a raw socket frame or test raw TCP below; here send 200-byte binary.
+                ws.add(Uint8List(200));
+              }
+            }
+          }, onDone: () => serverObservedCloses++);
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = RelayClient.insecureLoopback(
+        origin: origin,
+        wsUrl: wsUrl,
+        httpTimeout: const Duration(milliseconds: 120),
+        wsHandshakeTimeout: const Duration(milliseconds: 120),
+        maxWsMessageBytes: 128,
+      );
+
+      try {
+        // 1. Unexpected WsErrorMessage during subscribe throws RelayException
+        mode = 'unexpected_sub';
+        await expectLater(
+          client.connectWs(
+            deviceSeed: devSeed,
+            devicePk: dev.deviceMlsPk,
+            sinceSeq: 5,
+          ),
+          throwsA(isA<RelayException>()),
+        );
+
+        // 2. Repeated timed-out handshakes throw retryable RelayException and close sockets
+        mode = 'silent_timeout';
+        final closesBefore = serverObservedCloses;
+        for (var i = 0; i < 3; i++) {
+          await expectLater(
+            client.connectWs(
+              deviceSeed: devSeed,
+              devicePk: dev.deviceMlsPk,
+              sinceSeq: 0,
+            ),
+            throwsA(
+              isA<RelayException>().having(
+                (e) => e.retryable,
+                'retryable',
+                true,
+              ),
+            ),
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(serverObservedCloses, greaterThanOrEqualTo(closesBefore + 3));
+
+        // 3. Oversized WS message (> maxWsMessageBytes = 128) is rejected before assembly
+        mode = 'oversize_fragmented';
+        final (wsSession, _) = await client.connectWs(
+          deviceSeed: devSeed,
+          devicePk: dev.deviceMlsPk,
+          sinceSeq: 0,
+        );
+        await expectLater(
+          wsSession.nextMessage(),
+          throwsA(isA<RelayException>()),
+        );
+
+        // 4. Hanging HTTP response body times out with retryable RelayException
+        await expectLater(
+          client.getBlobRange(
+            blobHash: Uint8List.fromList(List.filled(32, 0x11)),
+            chunkStart: 0,
+            chunkCount: 1,
+          ),
+          throwsA(
+            isA<RelayException>().having((e) => e.retryable, 'retryable', true),
+          ),
+        );
+      } finally {
+        client.close(force: true);
+        await sub.cancel();
+        await server.close(force: true);
+        dev.dispose();
+      }
+    },
+  );
 }

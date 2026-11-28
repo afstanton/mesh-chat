@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::{Zeroize, Zeroizing};
 
 mod blobs;
+mod transport;
 
 pub const MESH_CHAT_OK: i32 = 0;
 pub const MESH_CHAT_ERR_PANIC: i32 = -1;
@@ -369,7 +370,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }
@@ -392,7 +393,7 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
     }
 }
 
-fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
+pub(crate) fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
     let raw = decode_hex(s)?;
     if raw.len() != 32 {
         return Err(format!(
@@ -426,7 +427,7 @@ pub(crate) fn with_device_ref<T>(
     f(wrapper.device_id, dev)
 }
 
-fn with_device_mut<T>(
+pub(crate) fn with_device_mut<T>(
     handle: *mut DeviceHandle,
     f: impl FnOnce(u64, &mut ChatDevice) -> Result<T, i32>,
 ) -> Result<T, i32> {
@@ -447,7 +448,7 @@ fn with_device_mut<T>(
     f(wrapper.device_id, dev)
 }
 
-fn with_device_wrapper_mut<T>(
+pub(crate) fn with_device_wrapper_mut<T>(
     handle: *mut DeviceHandle,
     f: impl FnOnce(&mut DeviceHandle, &mut ChatDevice) -> Result<T, i32>,
 ) -> Result<T, i32> {
@@ -470,7 +471,7 @@ fn with_device_wrapper_mut<T>(
     res
 }
 
-fn register_group_handle(wrapper: &mut DeviceHandle, group_id: Vec<u8>) -> u64 {
+pub(crate) fn register_group_handle(wrapper: &mut DeviceHandle, group_id: Vec<u8>) -> u64 {
     wrapper.next_group_gen = wrapper.next_group_gen.saturating_add(1);
     let gen_id = wrapper.next_group_gen;
     wrapper.active_group_generations.insert(group_id, gen_id);
@@ -777,7 +778,7 @@ impl EnvelopeDto {
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum ChatEventDto {
+pub(crate) enum ChatEventDto {
     ChatMessageReceived {
         envelope: EnvelopeDto,
     },

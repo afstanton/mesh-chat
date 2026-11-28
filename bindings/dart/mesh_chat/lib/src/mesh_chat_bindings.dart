@@ -1100,6 +1100,438 @@ external int mesh_chat_group_import_history_bundle(
   ffi.Pointer<ffi.Size> outJsonLen,
 );
 
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_mailbox_id(
+  ffi.Pointer<ffi.Uint8> devicePkPtr,
+  int devicePkLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_token_hash(
+  ffi.Pointer<ffi.Uint8> tokenPtr,
+  int tokenLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_auth_proof_sign(
+  ffi.Pointer<ffi.Uint8> deviceSeedPtr,
+  int deviceSeedLen,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  int nonceLen,
+  ffi.Pointer<ffi.Uint8> originPtr,
+  int originLen,
+  int expiresAt,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_auth_proof_verify(
+  ffi.Pointer<ffi.Uint8> cborPtr,
+  int cborLen,
+  ffi.Pointer<ffi.Uint8> expectedOriginPtr,
+  int expectedOriginLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_contact_card_sign(
+  ffi.Pointer<ffi.Uint8> personaSeedPtr,
+  int personaSeedLen,
+  ffi.Pointer<ffi.Uint8> devicePkPtr,
+  int devicePkLen,
+  ffi.Pointer<ffi.Uint8> reqJsonPtr,
+  int reqJsonLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_contact_card_to_uri(
+  ffi.Pointer<ffi.Uint8> cborPtr,
+  int cborLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outUriBuf,
+  ffi.Pointer<ffi.Size> outUriLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_contact_card_from_uri(
+  ffi.Pointer<ffi.Uint8> uriPtr,
+  int uriLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_contact_card_from_bytes(
+  ffi.Pointer<ffi.Uint8> cborPtr,
+  int cborLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_verify_claimed_key_package(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> cardCborPtr,
+  int cardCborLen,
+  ffi.Pointer<ffi.Uint8> kpPtr,
+  int kpLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_post_frame_req_encode(
+  ffi.Pointer<ffi.Uint8> metaJsonPtr,
+  int metaJsonLen,
+  ffi.Pointer<ffi.Uint8> framePtr,
+  int frameLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_post_frame_req_decode(
+  ffi.Pointer<ffi.Uint8> cborPtr,
+  int cborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_ws_client_msg_encode(
+  ffi.Pointer<ffi.Uint8> jsonPtr,
+  int jsonLen,
+  ffi.Pointer<ffi.Uint8> authCborPtr,
+  int authCborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_ws_server_msg_decode(
+  ffi.Pointer<ffi.Uint8> cborPtr,
+  int cborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Uint32,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+  )
+>()
+external int mesh_chat_device_outbox_register(
+  ffi.Pointer<ffi.Void> devicePtr,
+  int outboxSeq,
+  int frameClass,
+  ffi.Pointer<ffi.Uint8> frameIdPtr,
+  int frameIdLen,
+  ffi.Pointer<ffi.Uint8> destsJsonPtr,
+  int destsJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_device_outbox_on_enqueued(
+  ffi.Pointer<ffi.Void> devicePtr,
+  int outboxSeq,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> bootIdPtr,
+  int bootIdLen,
+  int relaySeq,
+  ffi.Pointer<ffi.Uint8> outRetired,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_device_outbox_confirm_delivered(
+  ffi.Pointer<ffi.Void> devicePtr,
+  int outboxSeq,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> outRetired,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_on_cursor_expired(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> newBootIdPtr,
+  int newBootIdLen,
+  int oldestSeq,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_resume(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_unrouted(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_relay_cursor_get(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+  )
+>()
+external int mesh_chat_device_relay_cursor_advance_expiry(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> bootIdPtr,
+  int bootIdLen,
+  int oldestSeq,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_process_mailbox_frame(
+  ffi.Pointer<ffi.Void> groupHandle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> bootIdPtr,
+  int bootIdLen,
+  int expectedNextSeq,
+  int seq,
+  ffi.Pointer<ffi.Uint8> framePtr,
+  int frameLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
 /// Internal helpers for FFI error handling and buffer management.
 abstract final class MeshChatBindings {
   static const int ok = 0;

@@ -24,6 +24,14 @@ Pure-Dart bindings for [`mesh-chat`](https://crates.io/crates/mesh-chat) using D
 - **History Bundle Import (`ChatGroupHandle.importHistoryBundle`)**:
   - Transactional import of verified `HistoryBundle` pages into a group's causal history. (Slice 2 covers lazy blobs and `importHistoryBundle`; `BackfillExporter` and `PendingBackfillRequest` await `Signer`-based device constructors in `mesh-chat` `0.1.1`.)
 
+## Features (Slice 3)
+
+- **Relay Transport Protocol (`TransportProtocol`, `ChatDeviceTransport`, `ChatGroupMailboxTransport`)**:
+  - `mailboxId`, `tokenHash`, `AuthProof` signing/verification, `ContactCard` signing/`mesh://invite/v1/...` URI encoding/decoding, `verifyClaimedKeyPackage`, canonical CBOR `PostFrameReq` and `WsClientMessage`/`WsServerMessage` codecs.
+  - Vault-backed `OutboxTracker` (`registerOutboxObligation`, `outboxOnEnqueued`, `confirmOutboxDelivered`, `outboxOnCursorExpired`, `resumeOutbox`, `unroutedOutboxFrames`), `RelayCursor` (`relayCursor`, `advanceRelayCursorForExpiry`), and `ChatGroupHandle.processMailboxFrame`.
+- **Pure-Dart Async Relay Client (`RelayClient`, `WsMailboxSession`)**:
+  - `dart:io` `HttpClient` and `WebSocket` implementation enforcing `https://`/`wss://` by default (with `RelayClient.insecureLoopback` for local harnesses), disabled redirects, bounded response reads, and timeouts.
+
 ## Concurrency & Secret Handling
 
 - Native handles wrap synchronous `redb` / OpenMLS state without internal locking. In GUI applications (such as Flutter), run all `ChatDevice` and `ChatGroupHandle` operations on a single dedicated background `Isolate`.

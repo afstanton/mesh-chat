@@ -10,6 +10,7 @@ import 'models.dart';
 
 part 'blobs.dart';
 part 'group.dart';
+part 'transport.dart';
 
 /// Encrypted device installation holding an OpenMLS provider, leaf keypair,
 /// and persona-signed device authorization.

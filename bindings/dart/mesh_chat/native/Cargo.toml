@@ -9,9 +9,10 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 bao-tree = { version = "0.17.0", default-features = false }
+base64 = "0.22"
 blake3 = "1.8"
 ed25519-dalek = "2.1"
-mesh-chat = { version = "0.1.0", default-features = true }
+mesh-chat = { version = "0.1.0", default-features = true, features = ["transport-protocol"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 zeroize = "1.8"

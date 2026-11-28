@@ -69,3 +69,21 @@ final class TooLargeException extends MeshChatException {
 final class DisposedException extends MeshChatException {
   const DisposedException(super.message);
 }
+
+/// Thrown when an HTTP or WebSocket relay transport operation fails.
+final class RelayException extends MeshChatException {
+  /// Creates a [RelayException] with [message], optional HTTP [statusCode],
+  /// and whether the failure is [retryable].
+  const RelayException(
+    super.message, {
+    this.statusCode,
+    this.retryable = false,
+  });
+
+  /// Optional HTTP status code returned by the relay.
+  final int? statusCode;
+
+  /// Whether this transport failure is transient/retryable (e.g. HTTP 429/5xx,
+  /// timeout, or socket error).
+  final bool retryable;
+}
