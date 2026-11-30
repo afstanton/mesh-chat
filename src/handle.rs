@@ -487,6 +487,7 @@ impl ChatDevice {
     }
 
     /// Sign `payload` with this device's vault-resident Ed25519 MLS leaf key.
+    #[cfg(any(feature = "blobs", feature = "transport-protocol"))]
     pub(crate) fn sign_with_device_key(&self, payload: &[u8]) -> Result<[u8; 64], HandleError> {
         use openmls_traits::signatures::Signer as _;
         let sig = self
