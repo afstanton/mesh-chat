@@ -1971,4 +1971,388 @@ void main() {
       }
     },
   );
+
+  test(
+    'ChatDevice.openExisting reloads without personaSeed and leaves missing paths untouched',
+    () {
+      final tempDir = Directory.systemTemp.createTempSync('mesh_chat_open_ex_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final mk = Uint8List.fromList(List.filled(32, 0x11));
+      final personaSeed = Uint8List.fromList(List.filled(32, 0x22));
+      final missingPath = '${tempDir.path}/missing.redb';
+
+      expect(
+        () => ChatDevice.openExisting(dbPath: missingPath, masterKey: mk),
+        throwsA(isA<RetryableProtocolException>()),
+      );
+      expect(File(missingPath).existsSync(), isFalse);
+
+      final dbPath = '${tempDir.path}/dev.redb';
+      final dev = ChatDevice.openOrCreate(
+        dbPath: dbPath,
+        masterKey: mk,
+        personaSeed: personaSeed,
+        issuedSeq: 1,
+      );
+      final personaPk = dev.personaPk;
+      final devPk = dev.deviceMlsPk;
+      dev.dispose();
+
+      final reopened = ChatDevice.openExisting(dbPath: dbPath, masterKey: mk);
+      expect(reopened.personaPk, personaPk);
+      expect(reopened.deviceMlsPk, devPk);
+      reopened.dispose();
+    },
+  );
+
+  test(
+    'RelayClient authenticates HTTP and WebSocket sessions using authDevice',
+    () async {
+      final tempDir = Directory.systemTemp.createTempSync(
+        'mesh_chat_auth_dev_',
+      );
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final dev = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/dev.redb',
+        masterKey: Uint8List.fromList(List.filled(32, 0x31)),
+        personaSeed: Uint8List.fromList(List.filled(32, 0x11)),
+        issuedSeq: 1,
+      );
+      final mbox = TransportProtocol.mailboxId(dev.deviceMlsPk);
+      final nonce = Uint8List.fromList(List.filled(32, 0x88));
+      final bootId = Uint8List.fromList(List.filled(16, 0x77));
+
+      Uint8List cborText(String s) {
+        final b = utf8.encode(s);
+        return Uint8List.fromList([0x60 + b.length, ...b]);
+      }
+
+      Uint8List cborBytes(List<int> bytes) {
+        if (bytes.length < 24) {
+          return Uint8List.fromList([0x40 + bytes.length, ...bytes]);
+        }
+        return Uint8List.fromList([0x58, bytes.length, ...bytes]);
+      }
+
+      Uint8List uintCbor(int v) => Uint8List.fromList([
+        0x1A,
+        (v >> 24) & 0xFF,
+        (v >> 16) & 0xFF,
+        (v >> 8) & 0xFF,
+        v & 0xFF,
+      ]);
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final origin = 'http://127.0.0.1:${server.port}';
+      final wsUrl = 'ws://127.0.0.1:${server.port}/ws';
+      var registered = false;
+
+      final sub = server.listen((HttpRequest req) async {
+        if (req.uri.path == '/auth/challenge' && req.method == 'POST') {
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(
+            jsonEncode(<String, Object?>{
+              'nonce': nonce.toList(),
+              'expires_at': 2000000000,
+            }),
+          );
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/tokens/register' && req.method == 'POST') {
+          final authHeader = req.headers.value('x-mesh-auth')!;
+          final pad = (4 - authHeader.length % 4) % 4;
+          final proofCbor = base64Url.decode('$authHeader${'=' * pad}');
+          final verified = TransportProtocol.verifyAuthProof(
+            authProofCbor: Uint8List.fromList(proofCbor),
+            expectedOrigin: origin,
+          );
+          expect(verified.devicePk, dev.deviceMlsPk);
+          registered = true;
+          await req.drain<void>();
+          req.response.statusCode = 200;
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/ws' &&
+            WebSocketTransformer.isUpgradeRequest(req)) {
+          final ws = await WebSocketTransformer.upgrade(req);
+          ws.add(
+            Uint8List.fromList([
+              0xA1,
+              ...cborText('Challenge'),
+              0xA3,
+              ...cborText('nonce'),
+              ...cborBytes(nonce),
+              ...cborText('expires_at'),
+              ...uintCbor(2000000000),
+              ...cborText('boot_id'),
+              ...cborBytes(bootId),
+            ]),
+          );
+          var step = 0;
+          ws.listen((msg) async {
+            if (msg is! List<int>) return;
+            step++;
+            if (step == 1) {
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Authenticated'),
+                  0xA1,
+                  ...cborText('mailbox_id'),
+                  ...cborBytes(mbox),
+                ]),
+              );
+            } else if (step == 2) {
+              ws.add(
+                Uint8List.fromList([
+                  0xA1,
+                  ...cborText('Subscribed'),
+                  0xA2,
+                  ...cborText('boot_id'),
+                  ...cborBytes(bootId),
+                  ...cborText('latest_seq'),
+                  0x00,
+                ]),
+              );
+            }
+          });
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = RelayClient.insecureLoopback(origin: origin, wsUrl: wsUrl);
+      try {
+        await client.registerToken(
+          authDevice: dev,
+          tokenHash: TransportProtocol.tokenHash(Uint8List.fromList([1, 2, 3])),
+          kind: const ContactKnockToken(
+            maxClaims: 1,
+            maxWelcomes: 1,
+            expiresAt: 2000000000,
+          ),
+        );
+        expect(registered, isTrue);
+
+        final (wsSession, subMsg) = await client.connectWs(
+          authDevice: dev,
+          sinceSeq: 0,
+        );
+        expect(subMsg, isA<WsSubscribedMessage>());
+        expect(wsSession.mailboxId, mbox);
+        await wsSession.close();
+      } finally {
+        client.close(force: true);
+        await sub.cancel();
+        await server.close(force: true);
+        dev.dispose();
+      }
+    },
+  );
+
+  test(
+    'End-to-end D1 -> D2 HPKE history backfill via BackfillExporter and PendingBackfillRequest',
+    () {
+      final tempDir = Directory.systemTemp.createTempSync(
+        'mesh_chat_backfill_',
+      );
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final persona = Uint8List.fromList(List.filled(32, 0x11));
+      final peerPersona = Uint8List.fromList(List.filled(32, 0x22));
+      final mk1 = Uint8List.fromList(List.filled(32, 0x31));
+      final mk2 = Uint8List.fromList(List.filled(32, 0x32));
+      final mkPeer = Uint8List.fromList(List.filled(32, 0x33));
+
+      final d1 = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/d1.redb',
+        masterKey: mk1,
+        personaSeed: persona,
+        issuedSeq: 1,
+      );
+      final d2 = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/d2.redb',
+        masterKey: mk2,
+        personaSeed: persona,
+        issuedSeq: 2,
+      );
+      final peer = ChatDevice.openOrCreate(
+        dbPath: '${tempDir.path}/peer.redb',
+        masterKey: mkPeer,
+        personaSeed: peerPersona,
+        issuedSeq: 1,
+      );
+
+      final d2Kp = d2.createKeyPackage();
+      final peerKp = peer.createKeyPackage();
+      final groupId = Uint8List.fromList(utf8.encode('dart-backfill-e2e'));
+      final roster = [d1.personaPk, peer.personaPk];
+
+      final d1Group = ChatGroupHandle.create(
+        device: d1,
+        groupId: groupId,
+        rosterPersonaPks: roster,
+      );
+      d1Group.addLeaves(keyPackages: [peerKp], rosterPersonaPks: roster);
+      d1Group.sendChat(text: 'history message 1');
+      d1Group.sendChat(text: 'history message 2');
+      final addD2 = d1Group.addLeaves(
+        keyPackages: [d2Kp],
+        rosterPersonaPks: roster,
+      );
+      final d2JoinEpoch = d1Group.epoch;
+
+      final d2Group = ChatGroupHandle.joinFromWelcome(
+        device: d2,
+        welcomeFrame: addD2.welcomeFrame,
+        expectedGroupId: groupId,
+        rosterPersonaPks: roster,
+      );
+
+      final exporter = BackfillExporter.fromDevice(d1);
+      exporter.setGroupOptIn(
+        groupId: groupId,
+        enabled: true,
+        historyFromEpoch: 0,
+      );
+      expect(exporter.pushGroupArchive(d1Group), 2);
+      expect(exporter.pushGroupArchive(d1Group), 0);
+      expect(
+        () => exporter.pushGroupArchive(d2Group),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+
+      const now = 1700000000;
+      final createdReq = PendingBackfillRequest.createForDevice(
+        device: d2,
+        groupId: groupId,
+        d2JoinEpoch: d2JoinEpoch,
+        expiresAt: now + 600,
+      );
+      expect(
+        () => exporter.serveRequest(
+          group: d2Group,
+          requestBytes: createdReq.requestBytes,
+          rosterPersonaPks: roster,
+          now: now,
+          offerTtlSecs: 600,
+        ),
+        throwsA(isA<InvalidArgumentsException>()),
+      );
+      final offerBytes = exporter.serveRequest(
+        group: d1Group,
+        requestBytes: createdReq.requestBytes,
+        rosterPersonaPks: roster,
+        now: now,
+        offerTtlSecs: 600,
+      );
+      final pointerCbor = createdReq.pending.unsealOffer(
+        offerBytes: offerBytes,
+        now: now,
+      );
+      final ptrMeta = BlobEncoder.inspectPointer(pointerCbor);
+
+      final puller = BlobPuller.start(pointerCbor: pointerCbor);
+      while (!puller.isComplete) {
+        for (final req in puller.nextRequests(
+          maxBatch: 4,
+          maxChunksPerRange: 16,
+        )) {
+          final bao = exporter.serveRange(
+            blobHash: ptrMeta.blobHash,
+            startChunk: req.startChunk,
+            chunkCount: req.chunkCount,
+          );
+          puller.ingestRange(
+            startChunk: req.startChunk,
+            chunkCount: req.chunkCount,
+            baoBytes: bao,
+          );
+        }
+      }
+      final bundleBytes = puller.finish();
+      final applied = d2Group.importHistoryBundle(
+        personaJoinEpoch: 0,
+        bundleBytes: bundleBytes,
+      );
+      expect(applied.importedCount, 2);
+      expect(
+        d2Group.chatArchive().map((e) => e.text).toList(),
+        unorderedEquals(['history message 1', 'history message 2']),
+      );
+
+      exporter.completeOffer(ptrMeta.blobHash);
+      expect(exporter.pruneExpired(now + 1000), 0);
+
+      d1Group.sendChat(text: 'history message 3');
+      expect(exporter.pushGroupArchive(d1Group), 1);
+      expect(exporter.pushGroupArchive(d1Group), 0);
+
+      final capReqs = <PendingBackfillRequest>[];
+      for (var i = 0; i < 4; i++) {
+        final req = PendingBackfillRequest.createForDevice(
+          device: d2,
+          groupId: groupId,
+          d2JoinEpoch: d2JoinEpoch,
+          expiresAt: now + 600,
+        );
+        capReqs.add(req.pending);
+        exporter.serveRequest(
+          group: d1Group,
+          requestBytes: req.requestBytes,
+          rosterPersonaPks: roster,
+          now: now,
+          offerTtlSecs: 600,
+        );
+      }
+      final req5 = PendingBackfillRequest.createForDevice(
+        device: d2,
+        groupId: groupId,
+        d2JoinEpoch: d2JoinEpoch,
+        expiresAt: now + 1200,
+      );
+      expect(
+        () => exporter.serveRequest(
+          group: d1Group,
+          requestBytes: req5.requestBytes,
+          rosterPersonaPks: roster,
+          now: now,
+          offerTtlSecs: 600,
+        ),
+        throwsA(isA<TooLargeException>()),
+      );
+      // Advancing past offerTtlSecs prunes expired offers on serveRequest.
+      final offer5AfterPrune = exporter.serveRequest(
+        group: d1Group,
+        requestBytes: req5.requestBytes,
+        rosterPersonaPks: roster,
+        now: now + 700,
+        offerTtlSecs: 600,
+      );
+      final ptr5 = req5.pending.unsealOffer(
+        offerBytes: offer5AfterPrune,
+        now: now + 700,
+      );
+      final ptr5Meta = BlobEncoder.inspectPointer(ptr5);
+      exporter.completeOffer(ptr5Meta.blobHash);
+
+      req5.pending.dispose();
+      for (final pending in capReqs) {
+        pending.dispose();
+      }
+      puller.dispose();
+      createdReq.pending.dispose();
+      exporter.dispose();
+      d2Group.dispose();
+      d1Group.dispose();
+      peer.dispose();
+      d2.dispose();
+      d1.dispose();
+    },
+  );
 }

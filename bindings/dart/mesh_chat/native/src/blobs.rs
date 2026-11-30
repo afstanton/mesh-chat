@@ -1,32 +1,36 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bao_tree::io::outboard::PostOrderMemOutboard;
+use mesh_chat::StaticRoster;
 use mesh_chat::blobs::{
-    BAO_BLOCK_SIZE, BlobEncoder, BlobError, BlobKey, BlobPointer, BlobPuller, ChunkSource,
-    EncodedBlob, InMemoryChunkSource, SparseMemoryStore, VaultChunkStore,
+    BAO_BLOCK_SIZE, BackfillError, BackfillExporter, BlobEncoder, BlobError, BlobKey, BlobPointer,
+    BlobPuller, ChunkSource, EncodedBlob, HandleAdmissionProvider, InMemoryChunkSource,
+    PendingBackfillRequest, SparseMemoryStore, VaultChunkStore,
 };
 use mesh_chat::limits::{
-    MAX_BLOB_BYTES, MAX_BLOB_POINTER_BYTES, MAX_CHECKPOINT_BYTES, MAX_HISTORY_BUNDLE_BYTES,
-    MAX_MIME_BYTES, MAX_RANGE_CHUNKS, MAX_RANGE_RESPONSE_BYTES, expected_ciphertext_len,
-    total_chunks,
+    MAX_BACKFILL_REQUEST_BYTES, MAX_BLOB_BYTES, MAX_BLOB_POINTER_BYTES, MAX_CHECKPOINT_BYTES,
+    MAX_GROUP_ID_BYTES, MAX_HISTORY_BUNDLE_BYTES, MAX_HISTORY_OFFER_BYTES, MAX_MIME_BYTES,
+    MAX_RANGE_CHUNKS, MAX_RANGE_RESPONSE_BYTES, expected_ciphertext_len, total_chunks,
 };
 use mesh_chat::storage::FsChunkStore;
 use serde::Serialize;
 
 use crate::{
-    DeviceHandle, GroupHandle, MAX_PATH_BYTES, MESH_CHAT_ERR_INTERNAL, MESH_CHAT_ERR_INVALID_ARG,
-    MESH_CHAT_ERR_NOT_FOUND, MESH_CHAT_ERR_PANIC, MESH_CHAT_ERR_POISONED, MESH_CHAT_ERR_PROTOCOL,
-    MESH_CHAT_ERR_STORAGE, MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK, clear_last_error, encode_hex,
-    extract_panic_message, ffi_guard, ffi_guard_group_device, map_handle_error, read_bytes,
-    read_fixed_32, read_utf8, set_last_error, with_device_ref, with_group_mut_checked,
-    write_owned_bytes, write_two_owned_bytes,
+    DeviceHandle, GroupHandle, MAX_PATH_BYTES, MAX_ROSTER_MEMBERS, MESH_CHAT_ERR_AUTH,
+    MESH_CHAT_ERR_INTERNAL, MESH_CHAT_ERR_INVALID_ARG, MESH_CHAT_ERR_NOT_FOUND,
+    MESH_CHAT_ERR_PANIC, MESH_CHAT_ERR_POISONED, MESH_CHAT_ERR_PROTOCOL, MESH_CHAT_ERR_STORAGE,
+    MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK, clear_last_error, encode_hex, extract_panic_message,
+    ffi_guard, ffi_guard_device, ffi_guard_group_device, map_handle_error, poison_device,
+    poison_group, read_bytes, read_fixed_32, read_key_list_32, read_utf8, set_last_error,
+    with_device_ref, with_group_mut_checked, write_owned_bytes, write_two_owned_bytes,
 };
 
 const MAX_BLOB_PLAINTEXT_LEN: usize = MAX_BLOB_BYTES as usize;
+const MAX_ACTIVE_BACKFILL_OFFERS: usize = 4;
 
 static SHARED_CHUNK_STORES: OnceLock<Mutex<HashMap<PathBuf, Weak<FsChunkStore>>>> = OnceLock::new();
 
@@ -815,6 +819,633 @@ pub unsafe extern "C" fn mesh_chat_group_import_history_bundle(
                     write_owned_bytes(json, out_json_buf, out_json_len)
                 })
             }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Device-Backed History Backfill (BackfillExporter & PendingBackfillRequest)
+// ---------------------------------------------------------------------------
+
+struct BackfillExporterState {
+    exporter: BackfillExporter,
+    chunk_source: InMemoryChunkSource,
+    staged_records: BTreeMap<Vec<u8>, BTreeSet<[u8; 32]>>,
+    active_offers: usize,
+}
+
+pub struct BackfillExporterHandle {
+    owner_device_id: u64,
+    inner: Option<BackfillExporterState>,
+    poisoned: bool,
+}
+
+pub struct PendingBackfillRequestHandle {
+    owner_device_id: u64,
+    inner: Option<PendingBackfillRequest>,
+    poisoned: bool,
+}
+
+fn map_backfill_error(err: &BackfillError) -> i32 {
+    match err {
+        BackfillError::Auth(_) | BackfillError::DeviceMismatch | BackfillError::PersonaMismatch => {
+            MESH_CHAT_ERR_AUTH
+        }
+        BackfillError::Blob(b) => map_blob_error(b),
+        BackfillError::Cbor(mesh_chat::CborError::TooLarge { .. })
+        | BackfillError::RequestTooLarge(_)
+        | BackfillError::OfferTooLarge(_)
+        | BackfillError::BundleTooLarge(_) => MESH_CHAT_ERR_TOO_LARGE,
+        _ => MESH_CHAT_ERR_PROTOCOL,
+    }
+}
+
+fn ffi_guard_exporter(
+    op_name: &str,
+    handle: *mut BackfillExporterHandle,
+    f: impl FnOnce() -> i32,
+) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            if !handle.is_null() {
+                // SAFETY: caller guarantees `handle` is valid.
+                unsafe {
+                    (*handle).poisoned = true;
+                }
+            }
+            set_last_error(format!(
+                "panic in {op_name}: {}",
+                extract_panic_message(payload)
+            ));
+            MESH_CHAT_ERR_PANIC
+        }
+    }
+}
+
+fn ffi_guard_exporter_group_device(
+    op_name: &str,
+    handle: *mut BackfillExporterHandle,
+    group_handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    f: impl FnOnce() -> i32,
+) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            if !handle.is_null() {
+                // SAFETY: caller guarantees `handle` is valid.
+                unsafe {
+                    (*handle).poisoned = true;
+                }
+            }
+            poison_group(group_handle);
+            poison_device(device_handle);
+            set_last_error(format!(
+                "panic in {op_name}: {}",
+                extract_panic_message(payload)
+            ));
+            MESH_CHAT_ERR_PANIC
+        }
+    }
+}
+
+fn ffi_guard_backfill_req_device(
+    op_name: &str,
+    handle: *mut PendingBackfillRequestHandle,
+    device_handle: *mut DeviceHandle,
+    f: impl FnOnce() -> i32,
+) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            if !handle.is_null() {
+                // SAFETY: caller guarantees `handle` is valid.
+                unsafe {
+                    (*handle).poisoned = true;
+                }
+            }
+            poison_device(device_handle);
+            set_last_error(format!(
+                "panic in {op_name}: {}",
+                extract_panic_message(payload)
+            ));
+            MESH_CHAT_ERR_PANIC
+        }
+    }
+}
+
+fn with_exporter_mut<T>(
+    handle: *mut BackfillExporterHandle,
+    f: impl FnOnce(u64, &mut BackfillExporterState) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if handle.is_null() {
+        set_last_error("null BackfillExporterHandle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: caller guarantees `handle` is valid on the calling thread.
+    let wrapper = unsafe { &mut *handle };
+    if wrapper.poisoned {
+        set_last_error("BackfillExporterHandle is poisoned");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    let state = wrapper.inner.as_mut().ok_or_else(|| {
+        set_last_error("BackfillExporterHandle is disposed");
+        MESH_CHAT_ERR_INVALID_ARG
+    })?;
+    f(wrapper.owner_device_id, state)
+}
+
+fn with_backfill_req_mut<T>(
+    handle: *mut PendingBackfillRequestHandle,
+    f: impl FnOnce(u64, &mut PendingBackfillRequest) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if handle.is_null() {
+        set_last_error("null PendingBackfillRequestHandle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: caller guarantees `handle` is valid on the calling thread.
+    let wrapper = unsafe { &mut *handle };
+    if wrapper.poisoned {
+        set_last_error("PendingBackfillRequestHandle is poisoned");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    let req = wrapper.inner.as_mut().ok_or_else(|| {
+        set_last_error("PendingBackfillRequestHandle is disposed");
+        MESH_CHAT_ERR_INVALID_ARG
+    })?;
+    f(wrapper.owner_device_id, req)
+}
+
+/// Construct a [`BackfillExporterHandle`] directly from a vault-backed `ChatDevice`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_from_device(
+    device_handle: *mut DeviceHandle,
+    out_handle: *mut *mut BackfillExporterHandle,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_backfill_exporter_from_device",
+        device_handle,
+        || {
+            if out_handle.is_null() {
+                set_last_error("null out_handle");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            let res = with_device_ref(device_handle, |device_id, dev| {
+                let exporter = BackfillExporter::from_device(dev).map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_backfill_error(&e)
+                })?;
+                let boxed = Box::new(BackfillExporterHandle {
+                    owner_device_id: device_id,
+                    inner: Some(BackfillExporterState {
+                        exporter,
+                        chunk_source: InMemoryChunkSource::default(),
+                        staged_records: BTreeMap::new(),
+                        active_offers: 0,
+                    }),
+                    poisoned: false,
+                });
+                // SAFETY: `out_handle` checked non-null above.
+                unsafe {
+                    *out_handle = Box::into_raw(boxed);
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Free a [`BackfillExporterHandle`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_free(handle: *mut BackfillExporterHandle) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: caller transfers ownership back to Rust.
+            let _ = unsafe { Box::from_raw(handle) };
+        }));
+    }
+}
+
+/// Enable or disable backfill export for `group_id` starting at `history_from_epoch`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_set_group_opt_in(
+    handle: *mut BackfillExporterHandle,
+    group_id_ptr: *const u8,
+    group_id_len: usize,
+    enabled: u8,
+    history_from_epoch: u64,
+) -> i32 {
+    ffi_guard_exporter(
+        "mesh_chat_backfill_exporter_set_group_opt_in",
+        handle,
+        || {
+            let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
+                Ok(b) if !b.is_empty() => b.to_vec(),
+                Ok(_) => {
+                    set_last_error("group_id cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            match with_exporter_mut(handle, |_, state| {
+                state
+                    .exporter
+                    .set_group_opt_in(group_id, enabled != 0, history_from_epoch);
+                Ok(())
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Stage all non-`Control` envelopes from `group_handle.chat_archive()` into `exporter`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_push_group_archive(
+    handle: *mut BackfillExporterHandle,
+    device_handle: *mut DeviceHandle,
+    group_handle: *mut GroupHandle,
+    out_pushed: *mut u64,
+) -> i32 {
+    ffi_guard_exporter_group_device(
+        "mesh_chat_backfill_exporter_push_group_archive",
+        handle,
+        group_handle,
+        device_handle,
+        || {
+            if out_pushed.is_null() {
+                set_last_error("null out_pushed");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            let res = with_exporter_mut(handle, |owner_id, state| {
+                with_group_mut_checked(group_handle, device_handle, |grp| {
+                    with_device_ref(device_handle, |device_id, _| {
+                        if owner_id != device_id {
+                            set_last_error("backfill exporter does not belong to this device");
+                            return Err(MESH_CHAT_ERR_INVALID_ARG);
+                        }
+                        let group_id = grp.group_id().to_vec();
+                        let mut pushed = 0u64;
+                        let history = grp.history();
+                        let staged = state.staged_records.entry(group_id.clone()).or_default();
+                        for msg_id in history.released_order() {
+                            let Some(stored) = history.get(msg_id) else {
+                                continue;
+                            };
+                            let env = &stored.envelope;
+                            if matches!(env.channel, mesh_chat::Channel::Control) {
+                                continue;
+                            }
+                            if staged.contains(&env.msg_id) {
+                                continue;
+                            }
+                            state
+                                .exporter
+                                .push_record(group_id.clone(), env.clone())
+                                .map_err(|e| {
+                                    set_last_error(e.to_string());
+                                    map_backfill_error(&e)
+                                })?;
+                            staged.insert(env.msg_id);
+                            pushed = pushed.saturating_add(1);
+                        }
+                        // SAFETY: `out_pushed` checked non-null above.
+                        unsafe {
+                            *out_pushed = pushed;
+                        }
+                        Ok(())
+                    })
+                })
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Serve a `BackfillRequest` against `group_handle`'s admission state and return a signed `HistoryOffer`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_serve_request(
+    handle: *mut BackfillExporterHandle,
+    device_handle: *mut DeviceHandle,
+    group_handle: *mut GroupHandle,
+    req_ptr: *const u8,
+    req_len: usize,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    now: u64,
+    offer_ttl_secs: u64,
+    out_offer_buf: *mut *mut u8,
+    out_offer_len: *mut usize,
+) -> i32 {
+    ffi_guard_exporter_group_device(
+        "mesh_chat_backfill_exporter_serve_request",
+        handle,
+        group_handle,
+        device_handle,
+        || {
+            let req_bytes = match read_bytes(req_ptr, req_len, MAX_BACKFILL_REQUEST_BYTES) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    set_last_error("request bytes cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            let res = with_exporter_mut(handle, |owner_id, state| {
+                with_group_mut_checked(group_handle, device_handle, |grp| {
+                    with_device_ref(device_handle, |device_id, dev| {
+                        if owner_id != device_id {
+                            set_last_error("backfill exporter does not belong to this device");
+                            return Err(MESH_CHAT_ERR_INVALID_ARG);
+                        }
+                        let pruned = state
+                            .exporter
+                            .prune_expired_offers(now, &mut state.chunk_source);
+                        state.active_offers = state.active_offers.saturating_sub(pruned);
+                        if state.active_offers >= MAX_ACTIVE_BACKFILL_OFFERS {
+                            set_last_error(format!(
+                                "active backfill offer limit reached ({MAX_ACTIVE_BACKFILL_OFFERS})"
+                            ));
+                            return Err(MESH_CHAT_ERR_TOO_LARGE);
+                        }
+                        let mut roster = StaticRoster::from_members(roster_pks);
+                        roster.insert(dev.persona_pk());
+                        let admission = HandleAdmissionProvider::new(grp, &roster);
+                        let offer = state
+                            .exporter
+                            .serve_request(
+                                req_bytes,
+                                &roster,
+                                &admission,
+                                &dev.revocations,
+                                now,
+                                offer_ttl_secs,
+                                &mut state.chunk_source,
+                            )
+                            .map_err(|e| {
+                                set_last_error(e.to_string());
+                                map_backfill_error(&e)
+                            })?;
+                        state.active_offers = state.active_offers.saturating_add(1);
+                        write_owned_bytes(offer, out_offer_buf, out_offer_len)
+                    })
+                })
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Serve a Bao-verified range from the exporter's in-memory `InMemoryChunkSource`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_serve_range(
+    handle: *mut BackfillExporterHandle,
+    blob_hash_ptr: *const u8,
+    blob_hash_len: usize,
+    start_chunk: u64,
+    chunk_count: u64,
+    out_bao_buf: *mut *mut u8,
+    out_bao_len: *mut usize,
+) -> i32 {
+    ffi_guard_exporter("mesh_chat_backfill_exporter_serve_range", handle, || {
+        let blob_hash = match read_fixed_32(blob_hash_ptr, blob_hash_len, "blob_hash") {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        if chunk_count == 0 || chunk_count > MAX_RANGE_CHUNKS {
+            set_last_error(format!(
+                "chunk_count must be 1..={MAX_RANGE_CHUNKS}, got {chunk_count}"
+            ));
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        match with_exporter_mut(handle, |_, state| {
+            let bao = state
+                .chunk_source
+                .serve_range(&blob_hash, start_chunk, chunk_count)
+                .map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_blob_error(&e)
+                })?;
+            write_owned_bytes(bao, out_bao_buf, out_bao_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Mark an offer completed and remove its staged blob from the exporter's chunk source.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_complete_offer(
+    handle: *mut BackfillExporterHandle,
+    blob_hash_ptr: *const u8,
+    blob_hash_len: usize,
+) -> i32 {
+    ffi_guard_exporter("mesh_chat_backfill_exporter_complete_offer", handle, || {
+        let blob_hash = match read_fixed_32(blob_hash_ptr, blob_hash_len, "blob_hash") {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        match with_exporter_mut(handle, |_, state| {
+            state
+                .exporter
+                .complete_offer(&blob_hash, &mut state.chunk_source);
+            state.active_offers = state.active_offers.saturating_sub(1);
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Prune expired offers from the exporter's chunk source, returning the count pruned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_exporter_prune_expired(
+    handle: *mut BackfillExporterHandle,
+    now: u64,
+    out_pruned: *mut u64,
+) -> i32 {
+    ffi_guard_exporter("mesh_chat_backfill_exporter_prune_expired", handle, || {
+        if out_pruned.is_null() {
+            set_last_error("null out_pruned");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        match with_exporter_mut(handle, |_, state| {
+            let pruned = state
+                .exporter
+                .prune_expired_offers(now, &mut state.chunk_source);
+            state.active_offers = state.active_offers.saturating_sub(pruned);
+            // SAFETY: `out_pruned` checked non-null above.
+            unsafe {
+                *out_pruned = pruned as u64;
+            }
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Create a signed `BackfillRequest` and its `PendingBackfillRequestHandle` for `device_handle`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mesh_chat_backfill_request_create_for_device(
+    device_handle: *mut DeviceHandle,
+    group_id_ptr: *const u8,
+    group_id_len: usize,
+    d2_join_epoch: u64,
+    expires_at: u64,
+    cursor_ptr: *const u8,
+    cursor_len: usize,
+    out_handle: *mut *mut PendingBackfillRequestHandle,
+    out_req_buf: *mut *mut u8,
+    out_req_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_backfill_request_create_for_device",
+        device_handle,
+        || {
+            if out_handle.is_null() {
+                set_last_error("null out_handle");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
+                Ok(b) if !b.is_empty() => b.to_vec(),
+                Ok(_) => {
+                    set_last_error("group_id cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let cursor: Option<[u8; 32]> = if cursor_len == 0 {
+                if !cursor_ptr.is_null() {
+                    set_last_error("cursor cannot be empty when pointer is non-null");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                None
+            } else {
+                match read_fixed_32(cursor_ptr, cursor_len, "cursor") {
+                    Ok(c) => Some(c),
+                    Err(code) => return code,
+                }
+            };
+            let res = with_device_ref(device_handle, |device_id, dev| {
+                let (pending, req_bytes) = PendingBackfillRequest::create_for_device(
+                    dev,
+                    group_id,
+                    d2_join_epoch,
+                    expires_at,
+                    cursor,
+                )
+                .map_err(|e| {
+                    set_last_error(e.to_string());
+                    map_backfill_error(&e)
+                })?;
+                write_owned_bytes(req_bytes, out_req_buf, out_req_len)?;
+                let boxed = Box::new(PendingBackfillRequestHandle {
+                    owner_device_id: device_id,
+                    inner: Some(pending),
+                    poisoned: false,
+                });
+                // SAFETY: `out_handle` checked non-null above.
+                unsafe {
+                    *out_handle = Box::into_raw(boxed);
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Free a [`PendingBackfillRequestHandle`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_request_free(
+    handle: *mut PendingBackfillRequestHandle,
+) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: caller transfers ownership back to Rust.
+            let _ = unsafe { Box::from_raw(handle) };
+        }));
+    }
+}
+
+/// Verify and HPKE-unseal a `HistoryOffer`, returning canonical CBOR `BlobPointer` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_backfill_request_unseal_offer(
+    handle: *mut PendingBackfillRequestHandle,
+    device_handle: *mut DeviceHandle,
+    offer_ptr: *const u8,
+    offer_len: usize,
+    now: u64,
+    out_ptr_cbor_buf: *mut *mut u8,
+    out_ptr_cbor_len: *mut usize,
+) -> i32 {
+    ffi_guard_backfill_req_device(
+        "mesh_chat_backfill_request_unseal_offer",
+        handle,
+        device_handle,
+        || {
+            let offer_bytes = match read_bytes(offer_ptr, offer_len, MAX_HISTORY_OFFER_BYTES) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    set_last_error("offer bytes cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let res = with_backfill_req_mut(handle, |owner_id, pending| {
+                with_device_ref(device_handle, |device_id, dev| {
+                    if owner_id != device_id {
+                        set_last_error("backfill request does not belong to this device");
+                        return Err(MESH_CHAT_ERR_INVALID_ARG);
+                    }
+                    let mut ptr = pending
+                        .unseal_offer(offer_bytes, &dev.revocations, now)
+                        .map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_backfill_error(&e)
+                        })?;
+                    let cbor = ptr.to_bytes().map_err(|e| {
+                        ptr.zeroize_key();
+                        set_last_error(e.to_string());
+                        map_blob_error(&e)
+                    })?;
+                    ptr.zeroize_key();
+                    write_owned_bytes(cbor, out_ptr_cbor_buf, out_ptr_cbor_len)
+                })
+            });
+            match res {
                 Ok(()) => MESH_CHAT_OK,
                 Err(code) => code,
             }

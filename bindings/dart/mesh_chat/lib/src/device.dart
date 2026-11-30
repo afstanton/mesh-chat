@@ -132,6 +132,72 @@ class ChatDevice implements ffi.Finalizable {
     });
   }
 
+  /// Open an already-initialized encrypted `redb` device vault at [dbPath]
+  /// without requiring `personaSeed`.
+  ///
+  /// Never creates a vault file on a missing path. Anchor rollback semantics
+  /// match [ChatDevice.openOrCreate]. Callers should zeroize [masterKey] once
+  /// this call returns.
+  factory ChatDevice.openExisting({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+  }) {
+    final pathBytes = Uint8List.fromList(utf8.encode(dbPath));
+    if (pathBytes.isEmpty) {
+      throw const InvalidArgumentsException('dbPath cannot be empty');
+    }
+    if (pathBytes.length > maxPathBytes) {
+      throw const TooLargeException('dbPath exceeds 4096 UTF-8 bytes');
+    }
+    Uint8List? anchorBytes;
+    if (anchorPath != null) {
+      anchorBytes = Uint8List.fromList(utf8.encode(anchorPath));
+      if (anchorBytes.isEmpty) {
+        throw const InvalidArgumentsException('anchorPath cannot be empty');
+      }
+      if (anchorBytes.length > maxPathBytes) {
+        throw const TooLargeException('anchorPath exceeds 4096 UTF-8 bytes');
+      }
+    }
+    if (masterKey.length != 32) {
+      throw const InvalidArgumentsException(
+        'masterKey must be exactly 32 bytes',
+      );
+    }
+
+    return using((Arena arena) {
+      final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+      final anchorPtr = anchorBytes == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, anchorBytes);
+      final masterPtr = arena<ffi.Uint8>(32);
+      masterPtr.asTypedList(32).setAll(0, masterKey);
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      try {
+        final res = mesh_chat_device_open_existing(
+          pathPtr,
+          pathBytes.length,
+          anchorPtr,
+          anchorBytes?.length ?? 0,
+          masterPtr,
+          32,
+          outHandle,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to open existing device');
+      } finally {
+        masterPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+      final handle = outHandle.value;
+      if (handle == ffi.nullptr) {
+        throw const GenericMeshChatException(
+          'Native returned null device handle',
+        );
+      }
+      return ChatDevice._(handle);
+    });
+  }
+
   ffi.Pointer<ffi.Void> get _activeHandle {
     if (_disposed || _handle == ffi.nullptr) {
       throw const DisposedException('ChatDevice has been disposed');

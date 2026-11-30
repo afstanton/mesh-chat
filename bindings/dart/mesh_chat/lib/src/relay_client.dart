@@ -437,12 +437,41 @@ final class RelayClient {
     );
   }
 
-  Future<String> _authHeader(Uint8List deviceSeed) async {
-    final chal = await getChallenge();
-    final proofCbor = TransportProtocol.signAuthProof(
-      deviceSeed: deviceSeed,
-      nonce: chal.nonce,
+  Uint8List _signAuthProof({
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
+    required Uint8List nonce,
+    required int expiresAt,
+  }) {
+    if ((deviceSeed == null) == (authDevice == null)) {
+      throw const InvalidArgumentsException(
+        'Provide exactly one of deviceSeed or authDevice',
+      );
+    }
+    if (authDevice != null) {
+      return authDevice.signAuthProof(
+        nonce: nonce,
+        relayOrigin: origin,
+        expiresAt: expiresAt,
+      );
+    }
+    return TransportProtocol.signAuthProof(
+      deviceSeed: deviceSeed!,
+      nonce: nonce,
       relayOrigin: origin,
+      expiresAt: expiresAt,
+    );
+  }
+
+  Future<String> _authHeader({
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
+  }) async {
+    final chal = await getChallenge();
+    final proofCbor = _signAuthProof(
+      deviceSeed: deviceSeed,
+      authDevice: authDevice,
+      nonce: chal.nonce,
       expiresAt: chal.expiresAt,
     );
     return base64UrlEncode(proofCbor).replaceAll('=', '');
@@ -450,14 +479,18 @@ final class RelayClient {
 
   /// Register a capability token on the authenticated device's mailbox.
   Future<void> registerToken({
-    required Uint8List deviceSeed,
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
     required Uint8List tokenHash,
     required TokenKind kind,
   }) async {
     if (tokenHash.length != 32) {
       throw const InvalidArgumentsException('tokenHash must be 32 bytes');
     }
-    final auth = await _authHeader(deviceSeed);
+    final auth = await _authHeader(
+      deviceSeed: deviceSeed,
+      authDevice: authDevice,
+    );
     final body = utf8.encode(
       jsonEncode(<String, Object?>{
         'token_hash': tokenHash.toList(),
@@ -487,13 +520,17 @@ final class RelayClient {
 
   /// Revoke a previously registered capability token.
   Future<void> revokeToken({
-    required Uint8List deviceSeed,
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
     required Uint8List tokenHash,
   }) async {
     if (tokenHash.length != 32) {
       throw const InvalidArgumentsException('tokenHash must be 32 bytes');
     }
-    final auth = await _authHeader(deviceSeed);
+    final auth = await _authHeader(
+      deviceSeed: deviceSeed,
+      authDevice: authDevice,
+    );
     final body = utf8.encode(
       jsonEncode(<String, Object?>{'token_hash': tokenHash.toList()}),
     );
@@ -520,7 +557,8 @@ final class RelayClient {
 
   /// Upload serialized MLS `KeyPackage`s to the authenticated device's mailbox.
   Future<void> uploadKeyPackages({
-    required Uint8List deviceSeed,
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
     required List<Uint8List> packages,
   }) async {
     if (packages.isEmpty || packages.length > maxKeyPackagesPerUpload) {
@@ -531,7 +569,10 @@ final class RelayClient {
         throw const TooLargeException('each KeyPackage must be 1..=4096 bytes');
       }
     }
-    final auth = await _authHeader(deviceSeed);
+    final auth = await _authHeader(
+      deviceSeed: deviceSeed,
+      authDevice: authDevice,
+    );
     final body = utf8.encode(
       jsonEncode(<String, Object?>{
         'packages': packages.map((p) => p.toList()).toList(),
@@ -636,7 +677,8 @@ final class RelayClient {
 
   /// Upload encrypted blob ciphertext verified by BLAKE3 root hash on the relay.
   Future<void> putBlob({
-    required Uint8List deviceSeed,
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
     required Uint8List blobHash,
     required Uint8List ciphertext,
   }) async {
@@ -649,7 +691,10 @@ final class RelayClient {
     if (ciphertext.length > BlobEncoder.maxBlobBytes) {
       throw const TooLargeException('ciphertext exceeds maxBlobBytes (64 MiB)');
     }
-    final auth = await _authHeader(deviceSeed);
+    final auth = await _authHeader(
+      deviceSeed: deviceSeed,
+      authDevice: authDevice,
+    );
     await _withHttpRequest(
       method: 'PUT',
       path: '/blobs/${bytesToHex(blobHash)}',
@@ -708,14 +753,24 @@ final class RelayClient {
 
   /// Connect and authenticate a WebSocket mailbox session, subscribing from [sinceSeq].
   Future<(WsMailboxSession, WsServerMessage)> connectWs({
-    required Uint8List deviceSeed,
-    required Uint8List devicePk,
+    Uint8List? deviceSeed,
+    ChatDevice? authDevice,
+    Uint8List? devicePk,
     required int sinceSeq,
     Uint8List? clientBootId,
   }) async {
-    if (deviceSeed.length != 32 || devicePk.length != 32) {
+    if ((deviceSeed == null) == (authDevice == null)) {
       throw const InvalidArgumentsException(
-        'deviceSeed and devicePk must be 32 bytes',
+        'Provide exactly one of deviceSeed or authDevice',
+      );
+    }
+    if (deviceSeed != null && deviceSeed.length != 32) {
+      throw const InvalidArgumentsException('deviceSeed must be 32 bytes');
+    }
+    final resolvedPk = devicePk ?? authDevice?.deviceMlsPk;
+    if (resolvedPk == null || resolvedPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'devicePk (32 bytes) or authDevice is required',
       );
     }
     if (sinceSeq < 0) {
@@ -751,10 +806,10 @@ final class RelayClient {
         if (chal is! WsChallengeMessage) {
           throw RelayException('Expected WsServerMsg::Challenge, got $chal');
         }
-        final proofCbor = TransportProtocol.signAuthProof(
+        final proofCbor = _signAuthProof(
           deviceSeed: deviceSeed,
+          authDevice: authDevice,
           nonce: chal.nonce,
-          relayOrigin: origin,
           expiresAt: chal.expiresAt,
         );
         await ws.sendBinary(
@@ -768,7 +823,7 @@ final class RelayClient {
             'Expected WsServerMsg::Authenticated, got $authResp',
           );
         }
-        final expectedMbox = TransportProtocol.mailboxId(devicePk);
+        final expectedMbox = TransportProtocol.mailboxId(resolvedPk);
         if (!_bytesEqual(authResp.mailboxId, expectedMbox)) {
           throw const RelayException('Authenticated mailboxId mismatch');
         }

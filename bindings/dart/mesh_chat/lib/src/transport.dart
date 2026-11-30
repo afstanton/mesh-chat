@@ -903,6 +903,45 @@ abstract final class TransportProtocol {
 
 /// Vault-backed relay trust, outbox tracking, and cursor helpers on [ChatDevice].
 extension ChatDeviceTransport on ChatDevice {
+  /// Sign a relay `AuthProof` using this device's vault-resident MLS leaf key.
+  Uint8List signAuthProof({
+    required Uint8List nonce,
+    required String relayOrigin,
+    required int expiresAt,
+  }) {
+    final handle = _activeHandle;
+    if (nonce.length != 32) {
+      throw const InvalidArgumentsException('nonce must be 32 bytes');
+    }
+    if (expiresAt < 0) {
+      throw const InvalidArgumentsException('expiresAt cannot be negative');
+    }
+    final originBytes = Uint8List.fromList(utf8.encode(relayOrigin));
+    if (originBytes.isEmpty || originBytes.length > 512) {
+      throw const InvalidArgumentsException(
+        'relayOrigin must be 1..=512 UTF-8 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final noncePtr = MeshChatBindings.copyBytesToArena(arena, nonce);
+      final originPtr = MeshChatBindings.copyBytesToArena(arena, originBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_sign_auth_proof(
+        handle,
+        noncePtr,
+        32,
+        originPtr,
+        originBytes.length,
+        expiresAt,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to sign AuthProof on device');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
   /// Verify that [cardCbor] is valid at [now] and that [keyPackageBytes] matches
   /// the card's persona/device keys and is unrevoked in this device's registry.
   ClaimedKeyPackageAuth verifyClaimedKeyPackage({
@@ -1245,8 +1284,8 @@ extension ChatGroupMailboxTransport on ChatGroupHandle {
   /// without advancing the cursor on transient errors, and advances the cursor on
   /// permanent failures ([MailboxFrameRejectedPermanent]).
   ///
-  /// Note: On `mesh-chat` `0.1.0`, a `PendingMailboxIntent` journal ensures
-  /// crash-safe recovery between MLS state commit and `RelayCursor` commit.
+  /// Atomically commits both MLS/DAG state and `RelayCursor` in a single
+  /// encrypted vault transaction via `receive_frame_with_relay_cursor`.
   /// Callers must route each inbound frame to the matching [ChatGroupHandle]
   /// (and handle `FrameKind.welcome` frames via [ChatGroupHandle.joinFromWelcome]
   /// before calling `processMailboxFrame`).

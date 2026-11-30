@@ -505,7 +505,7 @@ pub(crate) fn check_group_active(
     Ok(())
 }
 
-fn poison_device(handle: *mut DeviceHandle) {
+pub(crate) fn poison_device(handle: *mut DeviceHandle) {
     if !handle.is_null() {
         // SAFETY: Only called from catch_unwind after a panic on `handle`.
         unsafe {
@@ -563,7 +563,7 @@ pub(crate) fn with_group_mut_checked<T>(
     f(grp)
 }
 
-fn poison_group(handle: *mut GroupHandle) {
+pub(crate) fn poison_group(handle: *mut GroupHandle) {
     if !handle.is_null() {
         // SAFETY: Only called from catch_unwind after a panic on `handle`.
         unsafe {
@@ -1413,6 +1413,79 @@ pub unsafe extern "C" fn mesh_chat_device_open_or_create(
         seed_bytes.zeroize();
 
         match ChatDevice::open_or_create(db_path, &master_key, anchor, &persona_key, issued_seq) {
+            Ok(device) => {
+                let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
+                let boxed = Box::new(DeviceHandle {
+                    device_id,
+                    next_group_gen: 0,
+                    active_group_generations: HashMap::new(),
+                    inner: Some(device),
+                    poisoned: false,
+                });
+                // SAFETY: `out_handle` checked non-null above.
+                unsafe {
+                    *out_handle = Box::into_raw(boxed);
+                }
+                MESH_CHAT_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                map_handle_error(&e)
+            }
+        }
+    })
+}
+
+/// Open an already-initialized encrypted device vault without requiring `persona_seed`.
+///
+/// Never creates a vault file on a missing path.
+///
+/// # Safety
+///
+/// - `db_path_ptr`, `master_key_ptr`, and `out_handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_open_existing(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    anchor_path_ptr: *const u8,
+    anchor_path_len: usize,
+    master_key_ptr: *const u8,
+    master_key_len: usize,
+    out_handle: *mut *mut DeviceHandle,
+) -> i32 {
+    ffi_guard("mesh_chat_device_open_existing", || {
+        if out_handle.is_null() {
+            set_last_error("null out_handle");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let db_path = match read_utf8(db_path_ptr, db_path_len, MAX_PATH_BYTES) {
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) => {
+                set_last_error("db_path cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let anchor: Option<Box<dyn AnchorProvider + Send + Sync>> = if anchor_path_len == 0 {
+            if !anchor_path_ptr.is_null() {
+                set_last_error("anchor_path cannot be empty when pointer is non-null");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            None
+        } else {
+            match read_utf8(anchor_path_ptr, anchor_path_len, MAX_PATH_BYTES) {
+                Ok(p) => Some(Box::new(FileAnchor::new(PathBuf::from(p)))),
+                Err(code) => return code,
+            }
+        };
+        let mut master_bytes = match read_fixed_32(master_key_ptr, master_key_len, "master_key") {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let master_key = MasterKey(master_bytes);
+        master_bytes.zeroize();
+
+        match ChatDevice::open_existing(db_path, &master_key, anchor) {
             Ok(device) => {
                 let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
                 let boxed = Box::new(DeviceHandle {

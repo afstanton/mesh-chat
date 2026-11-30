@@ -4,7 +4,7 @@ Pure-Dart bindings for [`mesh-chat`](https://crates.io/crates/mesh-chat) using D
 
 ## Features (Slice 1)
 
-- **Encrypted Device Vault (`ChatDevice`)**: Open/create `redb` encrypted storage (with optional `anchorPath` file-backed rollback protection), persona/device Ed25519 keys, MLS `KeyPackage` generation, and persistent `recordRevocation`.
+- **Encrypted Device Vault (`ChatDevice`)**: Open/create `redb` encrypted storage (`openOrCreate`, or `openExisting` without requiring `personaSeed` on restart, with optional `anchorPath` file-backed rollback protection), persona/device Ed25519 keys, MLS `KeyPackage` generation, and persistent `recordRevocation`.
 - **MLS Group Messaging & Governance (`ChatGroupHandle`)**:
   - `create`, `joinFromWelcome` (with `expectedGroupId`), `rejoinFromWelcome`, `load`, `epoch`, `groupId`, `isArchived`, `activeLeaves`.
   - `addLeaves`, `selfUpdateCommit`, `commitPendingProposals`, `leaveGroup`, `removePersona`, `revokeDevice`.
@@ -21,16 +21,16 @@ Pure-Dart bindings for [`mesh-chat`](https://crates.io/crates/mesh-chat) using D
 - **Lazy Encrypted Blobs (`BlobEncoder`, `BlobPuller`)**:
   - `BlobEncoder.encodeBytes`, `inspectPointer`, and `serveRange` (a stateless `O(blob size)` convenience/demo helper for chunked ChaCha20Poly1305 + Bao-verified range serving without needing the blob decryption key).
   - `BlobPuller` supporting both in-memory (`SparseMemoryStore`) and persistent `VaultChunkStore` (`FsChunkStore` + `EncryptedRedbStorage`) resumable pulls (`start`, `resume`, `nextRequests`, `ingestRange`, `saveProgress`, `finish`).
-- **History Bundle Import (`ChatGroupHandle.importHistoryBundle`)**:
-  - Transactional import of verified `HistoryBundle` pages into a group's causal history. (Slice 2 covers lazy blobs and `importHistoryBundle`; `BackfillExporter` and `PendingBackfillRequest` await `Signer`-based device constructors in `mesh-chat` `0.1.1`.)
+- **History Backfill (`BackfillExporter`, `PendingBackfillRequest`, `ChatGroupHandle.importHistoryBundle`)**:
+  - End-to-end D1→D2 HPKE-sealed history backfill (`BackfillExporter.fromDevice`, `PendingBackfillRequest.createForDevice`, `serveRequest`, `unsealOffer`, `serveRange`) and transactional `importHistoryBundle` into a group's causal history.
 
 ## Features (Slice 3)
 
 - **Relay Transport Protocol (`TransportProtocol`, `ChatDeviceTransport`, `ChatGroupMailboxTransport`)**:
-  - `mailboxId`, `tokenHash`, `AuthProof` signing/verification, `ContactCard` signing/`mesh://invite/v1/...` URI encoding/decoding, `verifyClaimedKeyPackage`, canonical CBOR `PostFrameReq` and `WsClientMessage`/`WsServerMessage` codecs.
-  - Vault-backed `OutboxTracker` (`registerOutboxObligation`, `outboxOnEnqueued`, `confirmOutboxDelivered`, `outboxOnCursorExpired`, `resumeOutbox`, `unroutedOutboxFrames`), `RelayCursor` (`relayCursor`, `advanceRelayCursorForExpiry`), and `ChatGroupHandle.processMailboxFrame`.
+  - `mailboxId`, `tokenHash`, `AuthProof` signing/verification (including vault-resident `ChatDevice.signAuthProof`), `ContactCard` signing/`mesh://invite/v1/...` URI encoding/decoding, `verifyClaimedKeyPackage`, canonical CBOR `PostFrameReq` and `WsClientMessage`/`WsServerMessage` codecs.
+  - Vault-backed `OutboxTracker` (`registerOutboxObligation`, `outboxOnEnqueued`, `confirmOutboxDelivered`, `outboxOnCursorExpired`, `resumeOutbox`, `unroutedOutboxFrames`), `RelayCursor` (`relayCursor`, `advanceRelayCursorForExpiry`), and single-transaction atomic `ChatGroupHandle.processMailboxFrame`.
 - **Pure-Dart Async Relay Client (`RelayClient`, `WsMailboxSession`)**:
-  - `dart:io` `HttpClient` and `WebSocket` implementation enforcing `https://`/`wss://` by default (with `RelayClient.insecureLoopback` for local harnesses), disabled redirects, bounded response reads, and timeouts.
+  - `dart:io` `HttpClient` and bounded RFC 6455 `_BoundedWebSocket` implementation enforcing `https://`/`wss://` by default (with `RelayClient.insecureLoopback` for local harnesses), disabled redirects, bounded response reads/WebSocket assembly, vault-resident `authDevice` signing, and timeouts.
 
 ## Concurrency & Secret Handling
 

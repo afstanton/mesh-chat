@@ -1532,6 +1532,212 @@ external int mesh_chat_group_process_mailbox_frame(
   ffi.Pointer<ffi.Size> outJsonLen,
 );
 
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+  )
+>()
+external int mesh_chat_device_open_existing(
+  ffi.Pointer<ffi.Uint8> dbPathPtr,
+  int dbPathLen,
+  ffi.Pointer<ffi.Uint8> anchorPathPtr,
+  int anchorPathLen,
+  ffi.Pointer<ffi.Uint8> masterKeyPtr,
+  int masterKeyLen,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_sign_auth_proof(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> noncePtr,
+  int nonceLen,
+  ffi.Pointer<ffi.Uint8> originPtr,
+  int originLen,
+  int expiresAt,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outCborBuf,
+  ffi.Pointer<ffi.Size> outCborLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Pointer<ffi.Void>>)
+>()
+external int mesh_chat_backfill_exporter_from_device(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>()
+external void mesh_chat_backfill_exporter_free(ffi.Pointer<ffi.Void> handle);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint8,
+    ffi.Uint64,
+  )
+>()
+external int mesh_chat_backfill_exporter_set_group_opt_in(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> groupIdPtr,
+  int groupIdLen,
+  int enabled,
+  int historyFromEpoch,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint64>,
+  )
+>()
+external int mesh_chat_backfill_exporter_push_group_archive(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Void> groupHandle,
+  ffi.Pointer<ffi.Uint64> outPushed,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_backfill_exporter_serve_request(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Void> groupHandle,
+  ffi.Pointer<ffi.Uint8> reqPtr,
+  int reqLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  int now,
+  int offerTtlSecs,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outOfferBuf,
+  ffi.Pointer<ffi.Size> outOfferLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_backfill_exporter_serve_range(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> blobHashPtr,
+  int blobHashLen,
+  int startChunk,
+  int chunkCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBaoBuf,
+  ffi.Pointer<ffi.Size> outBaoLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint8>, ffi.Size)
+>()
+external int mesh_chat_backfill_exporter_complete_offer(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint8> blobHashPtr,
+  int blobHashLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Uint64, ffi.Pointer<ffi.Uint64>)
+>()
+external int mesh_chat_backfill_exporter_prune_expired(
+  ffi.Pointer<ffi.Void> handle,
+  int now,
+  ffi.Pointer<ffi.Uint64> outPruned,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_backfill_request_create_for_device(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> groupIdPtr,
+  int groupIdLen,
+  int d2JoinEpoch,
+  int expiresAt,
+  ffi.Pointer<ffi.Uint8> cursorPtr,
+  int cursorLen,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outReqBuf,
+  ffi.Pointer<ffi.Size> outReqLen,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>()
+external void mesh_chat_backfill_request_free(ffi.Pointer<ffi.Void> handle);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_backfill_request_unseal_offer(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> offerPtr,
+  int offerLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outPtrCborBuf,
+  ffi.Pointer<ffi.Size> outPtrCborLen,
+);
+
 /// Internal helpers for FFI error handling and buffer management.
 abstract final class MeshChatBindings {
   static const int ok = 0;
@@ -1561,6 +1767,17 @@ abstract final class MeshChatBindings {
       ffi.Native.addressOf<
         ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
       >(mesh_chat_blob_puller_free);
+
+  static final ffi.Pointer<ffi.NativeFinalizerFunction>
+  backfillExporterFreePtr =
+      ffi.Native.addressOf<
+        ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
+      >(mesh_chat_backfill_exporter_free);
+
+  static final ffi.Pointer<ffi.NativeFinalizerFunction> backfillRequestFreePtr =
+      ffi.Native.addressOf<
+        ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>
+      >(mesh_chat_backfill_request_free);
 
   static String readLastError() {
     return using((Arena arena) {

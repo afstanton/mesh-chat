@@ -549,3 +549,381 @@ class BlobPuller implements ffi.Finalizable {
     });
   }
 }
+
+/// D1 multi-device history backfill exporter backed by a vault-resident [ChatDevice].
+///
+/// **State & Replay Note**: Exporter opt-ins, the replay table, active offers,
+/// and staged ciphertext are held in memory only for the lifetime of this
+/// handle. Requests should use short TTLs and the exporter should remain alive
+/// for the request TTL window.
+///
+/// **Concurrency Note**: Access only on the owning [ChatDevice]'s isolate.
+class BackfillExporter implements ffi.Finalizable {
+  /// Maximum canonical CBOR byte length of a serialized `BackfillRequest` (2 KiB).
+  static const int maxBackfillRequestBytes = 2 * 1024;
+
+  static final ffi.NativeFinalizer _finalizer = ffi.NativeFinalizer(
+    MeshChatBindings.backfillExporterFreePtr,
+  );
+
+  ffi.Pointer<ffi.Void> _handle;
+  final ChatDevice _device;
+  bool _disposed = false;
+
+  BackfillExporter._(this._handle, this._device) {
+    _finalizer.attach(this, _handle, detach: this);
+  }
+
+  /// Construct a [BackfillExporter] directly from [device] without extracting
+  /// raw Ed25519 private keys.
+  factory BackfillExporter.fromDevice(ChatDevice device) {
+    final devHandle = device._activeHandle;
+    return using((Arena arena) {
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      final res = mesh_chat_backfill_exporter_from_device(devHandle, outHandle);
+      MeshChatBindings.checkResult(res, 'Failed to create BackfillExporter');
+      return BackfillExporter._(outHandle.value, device);
+    });
+  }
+
+  ffi.Pointer<ffi.Void> get _activeHandle {
+    if (_disposed) {
+      throw const DisposedException('BackfillExporter has been disposed');
+    }
+    return _handle;
+  }
+
+  /// Release native exporter resources.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _finalizer.detach(this);
+    mesh_chat_backfill_exporter_free(_handle);
+    _handle = ffi.nullptr;
+  }
+
+  /// Enable or disable backfill export for [groupId] starting at [historyFromEpoch].
+  void setGroupOptIn({
+    required Uint8List groupId,
+    required bool enabled,
+    int historyFromEpoch = 0,
+  }) {
+    final handle = _activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > ChatDevice.maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds 64 bytes');
+    }
+    if (historyFromEpoch < 0) {
+      throw const InvalidArgumentsException(
+        'historyFromEpoch cannot be negative',
+      );
+    }
+    using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final res = mesh_chat_backfill_exporter_set_group_opt_in(
+        handle,
+        gidPtr,
+        groupId.length,
+        enabled ? 1 : 0,
+        historyFromEpoch,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to set backfill group opt-in');
+    });
+  }
+
+  /// Stage all non-`Control` envelopes from [group]'s chat archive into this exporter.
+  int pushGroupArchive(ChatGroupHandle group) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    final grpHandle = group._activeHandle;
+    return using((Arena arena) {
+      final outPushed = arena<ffi.Uint64>();
+      final res = mesh_chat_backfill_exporter_push_group_archive(
+        handle,
+        devHandle,
+        grpHandle,
+        outPushed,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to push group archive');
+      return outPushed.value;
+    });
+  }
+
+  /// Validate [requestBytes], enforce admission/revocation checks, stage the
+  /// resulting `HistoryBundle` in memory, and return a signed `HistoryOffer`.
+  ///
+  /// [now] defaults to the current UTC Unix timestamp in seconds. Callers
+  /// across devices should tolerate reasonable clock skew when setting TTLs.
+  Uint8List serveRequest({
+    required ChatGroupHandle group,
+    required Uint8List requestBytes,
+    required List<Uint8List> rosterPersonaPks,
+    int? now,
+    required int offerTtlSecs,
+  }) {
+    final effectiveNow = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    final grpHandle = group._activeHandle;
+    if (requestBytes.isEmpty) {
+      throw const InvalidArgumentsException('requestBytes cannot be empty');
+    }
+    if (requestBytes.length > maxBackfillRequestBytes) {
+      throw const TooLargeException('requestBytes exceeds 2 KiB');
+    }
+    if (rosterPersonaPks.length > ChatGroupHandle.maxGroupLeaves) {
+      throw const TooLargeException('rosterPersonaPks exceeds maxGroupLeaves');
+    }
+    if (effectiveNow < 0 || offerTtlSecs < 0) {
+      throw const InvalidArgumentsException(
+        'now and offerTtlSecs cannot be negative',
+      );
+    }
+    final rosterFlat = Uint8List(rosterPersonaPks.length * 32);
+    for (var i = 0; i < rosterPersonaPks.length; i++) {
+      final pk = rosterPersonaPks[i];
+      if (pk.length != 32) {
+        throw const InvalidArgumentsException(
+          'every roster personaPk must be 32 bytes',
+        );
+      }
+      rosterFlat.setRange(i * 32, (i + 1) * 32, pk);
+    }
+    return using((Arena arena) {
+      final reqPtr = MeshChatBindings.copyBytesToArena(arena, requestBytes);
+      final rosterPtr = MeshChatBindings.copyBytesToArena(arena, rosterFlat);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_backfill_exporter_serve_request(
+        handle,
+        devHandle,
+        grpHandle,
+        reqPtr,
+        requestBytes.length,
+        rosterPtr,
+        rosterPersonaPks.length,
+        effectiveNow,
+        offerTtlSecs,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to serve backfill request');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Serve a Bao-verified ciphertext range for [blobHash] from this exporter's
+  /// staged in-memory chunk source.
+  Uint8List serveRange({
+    required Uint8List blobHash,
+    required int startChunk,
+    required int chunkCount,
+  }) {
+    final handle = _activeHandle;
+    if (blobHash.length != 32) {
+      throw const InvalidArgumentsException('blobHash must be 32 bytes');
+    }
+    if (startChunk < 0 || chunkCount <= 0) {
+      throw const InvalidArgumentsException(
+        'startChunk >= 0 and chunkCount > 0 required',
+      );
+    }
+    if (chunkCount > BlobEncoder.maxRangeChunks) {
+      throw const TooLargeException('chunkCount exceeds maxRangeChunks (64)');
+    }
+    return using((Arena arena) {
+      final hashPtr = MeshChatBindings.copyBytesToArena(arena, blobHash);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_backfill_exporter_serve_range(
+        handle,
+        hashPtr,
+        32,
+        startChunk,
+        chunkCount,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to serve backfill range');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Mark an offer completed and remove its staged blob from memory.
+  void completeOffer(Uint8List blobHash) {
+    final handle = _activeHandle;
+    if (blobHash.length != 32) {
+      throw const InvalidArgumentsException('blobHash must be 32 bytes');
+    }
+    using((Arena arena) {
+      final hashPtr = MeshChatBindings.copyBytesToArena(arena, blobHash);
+      final res = mesh_chat_backfill_exporter_complete_offer(
+        handle,
+        hashPtr,
+        32,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to complete backfill offer');
+    });
+  }
+
+  /// Prune expired offers from memory, returning the number removed.
+  ///
+  /// [now] defaults to the current UTC Unix timestamp in seconds.
+  int pruneExpired([int? now]) {
+    final effectiveNow = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final handle = _activeHandle;
+    if (effectiveNow < 0) {
+      throw const InvalidArgumentsException('now cannot be negative');
+    }
+    return using((Arena arena) {
+      final outPruned = arena<ffi.Uint64>();
+      final res = mesh_chat_backfill_exporter_prune_expired(
+        handle,
+        effectiveNow,
+        outPruned,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to prune expired offers');
+      return outPruned.value;
+    });
+  }
+}
+
+/// Output of [PendingBackfillRequest.createForDevice].
+final class CreatedBackfillRequest {
+  const CreatedBackfillRequest({
+    required this.pending,
+    required this.requestBytes,
+  });
+
+  final PendingBackfillRequest pending;
+  final Uint8List requestBytes;
+}
+
+/// D2 pending backfill request holding its single-use ephemeral X25519 key.
+class PendingBackfillRequest implements ffi.Finalizable {
+  /// Maximum canonical CBOR byte length of a serialized `HistoryOffer` (4 KiB).
+  static const int maxHistoryOfferBytes = 4 * 1024;
+
+  static final ffi.NativeFinalizer _finalizer = ffi.NativeFinalizer(
+    MeshChatBindings.backfillRequestFreePtr,
+  );
+
+  ffi.Pointer<ffi.Void> _handle;
+  final ChatDevice _device;
+  bool _disposed = false;
+
+  PendingBackfillRequest._(this._handle, this._device) {
+    _finalizer.attach(this, _handle, detach: this);
+  }
+
+  /// Construct and sign a `BackfillRequest` directly from [device].
+  static CreatedBackfillRequest createForDevice({
+    required ChatDevice device,
+    required Uint8List groupId,
+    required int d2JoinEpoch,
+    required int expiresAt,
+    Uint8List? cursor,
+  }) {
+    final devHandle = device._activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > ChatDevice.maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds 64 bytes');
+    }
+    if (d2JoinEpoch < 0 || expiresAt < 0) {
+      throw const InvalidArgumentsException(
+        'd2JoinEpoch and expiresAt cannot be negative',
+      );
+    }
+    if (cursor != null && cursor.length != 32) {
+      throw const InvalidArgumentsException('cursor must be 32 bytes');
+    }
+    return using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final curPtr = cursor == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, cursor);
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      final outReqBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outReqLen = arena<ffi.Size>();
+      final res = mesh_chat_backfill_request_create_for_device(
+        devHandle,
+        gidPtr,
+        groupId.length,
+        d2JoinEpoch,
+        expiresAt,
+        curPtr,
+        cursor?.length ?? 0,
+        outHandle,
+        outReqBuf,
+        outReqLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to create BackfillRequest');
+      final pending = PendingBackfillRequest._(outHandle.value, device);
+      final reqBytes = MeshChatBindings.takeOwnedBytes(
+        outReqBuf.value,
+        outReqLen.value,
+      );
+      return CreatedBackfillRequest(pending: pending, requestBytes: reqBytes);
+    });
+  }
+
+  ffi.Pointer<ffi.Void> get _activeHandle {
+    if (_disposed) {
+      throw const DisposedException('PendingBackfillRequest has been disposed');
+    }
+    return _handle;
+  }
+
+  /// Release native request resources (and zeroize ephemeral X25519 key).
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _finalizer.detach(this);
+    mesh_chat_backfill_request_free(_handle);
+    _handle = ffi.nullptr;
+  }
+
+  /// Verify and HPKE-unseal [offerBytes], returning canonical CBOR `BlobPointer` bytes.
+  ///
+  /// [now] defaults to the current UTC Unix timestamp in seconds.
+  /// The returned bytes contain the symmetric `BlobKey`; callers own them and
+  /// should zeroize them when no longer needed.
+  Uint8List unsealOffer({required Uint8List offerBytes, int? now}) {
+    final effectiveNow = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (offerBytes.isEmpty) {
+      throw const InvalidArgumentsException('offerBytes cannot be empty');
+    }
+    if (offerBytes.length > maxHistoryOfferBytes) {
+      throw const TooLargeException('offerBytes exceeds 4 KiB');
+    }
+    if (effectiveNow < 0) {
+      throw const InvalidArgumentsException('now cannot be negative');
+    }
+    return using((Arena arena) {
+      final offerPtr = MeshChatBindings.copyBytesToArena(arena, offerBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_backfill_request_unseal_offer(
+        handle,
+        devHandle,
+        offerPtr,
+        offerBytes.length,
+        effectiveNow,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to unseal HistoryOffer');
+      return MeshChatBindings.takeOwnedBytes(
+        outBuf.value,
+        outLen.value,
+        secret: true,
+      );
+    });
+  }
+}

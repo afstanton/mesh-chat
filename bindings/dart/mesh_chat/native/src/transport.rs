@@ -26,22 +26,6 @@ const MAX_ORIGIN_BYTES: usize = 512;
 const MAX_INVITE_URI_BYTES: usize = 2048;
 const MAX_TRANSPORT_JSON_BYTES: usize = 1024 * 1024;
 const MAX_CAPABILITY_BYTES: usize = 4096;
-const RELAY_INTENT_META_PREFIX: &[u8] = b"mesh/chat/relay-intent/v1/";
-
-fn relay_intent_meta_key(mailbox_id: &[u8; 32]) -> Vec<u8> {
-    let mut key = Vec::with_capacity(RELAY_INTENT_META_PREFIX.len() + 32);
-    key.extend_from_slice(RELAY_INTENT_META_PREFIX);
-    key.extend_from_slice(mailbox_id);
-    key
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PendingMailboxIntent {
-    boot_id: [u8; 16],
-    seq: u64,
-    frame_hash: [u8; 32],
-    post_intent_commit_seq: u64,
-}
 
 fn load_relay_cursor(
     dev: &mesh_chat::ChatDevice,
@@ -61,82 +45,6 @@ fn load_relay_cursor(
             Err(MESH_CHAT_ERR_STORAGE)
         }
     }
-}
-
-fn merge_monotonic_cursor(
-    existing: Option<RelayCursor>,
-    boot_id: [u8; 16],
-    seq: u64,
-) -> RelayCursor {
-    match existing {
-        Some(cur) if cur.boot_id == boot_id && cur.last_seq >= seq => cur,
-        _ => RelayCursor {
-            boot_id,
-            last_seq: seq,
-        },
-    }
-}
-
-fn recover_pending_mailbox_intent(dev: &mesh_chat::ChatDevice, mbox: &[u8; 32]) -> Result<(), i32> {
-    let intent_key = relay_intent_meta_key(mbox);
-    let Some(intent_bytes) = dev.storage().get_group_meta(&intent_key).map_err(|e| {
-        set_last_error(e.to_string());
-        MESH_CHAT_ERR_STORAGE
-    })?
-    else {
-        return Ok(());
-    };
-    let intent: PendingMailboxIntent = from_det_slice(&intent_bytes, MAX_STORAGE_VALUE_BYTES)
-        .map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_PROTOCOL
-        })?;
-    let current_commit_seq = dev.storage().commit_seq().map_err(|e| {
-        set_last_error(e.to_string());
-        MESH_CHAT_ERR_STORAGE
-    })?;
-
-    if current_commit_seq > intent.post_intent_commit_seq {
-        let existing = load_relay_cursor(dev, mbox)?;
-        let recovered = merge_monotonic_cursor(existing, intent.boot_id, intent.seq);
-        let cursor_key = relay_cursor_meta_key(mbox);
-        let cursor_bytes = to_det_vec(&recovered).map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_PROTOCOL
-        })?;
-        let tx = dev.storage().begin_tx().map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-        dev.storage()
-            .put_group_meta(&cursor_key, cursor_bytes)
-            .map_err(|e| {
-                set_last_error(e.to_string());
-                MESH_CHAT_ERR_STORAGE
-            })?;
-        dev.storage().delete_group_meta(&intent_key).map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-        tx.commit().map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-    } else {
-        let tx = dev.storage().begin_tx().map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-        dev.storage().delete_group_meta(&intent_key).map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-        tx.commit().map_err(|e| {
-            set_last_error(e.to_string());
-            MESH_CHAT_ERR_STORAGE
-        })?;
-    }
-    Ok(())
 }
 
 fn map_protocol_error(err: &ProtocolError) -> i32 {
@@ -512,6 +420,51 @@ pub unsafe extern "C" fn mesh_chat_auth_proof_sign(
             }
         };
         match write_owned_bytes(bytes, out_cbor_buf, out_cbor_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sign an `AuthProof` using `device_ptr`'s vault-resident MLS leaf key and return canonical CBOR.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_sign_auth_proof(
+    device_ptr: *mut DeviceHandle,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    expires_at: u64,
+    out_cbor_buf: *mut *mut u8,
+    out_cbor_len: *mut usize,
+) -> i32 {
+    ffi_guard_device("mesh_chat_device_sign_auth_proof", device_ptr, || {
+        let nonce = match read_fixed_32(nonce_ptr, nonce_len, "nonce") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let origin = match read_utf8(origin_ptr, origin_len, MAX_ORIGIN_BYTES) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                set_last_error("relay_origin cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let res = with_device_ref(device_ptr, |_, dev| {
+            let proof = dev
+                .sign_auth_proof(nonce, origin, expires_at)
+                .map_err(|e| {
+                    set_last_error(e.to_string());
+                    MESH_CHAT_ERR_PROTOCOL
+                })?;
+            let bytes = proof.to_bytes().map_err(|e| {
+                set_last_error(e.to_string());
+                map_protocol_error(&e)
+            })?;
+            write_owned_bytes(bytes, out_cbor_buf, out_cbor_len)
+        });
+        match res {
             Ok(()) => MESH_CHAT_OK,
             Err(code) => code,
         }
@@ -1442,25 +1395,7 @@ pub unsafe extern "C" fn mesh_chat_device_relay_cursor_get(
             Err(code) => return code,
         };
         let res = with_device_ref(device_ptr, |_, dev| {
-            let mut cursor = load_relay_cursor(dev, &mbox)?;
-            let intent_key = relay_intent_meta_key(&mbox);
-            if let Some(intent_bytes) = dev.storage().get_group_meta(&intent_key).map_err(|e| {
-                set_last_error(e.to_string());
-                MESH_CHAT_ERR_STORAGE
-            })? {
-                let intent: PendingMailboxIntent =
-                    from_det_slice(&intent_bytes, MAX_STORAGE_VALUE_BYTES).map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_PROTOCOL
-                    })?;
-                let current_commit_seq = dev.storage().commit_seq().map_err(|e| {
-                    set_last_error(e.to_string());
-                    MESH_CHAT_ERR_STORAGE
-                })?;
-                if current_commit_seq > intent.post_intent_commit_seq {
-                    cursor = Some(merge_monotonic_cursor(cursor, intent.boot_id, intent.seq));
-                }
-            }
+            let cursor = load_relay_cursor(dev, &mbox)?;
             let cursor_dto = cursor.map(|c| RelayCursorDto {
                 boot_id_hex: encode_hex(&c.boot_id),
                 last_seq: c.last_seq,
@@ -1501,7 +1436,6 @@ pub unsafe extern "C" fn mesh_chat_device_relay_cursor_advance_expiry(
                 Err(code) => return code,
             };
             let res = with_device_mut(device_ptr, |_, dev| {
-                recover_pending_mailbox_intent(dev, &mbox)?;
                 let target_seq = oldest_seq.saturating_sub(1);
                 if let Some(existing) = load_relay_cursor(dev, &mbox)?
                     && existing.boot_id == boot_id
@@ -1588,9 +1522,7 @@ pub unsafe extern "C" fn mesh_chat_group_process_mailbox_frame(
                 };
             let out = with_group_mut_checked(handle, device_handle, |grp| {
                 with_device_mut(device_handle, |_, dev| {
-                    recover_pending_mailbox_intent(dev, &mbox)?;
                     let cursor_key = relay_cursor_meta_key(&mbox);
-                    let intent_key = relay_intent_meta_key(&mbox);
                     if let Some(existing) = load_relay_cursor(dev, &mbox)? {
                         if existing.boot_id == boot_id {
                             if seq <= existing.last_seq {
@@ -1626,66 +1558,16 @@ pub unsafe extern "C" fn mesh_chat_group_process_mailbox_frame(
                         boot_id,
                         last_seq: seq,
                     };
-                    let cursor_bytes = to_det_vec(&next_cursor).map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_PROTOCOL
-                    })?;
-
-                    // On mesh-chat 0.1.0, `receive_frame_with_meta` is `pub(crate)`.
-                    // Persist a crash-recovery intent journal (`post_intent_commit_seq`) before
-                    // calling `receive_frame` so a crash or second-tx failure before committing
-                    // `RelayCursor` is deterministically recovered on the next call.
-                    let base_commit_seq = dev.storage().commit_seq().map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_STORAGE
-                    })?;
-                    let intent = PendingMailboxIntent {
-                        boot_id,
-                        seq,
-                        frame_hash: *blake3::hash(frame).as_bytes(),
-                        post_intent_commit_seq: base_commit_seq.saturating_add(1),
-                    };
-                    let intent_bytes = to_det_vec(&intent).map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_PROTOCOL
-                    })?;
-                    let intent_tx = dev.storage().begin_tx().map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_STORAGE
-                    })?;
-                    dev.storage()
-                        .put_group_meta(&intent_key, intent_bytes)
-                        .map_err(|e| {
-                            set_last_error(e.to_string());
-                            MESH_CHAT_ERR_STORAGE
-                        })?;
-                    intent_tx.commit().map_err(|e| {
-                        set_last_error(e.to_string());
-                        MESH_CHAT_ERR_STORAGE
-                    })?;
-
                     let mut roster = StaticRoster::from_members(roster_pks);
                     roster.insert(dev.persona_pk());
-                    let outcome = match grp.receive_frame(dev, frame, &roster) {
+                    let outcome = match grp.receive_frame_with_relay_cursor(
+                        dev,
+                        frame,
+                        &roster,
+                        &mbox,
+                        &next_cursor,
+                    ) {
                         Ok(primary) => {
-                            let tx = dev.storage().begin_tx().map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
-                            dev.storage()
-                                .put_group_meta(&cursor_key, cursor_bytes)
-                                .map_err(|e| {
-                                    set_last_error(e.to_string());
-                                    MESH_CHAT_ERR_STORAGE
-                                })?;
-                            dev.storage().delete_group_meta(&intent_key).map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
-                            tx.commit().map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
                             let mut events = Vec::new();
                             events.push(ChatEventDto::from_domain(&primary));
                             for extra in grp.drain_events() {
@@ -1694,14 +1576,14 @@ pub unsafe extern "C" fn mesh_chat_group_process_mailbox_frame(
                             MailboxFrameOutcomeDto::Processed { events }
                         }
                         Err(err) if err.is_retryable() => {
-                            if let Ok(tx) = dev.storage().begin_tx() {
-                                let _ = dev.storage().delete_group_meta(&intent_key);
-                                let _ = tx.commit();
-                            }
                             set_last_error(err.to_string());
                             return Err(MESH_CHAT_ERR_RETRYABLE);
                         }
                         Err(perm_err) => {
+                            let cursor_bytes = to_det_vec(&next_cursor).map_err(|e| {
+                                set_last_error(e.to_string());
+                                MESH_CHAT_ERR_PROTOCOL
+                            })?;
                             let tx = dev.storage().begin_tx().map_err(|e| {
                                 set_last_error(e.to_string());
                                 MESH_CHAT_ERR_STORAGE
@@ -1712,10 +1594,6 @@ pub unsafe extern "C" fn mesh_chat_group_process_mailbox_frame(
                                     set_last_error(e.to_string());
                                     MESH_CHAT_ERR_STORAGE
                                 })?;
-                            dev.storage().delete_group_meta(&intent_key).map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
                             tx.commit().map_err(|e| {
                                 set_last_error(e.to_string());
                                 MESH_CHAT_ERR_STORAGE
@@ -2165,35 +2043,83 @@ mod tests {
         let mbox = [0xC1u8; 32];
         let boot_id = [0xD2u8; 16];
 
-        // Simulate writing PendingMailboxIntent and committing receive_frame, then crashing
-        // BEFORE committing RelayCursor.
-        with_group_mut_checked(bob_grp_ptr, bob, |bob_grp| {
-            with_device_mut(bob, |_, bob_dev| {
-                let base_seq = bob_dev.storage().commit_seq().unwrap();
-                let intent = PendingMailboxIntent {
-                    boot_id,
-                    seq: 1,
-                    frame_hash: *blake3::hash(&chat_frame).as_bytes(),
-                    post_intent_commit_seq: base_seq + 1,
-                };
-                let tx = bob_dev.storage().begin_tx().unwrap();
-                bob_dev
-                    .storage()
-                    .put_group_meta(&relay_intent_meta_key(&mbox), to_det_vec(&intent).unwrap())
-                    .unwrap();
-                tx.commit().unwrap();
+        // Test vault-resident AuthProof signing via mesh_chat_device_sign_auth_proof
+        let mut proof_ptr = std::ptr::null_mut();
+        let mut proof_len = 0usize;
+        let nonce = [0xEEu8; 32];
+        let origin = "https://relay.example.invalid";
+        assert_eq!(
+            unsafe {
+                mesh_chat_device_sign_auth_proof(
+                    bob,
+                    nonce.as_ptr(),
+                    nonce.len(),
+                    origin.as_ptr(),
+                    origin.len(),
+                    2_000_000_000,
+                    &mut proof_ptr,
+                    &mut proof_len,
+                )
+            },
+            MESH_CHAT_OK
+        );
+        let proof_cbor = unsafe { take_bytes(proof_ptr, proof_len) };
+        let proof = AuthProof::from_bytes(&proof_cbor).unwrap();
+        proof.verify(origin).unwrap();
 
-                let mut roster = StaticRoster::from_members(vec![alice_persona_pk, bob_persona_pk]);
-                roster.insert(bob_persona_pk);
-                bob_grp
-                    .receive_frame(bob_dev, &chat_frame, &roster)
-                    .unwrap();
-                Ok(())
-            })
-        })
-        .unwrap();
+        // Single-transaction atomic receive_frame_with_relay_cursor:
+        // 1. Sequence gap does not advance cursor.
+        let mut out_ptr = std::ptr::null_mut();
+        let mut out_len = 0usize;
+        assert_ne!(
+            unsafe {
+                mesh_chat_group_process_mailbox_frame(
+                    bob_grp_ptr,
+                    bob,
+                    mbox.as_ptr(),
+                    mbox.len(),
+                    boot_id.as_ptr(),
+                    boot_id.len(),
+                    1,
+                    2,
+                    chat_frame.as_ptr(),
+                    chat_frame.len(),
+                    alice_persona_pk.as_ptr(),
+                    1,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            },
+            MESH_CHAT_OK
+        );
 
-        // Reading RelayCursor reports the recovered cursor seq 1
+        // 2. Valid seq 1 commits MLS state and RelayCursor atomically
+        assert_eq!(
+            unsafe {
+                mesh_chat_group_process_mailbox_frame(
+                    bob_grp_ptr,
+                    bob,
+                    mbox.as_ptr(),
+                    mbox.len(),
+                    boot_id.as_ptr(),
+                    boot_id.len(),
+                    1,
+                    1,
+                    chat_frame.as_ptr(),
+                    chat_frame.len(),
+                    alice_persona_pk.as_ptr(),
+                    1,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            },
+            MESH_CHAT_OK
+        );
+        let out_json1 = unsafe { take_bytes(out_ptr, out_len) };
+        let v1: serde_json::Value = serde_json::from_slice(&out_json1).unwrap();
+        assert_eq!(v1["outcome"], "processed");
+
+        // Reading RelayCursor reports seq 1
         let mut cursor_ptr = std::ptr::null_mut();
         let mut cursor_len = 0usize;
         assert_eq!(
@@ -2212,9 +2138,7 @@ mod tests {
         let cursor_val: serde_json::Value = serde_json::from_slice(&cursor_json).unwrap();
         assert_eq!(cursor_val["lastSeq"], 1);
 
-        // Redelivering seq 1 recovers intent -> updates cursor -> returns alreadyProcessed
-        let mut out_ptr = std::ptr::null_mut();
-        let mut out_len = 0usize;
+        // Redelivering seq 1 returns alreadyProcessed
         assert_eq!(
             unsafe {
                 mesh_chat_group_process_mailbox_frame(
@@ -2224,7 +2148,7 @@ mod tests {
                     mbox.len(),
                     boot_id.as_ptr(),
                     boot_id.len(),
-                    1,
+                    2,
                     1,
                     chat_frame.as_ptr(),
                     chat_frame.len(),

@@ -1259,9 +1259,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mesh-chat"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e920cfa4fc0af83f9539636aeafe6ae88f17d40d649f4f2b9b1bedb994a28631"
+checksum = "6540c5454ae6b8bdbc8a2f799bf0b8355eb28a7087aab8ff0ddc3bec1df1461e"
 dependencies = [
  "bao-tree",
  "base64",
@@ -1308,7 +1308,7 @@ dependencies = [
 
 [[package]]
 name = "mesh_chat_ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bao-tree",
  "base64",
