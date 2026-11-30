@@ -1,4 +1,4 @@
-/// Base class for all `mesh_chat` exceptions.
+/// Base class for all `mesh_chat_dart` exceptions.
 sealed class MeshChatException implements Exception {
   /// Creates a [MeshChatException] with the given [message].
   const MeshChatException(this.message);

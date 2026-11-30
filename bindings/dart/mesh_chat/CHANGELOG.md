@@ -1,5 +1,6 @@
 ## 0.1.1
 
+- Published on pub.dev as `mesh_chat_dart`.
 - Upgraded native dependency to `mesh-chat 0.1.1`.
 - Added `ChatDevice.openExisting`, vault-resident `ChatDevice.signAuthProof`, and `RelayClient(authDevice: ...)`.
 - Switched `ChatGroupHandle.processMailboxFrame` to single-transaction `receive_frame_with_relay_cursor`.

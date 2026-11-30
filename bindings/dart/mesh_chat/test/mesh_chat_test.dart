@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:mesh_chat/mesh_chat.dart';
+import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 import 'package:test/test.dart';
 
 Uint8List _fillKey(int seed) {

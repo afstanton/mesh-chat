@@ -1,4 +1,4 @@
-# mesh_chat
+# mesh_chat_dart
 
 Pure-Dart bindings for [`mesh-chat`](https://crates.io/crates/mesh-chat) using Dart Native Assets (`dart:ffi`, `hooks`, and `native_toolchain_rust`).
 
