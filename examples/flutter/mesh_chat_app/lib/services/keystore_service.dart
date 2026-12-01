@@ -22,6 +22,10 @@ abstract class KeystoreService {
   Future<Uint8List?> readP2pSeed();
   Future<void> writeP2pSeed(Uint8List seed);
 
+  Future<Uint8List?> readWrappedMasterKey();
+  Future<void> writeWrappedMasterKey(Uint8List wrapped);
+  Future<void> clearWrappedMasterKey();
+
   bool get isUsingDevFallback;
   String? get fallbackDiagnostics;
 
@@ -35,6 +39,7 @@ class PlatformKeystoreService implements KeystoreService {
   static const String _personaSeedSlot = 'mesh_chat_persona_seed';
   static const String _p2pSeedSlot = 'mesh_chat_p2p_seed';
   static const String _devFallbackFileName = 'dev_keystore.json';
+  static const String _wrappedMasterKeyFileName = 'wrapped_master_key.bin';
 
   PlatformKeystoreService({
     FlutterSecureStorage? storage,
@@ -172,6 +177,42 @@ class PlatformKeystoreService implements KeystoreService {
   @override
   Future<void> writeP2pSeed(Uint8List seed) => _writeSlot(_p2pSeedSlot, seed);
 
+  Future<File> _wrappedMasterKeyFile() async {
+    final dir = await _supportDirProvider();
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return File(p.join(dir.path, _wrappedMasterKeyFileName));
+  }
+
+  @override
+  Future<Uint8List?> readWrappedMasterKey() async {
+    final file = await _wrappedMasterKeyFile();
+    if (!await file.exists()) return null;
+    return Uint8List.fromList(await file.readAsBytes());
+  }
+
+  @override
+  Future<void> writeWrappedMasterKey(Uint8List wrapped) async {
+    final file = await _wrappedMasterKeyFile();
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsBytes(wrapped, flush: true);
+    if (!Platform.isWindows) {
+      try {
+        Process.runSync('chmod', ['600', tmp.path]);
+      } catch (_) {}
+    }
+    await tmp.rename(file.path);
+  }
+
+  @override
+  Future<void> clearWrappedMasterKey() async {
+    final file = await _wrappedMasterKeyFile();
+    if (await file.exists()) {
+      await file.delete();
+    }
+  }
+
   @override
   Future<void> clearAll() async {
     if (!_isUsingDevFallback) {
@@ -188,6 +229,7 @@ class PlatformKeystoreService implements KeystoreService {
     if (await file.exists()) {
       await file.delete();
     }
+    await clearWrappedMasterKey();
   }
 }
 
@@ -196,6 +238,7 @@ class InMemoryKeystoreService implements KeystoreService {
   Uint8List? _masterKey;
   Uint8List? _personaSeed;
   Uint8List? _p2pSeed;
+  Uint8List? _wrappedMasterKey;
 
   @override
   bool get isUsingDevFallback => false;
@@ -240,12 +283,29 @@ class InMemoryKeystoreService implements KeystoreService {
   }
 
   @override
+  Future<Uint8List?> readWrappedMasterKey() async =>
+      _wrappedMasterKey == null ? null : Uint8List.fromList(_wrappedMasterKey!);
+
+  @override
+  Future<void> writeWrappedMasterKey(Uint8List wrapped) async {
+    _wrappedMasterKey = Uint8List.fromList(wrapped);
+  }
+
+  @override
+  Future<void> clearWrappedMasterKey() async {
+    _wrappedMasterKey?.fillRange(0, _wrappedMasterKey!.length, 0);
+    _wrappedMasterKey = null;
+  }
+
+  @override
   Future<void> clearAll() async {
     _masterKey?.fillRange(0, _masterKey!.length, 0);
     _personaSeed?.fillRange(0, _personaSeed!.length, 0);
     _p2pSeed?.fillRange(0, _p2pSeed!.length, 0);
+    _wrappedMasterKey?.fillRange(0, _wrappedMasterKey!.length, 0);
     _masterKey = null;
     _personaSeed = null;
     _p2pSeed = null;
+    _wrappedMasterKey = null;
   }
 }

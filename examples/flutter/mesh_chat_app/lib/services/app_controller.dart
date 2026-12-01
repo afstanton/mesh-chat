@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/formatters.dart';
 import 'keystore_service.dart';
+import 'p2p_transport.dart';
 import 'vault_engine.dart';
 import 'vault_protocol.dart';
 
@@ -34,6 +35,7 @@ class AppController extends ChangeNotifier {
   AppLifecyclePhase _phase = AppLifecyclePhase.loading;
   String? _errorMessage;
   bool _needsDeviceRestart = false;
+  bool _hasPassphraseRecovery = false;
   VaultIdentityInfo? _identity;
   List<GroupSummary> _groups = const [];
   List<ContactView> _contacts = const [];
@@ -45,6 +47,11 @@ class AppController extends ChangeNotifier {
   AppLifecyclePhase get phase => _phase;
   String? get errorMessage => _errorMessage;
   bool get needsDeviceRestart => _needsDeviceRestart;
+  bool get hasPassphraseRecovery => _hasPassphraseRecovery;
+  AppTransportMode get transportMode =>
+      _identity?.transportMode ?? AppTransportMode.lan;
+  Set<AppTransportMode> get availableTransportModes =>
+      AppTransportRegistry.defaults().availableModes;
   VaultIdentityInfo? get identity => _identity;
   List<GroupSummary> get groups => _groups;
   List<ContactView> get contacts => _contacts;
@@ -88,6 +95,7 @@ class AppController extends ChangeNotifier {
     try {
       final dbPath = await _vaultDbPath();
       final masterKey = await keystore.readMasterKey();
+      _hasPassphraseRecovery = await keystore.readWrappedMasterKey() != null;
       final dbExists = await File(dbPath).exists();
 
       if (!dbExists) {
@@ -173,6 +181,12 @@ class AppController extends ChangeNotifier {
       try {
         await keystore.clearAll();
       } catch (_) {}
+      try {
+        final dbFile = File(dbPath);
+        if (await dbFile.exists()) await dbFile.delete();
+        final anchorFile = File('$dbPath.anchor');
+        if (await anchorFile.exists()) await anchorFile.delete();
+      } catch (_) {}
       _errorMessage = e.toString();
       _phase = AppLifecyclePhase.error;
       notifyListeners();
@@ -197,21 +211,21 @@ class AppController extends ChangeNotifier {
         _identity = event.identity;
         notifyListeners();
       case GroupsUpdatedEvent():
-        unawaited(_refreshGroups());
+        unawaited(_refreshGroups().catchError((_) {}));
       case MessagesUpdatedEvent():
-        unawaited(_refreshMessages(event.groupIdHex));
+        unawaited(_refreshMessages(event.groupIdHex).catchError((_) {}));
       case ContactsUpdatedEvent():
-        unawaited(_refreshContacts());
+        unawaited(_refreshContacts().catchError((_) {}));
       case PeersUpdatedEvent():
-        unawaited(_refreshPeers());
+        unawaited(_refreshPeers().catchError((_) {}));
       case BootstrapCompletedEvent():
         _selectedGroupIdHex = event.groupIdHex;
-        unawaited(_refreshAll());
+        unawaited(_refreshAll().catchError((_) {}));
       case BootstrapFailedEvent():
         _errorMessage = event.message;
         notifyListeners();
       case GroupHandleReloadRequiredEvent():
-        unawaited(_refreshGroups());
+        unawaited(_refreshGroups().catchError((_) {}));
       case DeviceRestartRequiredEvent():
         _needsDeviceRestart = true;
         _errorMessage = event.message;
@@ -386,6 +400,53 @@ class AppController extends ChangeNotifier {
     final engine = _engine;
     if (engine == null) return const [];
     return engine.activeLeaves(groupIdHex);
+  }
+
+  Future<void> switchTransportMode(AppTransportMode mode) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    _identity = await engine.switchTransportMode(mode);
+    await _refreshPeers();
+    notifyListeners();
+  }
+
+  Future<void> provisionPassphraseRecovery(
+    String passphrase, {
+    Argon2Params? params,
+  }) async {
+    final masterKey = await keystore.readMasterKey();
+    if (masterKey == null) {
+      throw StateError('Master key is not present in secure storage');
+    }
+    try {
+      final wrapped = await MasterKeyWrapper.wrapAsync(
+        masterKey: masterKey,
+        passphrase: passphrase,
+        params: params,
+      );
+      await keystore.writeWrappedMasterKey(wrapped);
+      _hasPassphraseRecovery = true;
+      notifyListeners();
+    } finally {
+      zeroizeBytes(masterKey);
+    }
+  }
+
+  Future<void> unlockWithPassphrase(String passphrase) async {
+    final wrapped = await keystore.readWrappedMasterKey();
+    if (wrapped == null) {
+      throw StateError('No passphrase recovery backup is configured');
+    }
+    final recovered = await MasterKeyWrapper.unwrapAsync(
+      wrapped: wrapped,
+      passphrase: passphrase,
+    );
+    try {
+      await keystore.writeMasterKey(recovered);
+    } finally {
+      zeroizeBytes(recovered);
+    }
+    await initialize();
   }
 
   Future<void> restartVault() async {

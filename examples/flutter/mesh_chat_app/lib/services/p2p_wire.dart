@@ -106,12 +106,17 @@ sealed class P2pWireMessage {
 
 /// Mutual endpoint authentication challenge sent before `KeyPackage` exchange.
 final class AuthChallengeWire extends P2pWireMessage {
-  const AuthChallengeWire({required this.nonce, this.origin = ''});
+  const AuthChallengeWire({
+    required this.nonce,
+    this.origin = '',
+    this.knockToken,
+  });
 
   static const int wireTag = 0x01;
 
   final Uint8List nonce;
   final String origin;
+  final Uint8List? knockToken;
 
   @override
   int get tag => wireTag;
@@ -120,6 +125,7 @@ final class AuthChallengeWire extends P2pWireMessage {
   Map<String, Object?> toJson() => {
     'nonce_b64': base64Encode(nonce),
     if (origin.isNotEmpty) 'origin': origin,
+    if (knockToken != null) 'knock_token_b64': base64Encode(knockToken!),
   };
 
   factory AuthChallengeWire.fromJson(Map<String, Object?> json) {
@@ -132,7 +138,22 @@ final class AuthChallengeWire extends P2pWireMessage {
       }
       origin = rawOrigin;
     }
-    return AuthChallengeWire(nonce: nonce, origin: origin);
+    Uint8List? knockToken;
+    final rawToken = json['knock_token_b64'];
+    if (rawToken != null) {
+      if (rawToken is! String) {
+        throw const FormatException('Invalid knock_token_b64 field');
+      }
+      knockToken = Uint8List.fromList(base64Decode(rawToken));
+      if (knockToken.length != 16) {
+        throw const FormatException('knock_token_b64 must be 16 bytes');
+      }
+    }
+    return AuthChallengeWire(
+      nonce: nonce,
+      origin: origin,
+      knockToken: knockToken,
+    );
   }
 }
 

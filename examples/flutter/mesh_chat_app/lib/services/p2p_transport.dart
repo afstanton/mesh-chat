@@ -3,12 +3,33 @@ import 'dart:typed_data';
 
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
 
+import '../core/app_config.dart';
 import '../core/formatters.dart';
 
+/// Selectable P2P transport backend for `VaultEngineCore`.
+enum AppTransportMode { lan, iroh, tor }
+
+/// Capabilities advertised by an [AppP2pTransport] implementation.
+enum TransportCapability {
+  lanDiscovery,
+  internetDirect,
+  relayFallback,
+  onionRouting,
+  commitFetch,
+  groupCommitAuth,
+}
+
 /// Abstract P2P transport consumed by `VaultEngineCore`.
+///
+/// Designed as a trait-like interface so Stage 1 (LAN), Stage 2 (`iroh`), and
+/// Stage 3 (Tor / `arti`) backends can be swapped via [AppTransportRegistry]
+/// without changing vault or UI logic.
 abstract class AppP2pTransport {
+  AppTransportMode get mode;
+  Set<TransportCapability> get capabilities;
   Uint8List get peerId;
   String get localAddr;
+  String get endpointIdLabel;
   Stream<P2pEvent> get events;
 
   Future<void> start();
@@ -19,8 +40,89 @@ abstract class AppP2pTransport {
     required int frames,
     required int bytes,
   });
+
+  void cacheCommit({
+    required Uint8List groupId,
+    required int epoch,
+    required Uint8List commitBytes,
+    int? now,
+  });
+
+  void setGroupCommitPeers({
+    required Uint8List groupId,
+    required List<Uint8List> peerIds,
+  });
+
+  Future<List<CommitEntry>> fetchCommits({
+    required Uint8List peerId,
+    required Uint8List groupId,
+    required int fromEpoch,
+  });
+
   Future<void> shutdown();
   Future<void> dispose();
+}
+
+/// Factory signature for constructing an [AppP2pTransport] from a 32-byte seed.
+typedef AppTransportFactory = AppP2pTransport Function(Uint8List p2pSeed);
+
+/// Pluggable registry mapping [AppTransportMode] to transport factories.
+class AppTransportRegistry {
+  AppTransportRegistry();
+
+  /// Creates a registry pre-populated with Stage 1 (`lan`) and Stage 2 (`iroh`).
+  ///
+  /// Stage 3 (`tor`) remains unregistered until `arti` is wired in, or can be
+  /// registered in tests/plugins via [register].
+  factory AppTransportRegistry.defaults({
+    List<String> irohRelayUrls = const [],
+  }) {
+    final effectiveRelays = irohRelayUrls.isNotEmpty
+        ? irohRelayUrls
+        : AppConfig.irohRelayUrls
+              .split(',')
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .toList();
+
+    final registry = AppTransportRegistry();
+    registry.register(
+      AppTransportMode.lan,
+      (seed) => LanAppP2pTransport(seed: seed),
+    );
+    registry.register(
+      AppTransportMode.iroh,
+      (seed) => IrohAppP2pTransport(
+        seed: seed,
+        relayMode: effectiveRelays.isEmpty
+            ? IrohRelayMode.defaultRelays
+            : IrohRelayMode.custom,
+        customRelayUrls: effectiveRelays,
+      ),
+    );
+    return registry;
+  }
+
+  final Map<AppTransportMode, AppTransportFactory> _factories = {};
+
+  void register(AppTransportMode mode, AppTransportFactory factory) {
+    _factories[mode] = factory;
+  }
+
+  bool isAvailable(AppTransportMode mode) => _factories.containsKey(mode);
+
+  Set<AppTransportMode> get availableModes =>
+      Set<AppTransportMode>.unmodifiable(_factories.keys);
+
+  AppP2pTransport create(AppTransportMode mode, Uint8List p2pSeed) {
+    final factory = _factories[mode];
+    if (factory == null) {
+      throw UnsupportedError(
+        'Transport mode ${mode.name} is not yet available (Tor/arti is planned for Stage 3)',
+      );
+    }
+    return factory(p2pSeed);
+  }
 }
 
 /// Production Stage 1 LAN transport backed by `mesh_chat_p2p_dart`.
@@ -35,10 +137,23 @@ class LanAppP2pTransport implements AppP2pTransport {
   bool _started = false;
 
   @override
+  AppTransportMode get mode => AppTransportMode.lan;
+
+  @override
+  Set<TransportCapability> get capabilities => const {
+    TransportCapability.lanDiscovery,
+    TransportCapability.commitFetch,
+    TransportCapability.groupCommitAuth,
+  };
+
+  @override
   Uint8List get peerId => Uint8List.fromList(_peerId);
 
   @override
   String get localAddr => _started ? _transport.localAddr : '';
+
+  @override
+  String get endpointIdLabel => encodeHex(_peerId);
 
   @override
   Stream<P2pEvent> get events => _transport.events;
@@ -77,6 +192,42 @@ class LanAppP2pTransport implements AppP2pTransport {
   }
 
   @override
+  void cacheCommit({
+    required Uint8List groupId,
+    required int epoch,
+    required Uint8List commitBytes,
+    int? now,
+  }) {
+    _transport.cacheCommit(
+      groupId: groupId,
+      epoch: epoch,
+      commitBytes: commitBytes,
+      now: now,
+    );
+  }
+
+  @override
+  void setGroupCommitPeers({
+    required Uint8List groupId,
+    required List<Uint8List> peerIds,
+  }) {
+    _transport.setGroupCommitPeers(groupId: groupId, peerIds: peerIds);
+  }
+
+  @override
+  Future<List<CommitEntry>> fetchCommits({
+    required Uint8List peerId,
+    required Uint8List groupId,
+    required int fromEpoch,
+  }) {
+    return _transport.fetchCommits(
+      peerId: peerId,
+      groupId: groupId,
+      fromEpoch: fromEpoch,
+    );
+  }
+
+  @override
   Future<void> shutdown() async {
     if (!_started) return;
     _started = false;
@@ -86,6 +237,139 @@ class LanAppP2pTransport implements AppP2pTransport {
   @override
   Future<void> dispose() async {
     _started = false;
+    _transport.dispose();
+  }
+}
+
+/// Production Stage 2 Internet P2P transport backed by `IrohP2pTransport`.
+class IrohAppP2pTransport implements AppP2pTransport {
+  IrohAppP2pTransport({
+    required Uint8List seed,
+    IrohRelayMode relayMode = IrohRelayMode.defaultRelays,
+    List<String> customRelayUrls = const [],
+    bool enableDiscovery = false,
+  }) : _transport = IrohP2pTransport.create(
+         seed: seed,
+         relayMode: relayMode,
+         customRelayUrls: customRelayUrls,
+         enableDiscovery: enableDiscovery,
+       ) {
+    _peerId = _transport.peerId;
+  }
+
+  final IrohP2pTransport _transport;
+  late final Uint8List _peerId;
+  bool _started = false;
+  bool _disposed = false;
+
+  @override
+  AppTransportMode get mode => AppTransportMode.iroh;
+
+  @override
+  Set<TransportCapability> get capabilities => const {
+    TransportCapability.internetDirect,
+    TransportCapability.relayFallback,
+    TransportCapability.commitFetch,
+    TransportCapability.groupCommitAuth,
+  };
+
+  @override
+  Uint8List get peerId => Uint8List.fromList(_peerId);
+
+  @override
+  String get localAddr =>
+      _started && !_disposed ? _transport.endpointAddrJson : '';
+
+  @override
+  String get endpointIdLabel =>
+      _started && !_disposed ? _transport.endpointIdHex : encodeHex(_peerId);
+
+  @override
+  Stream<P2pEvent> get events => _transport.events;
+
+  @override
+  Future<void> start() async {
+    if (_disposed || _started) return;
+    await _transport.start();
+    _started = true;
+  }
+
+  @override
+  Future<Uint8List> connect(String addr, {Uint8List? expectedPeerId}) {
+    return _transport.connectPeer(
+      endpointAddrJson: addr,
+      expectedPeerId: expectedPeerId,
+    );
+  }
+
+  @override
+  Future<void> sendFrame({
+    required Uint8List peerId,
+    required Uint8List frame,
+  }) {
+    return _transport.sendFrame(peerId: peerId, frame: frame);
+  }
+
+  @override
+  void grantCredits({
+    required int generation,
+    required int frames,
+    required int bytes,
+  }) {
+    _transport.grantCredits(
+      generation: generation,
+      frames: frames,
+      bytes: bytes,
+    );
+  }
+
+  @override
+  void cacheCommit({
+    required Uint8List groupId,
+    required int epoch,
+    required Uint8List commitBytes,
+    int? now,
+  }) {
+    _transport.cacheCommit(
+      groupId: groupId,
+      epoch: epoch,
+      commitBytes: commitBytes,
+      now: now,
+    );
+  }
+
+  @override
+  void setGroupCommitPeers({
+    required Uint8List groupId,
+    required List<Uint8List> peerIds,
+  }) {
+    _transport.setGroupCommitPeers(groupId: groupId, peerIds: peerIds);
+  }
+
+  @override
+  Future<List<CommitEntry>> fetchCommits({
+    required Uint8List peerId,
+    required Uint8List groupId,
+    required int fromEpoch,
+  }) {
+    return _transport.fetchCommits(
+      peerId: peerId,
+      groupId: groupId,
+      fromEpoch: fromEpoch,
+    );
+  }
+
+  @override
+  Future<void> shutdown() async {
+    if (!_started) return;
+    _started = false;
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _started = false;
+    _disposed = true;
     _transport.dispose();
   }
 }
@@ -131,20 +415,35 @@ class LoopbackAppP2pTransport implements AppP2pTransport {
     required this.hub,
     required Uint8List peerId,
     required this.localAddr,
+    this.mode = AppTransportMode.lan,
+    this.capabilities = const {
+      TransportCapability.lanDiscovery,
+      TransportCapability.commitFetch,
+      TransportCapability.groupCommitAuth,
+    },
   }) : _peerId = Uint8List.fromList(peerId);
 
   final InMemoryP2pHub hub;
   final Uint8List _peerId;
   @override
+  final AppTransportMode mode;
+  @override
+  final Set<TransportCapability> capabilities;
+  @override
   final String localAddr;
   final StreamController<P2pEvent> _controller =
       StreamController<P2pEvent>.broadcast();
   final Set<String> _connectedPeers = {};
+  final Map<String, List<CommitEntry>> _cachedCommitsByGroup = {};
+  final Map<String, Set<String>> _allowedCommitPeersByGroup = {};
   bool _started = false;
   bool _disposed = false;
 
   @override
   Uint8List get peerId => Uint8List.fromList(_peerId);
+
+  @override
+  String get endpointIdLabel => encodeHex(_peerId);
 
   @override
   Stream<P2pEvent> get events => _controller.stream;
@@ -225,6 +524,64 @@ class LoopbackAppP2pTransport implements AppP2pTransport {
     required int bytes,
   }) {
     // No native credit gate in loopback mode.
+  }
+
+  @override
+  void cacheCommit({
+    required Uint8List groupId,
+    required int epoch,
+    required Uint8List commitBytes,
+    int? now,
+  }) {
+    final gidHex = encodeHex(groupId);
+    final list = _cachedCommitsByGroup.putIfAbsent(
+      gidHex,
+      () => <CommitEntry>[],
+    );
+    list.removeWhere((e) => e.epoch == epoch);
+    list.add(
+      CommitEntry(epoch: epoch, commitBytes: Uint8List.fromList(commitBytes)),
+    );
+    list.sort((a, b) => a.epoch.compareTo(b.epoch));
+  }
+
+  @override
+  void setGroupCommitPeers({
+    required Uint8List groupId,
+    required List<Uint8List> peerIds,
+  }) {
+    final gidHex = encodeHex(groupId);
+    _allowedCommitPeersByGroup[gidHex] = peerIds.map(encodeHex).toSet();
+  }
+
+  @override
+  Future<List<CommitEntry>> fetchCommits({
+    required Uint8List peerId,
+    required Uint8List groupId,
+    required int fromEpoch,
+  }) async {
+    if (_disposed || !_started) {
+      throw const ProtocolP2pException('Transport is not started');
+    }
+    final targetHex = encodeHex(peerId);
+    final target = hub._byPeerId[targetHex];
+    if (target == null || !target._started || target._disposed) {
+      throw ProtocolP2pException('Peer $targetHex is offline');
+    }
+    if (!_connectedPeers.contains(targetHex)) {
+      throw ProtocolP2pException('Peer $targetHex is not connected');
+    }
+    final gidHex = encodeHex(groupId);
+    final allowed = target._allowedCommitPeersByGroup[gidHex];
+    final selfHex = encodeHex(_peerId);
+    if (allowed == null || !allowed.contains(selfHex)) {
+      throw const ProtocolP2pException(
+        'peer authentication failed: peer not authorized for group commits',
+      );
+    }
+    final commits =
+        target._cachedCommitsByGroup[gidHex] ?? const <CommitEntry>[];
+    return commits.where((c) => c.epoch >= fromEpoch).toList();
   }
 
   @override

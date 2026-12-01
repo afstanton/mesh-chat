@@ -110,7 +110,13 @@ void main() {
       groupIdHex: groupIdHex,
       text: 'Hello from Alice!',
     );
-    expect(sent.deliveryState, equals(DeliveryState.sentToPeer));
+    expect(
+      sent.deliveryState,
+      anyOf(
+        equals(DeliveryState.waitingForPeer),
+        equals(DeliveryState.recipientAcknowledged),
+      ),
+    );
     expect(await alice.loadDraft(groupIdHex), isNull);
 
     await bobGotMsg.future;
@@ -120,11 +126,14 @@ void main() {
     expect(bobMsgs.map((m) => m.text), contains('Hello from Alice!'));
 
     final aliceGotReply = Completer<void>();
-    final sub3 = alice.events.listen((event) {
+    final sub3 = alice.events.listen((event) async {
       if (event is MessagesUpdatedEvent &&
           event.groupIdHex == groupIdHex &&
           !aliceGotReply.isCompleted) {
-        aliceGotReply.complete();
+        final msgs = await alice.loadMessages(groupIdHex);
+        if (msgs.any((m) => m.text == 'Hi Alice!')) {
+          aliceGotReply.complete();
+        }
       }
     });
     await bob.sendMessage(groupIdHex: groupIdHex, text: 'Hi Alice!');

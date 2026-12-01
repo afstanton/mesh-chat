@@ -2,9 +2,14 @@ import 'dart:typed_data';
 
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
-/// Outgoing message delivery state for Milestone A direct P2P.
+import 'p2p_transport.dart';
+
+/// Outgoing message delivery state for Milestone A/B direct P2P.
 enum DeliveryState {
   queuedLocally('Queued locally'),
+  waitingForPeer('Waiting for peer'),
+  recipientAcknowledged('Recipient acknowledged'),
+  sentUnacknowledged('Sent (unacknowledged)'),
   sentToPeer('Sent to peer'),
   failed('Failed');
 
@@ -40,6 +45,8 @@ final class VaultIdentityInfo {
     required this.displayName,
     required this.p2pPeerId,
     required this.p2pLocalAddr,
+    this.transportMode = AppTransportMode.lan,
+    this.endpointIdLabel = '',
   });
 
   final Uint8List personaPk;
@@ -47,6 +54,8 @@ final class VaultIdentityInfo {
   final String displayName;
   final Uint8List p2pPeerId;
   final String p2pLocalAddr;
+  final AppTransportMode transportMode;
+  final String endpointIdLabel;
 }
 
 /// Group summary for the Chats list.

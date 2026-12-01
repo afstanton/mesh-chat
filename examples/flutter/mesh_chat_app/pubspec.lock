@@ -297,18 +297,18 @@ packages:
     dependency: "direct main"
     description:
       name: mesh_chat_dart
-      sha256: "976a3b0fec442dc9bd211d3a9e5029a78d8fad77cef8b5a745d8047670666faa"
+      sha256: b125aba8118bd9aceb602febd5f9cf2253d11d456855a022e1604ed16312a936
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.1"
+    version: "0.1.2"
   mesh_chat_p2p_dart:
     dependency: "direct main"
     description:
       name: mesh_chat_p2p_dart
-      sha256: "767d1f84fc4124df26619a9bc6df8547a9a292f929519af5b8b9e0535766dd66"
+      sha256: "06e0d50ae5e181d77205221207ff3bc229afaa06503ea33b3d458577c6225e8c"
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.0"
+    version: "0.2.0"
   meta:
     dependency: transitive
     description:
