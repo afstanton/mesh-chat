@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:ffi' as ffi;
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -557,5 +558,353 @@ abstract final class PresenceCodec {
         jsonDecode(jsonStr) as Map<String, Object?>,
       );
     });
+  }
+}
+
+/// Cryptographic binding between an in-person Encounter identity key, a
+/// persistent chat persona key, and a `ContactCard` CBOR payload.
+abstract final class ChatPersonaBinding {
+  /// Maximum canonical CBOR byte length of a serialized `ContactCard` / envelope.
+  static const int maxCardCborBytes = 64 * 1024;
+
+  /// Sign a `ChatPersonaBinding` with both [encounterSeed] and [personaSeed].
+  ///
+  /// Callers should zeroize [encounterSeed] and [personaSeed] once this returns.
+  static Uint8List sign({
+    required Uint8List encounterSeed,
+    required Uint8List personaSeed,
+    required Uint8List contactCardCbor,
+    required int expiresAt,
+  }) {
+    if (encounterSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'encounterSeed must be exactly 32 bytes',
+      );
+    }
+    if (personaSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaSeed must be exactly 32 bytes',
+      );
+    }
+    if (contactCardCbor.isEmpty) {
+      throw const InvalidArgumentsException('contactCardCbor cannot be empty');
+    }
+    if (contactCardCbor.length > maxCardCborBytes) {
+      throw const TooLargeException('contactCardCbor exceeds maxCardCborBytes');
+    }
+    if (expiresAt < 0) {
+      throw const InvalidArgumentsException('expiresAt cannot be negative');
+    }
+    return using((Arena arena) {
+      final encPtr = arena<ffi.Uint8>(32);
+      encPtr.asTypedList(32).setAll(0, encounterSeed);
+      final perPtr = arena<ffi.Uint8>(32);
+      perPtr.asTypedList(32).setAll(0, personaSeed);
+      final cardPtr = MeshChatBindings.copyBytesToArena(arena, contactCardCbor);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_persona_binding_sign(
+          encPtr,
+          32,
+          perPtr,
+          32,
+          cardPtr,
+          contactCardCbor.length,
+          expiresAt,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to sign ChatPersonaBinding');
+        return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+      } finally {
+        encPtr.asTypedList(32).fillRange(0, 32, 0);
+        perPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+    });
+  }
+
+  /// Verify a CBOR-encoded [bindingCbor] against [expectedEncounterPk],
+  /// [contactCardCbor] (validating the `ContactCard` and matching `personaPk`),
+  /// and [now].
+  static VerifiedPersonaBinding verifyWithContactCard({
+    required Uint8List bindingCbor,
+    required Uint8List expectedEncounterPk,
+    required Uint8List contactCardCbor,
+    required int now,
+  }) {
+    if (bindingCbor.isEmpty) {
+      throw const InvalidArgumentsException('bindingCbor cannot be empty');
+    }
+    if (bindingCbor.length > maxCardCborBytes) {
+      throw const TooLargeException('bindingCbor exceeds maxCardCborBytes');
+    }
+    if (expectedEncounterPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'expectedEncounterPk must be exactly 32 bytes',
+      );
+    }
+    if (contactCardCbor.isEmpty) {
+      throw const InvalidArgumentsException('contactCardCbor cannot be empty');
+    }
+    if (contactCardCbor.length > maxCardCborBytes) {
+      throw const TooLargeException('contactCardCbor exceeds maxCardCborBytes');
+    }
+    if (now < 0) {
+      throw const InvalidArgumentsException('now cannot be negative');
+    }
+    return using((Arena arena) {
+      final bindPtr = MeshChatBindings.copyBytesToArena(arena, bindingCbor);
+      final encPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        expectedEncounterPk,
+      );
+      final cardPtr = MeshChatBindings.copyBytesToArena(arena, contactCardCbor);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_persona_binding_verify_with_contact_card(
+        bindPtr,
+        bindingCbor.length,
+        encPtr,
+        32,
+        cardPtr,
+        contactCardCbor.length,
+        now,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(
+        res,
+        'Failed to verify ChatPersonaBinding with ContactCard',
+      );
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return VerifiedPersonaBinding.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
+    });
+  }
+
+  /// Verify a CBOR-encoded [bindingCbor] against [expectedEncounterPk],
+  /// [expectedPersonaPk], [contactCardCbor], and [now].
+  static VerifiedPersonaBinding verifyForPersona({
+    required Uint8List bindingCbor,
+    required Uint8List expectedEncounterPk,
+    required Uint8List expectedPersonaPk,
+    required Uint8List contactCardCbor,
+    required int now,
+  }) {
+    if (bindingCbor.isEmpty) {
+      throw const InvalidArgumentsException('bindingCbor cannot be empty');
+    }
+    if (bindingCbor.length > maxCardCborBytes) {
+      throw const TooLargeException('bindingCbor exceeds maxCardCborBytes');
+    }
+    if (expectedEncounterPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'expectedEncounterPk must be exactly 32 bytes',
+      );
+    }
+    if (expectedPersonaPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'expectedPersonaPk must be exactly 32 bytes',
+      );
+    }
+    if (contactCardCbor.isEmpty) {
+      throw const InvalidArgumentsException('contactCardCbor cannot be empty');
+    }
+    if (contactCardCbor.length > maxCardCborBytes) {
+      throw const TooLargeException('contactCardCbor exceeds maxCardCborBytes');
+    }
+    if (now < 0) {
+      throw const InvalidArgumentsException('now cannot be negative');
+    }
+    return using((Arena arena) {
+      final bindPtr = MeshChatBindings.copyBytesToArena(arena, bindingCbor);
+      final encPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        expectedEncounterPk,
+      );
+      final perPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        expectedPersonaPk,
+      );
+      final cardPtr = MeshChatBindings.copyBytesToArena(arena, contactCardCbor);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_persona_binding_verify_for_persona(
+        bindPtr,
+        bindingCbor.length,
+        encPtr,
+        32,
+        perPtr,
+        32,
+        cardPtr,
+        contactCardCbor.length,
+        now,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(
+        res,
+        'Failed to verify ChatPersonaBinding for persona',
+      );
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return VerifiedPersonaBinding.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
+    });
+  }
+}
+
+/// Argon2id + ChaCha20Poly1305 passphrase wrapping for 32-byte vault master keys.
+abstract final class MasterKeyWrapper {
+  /// Exact byte length of a wrapped master key blob (89 bytes).
+  static const int wrappedMasterKeyBytes = 89;
+
+  /// Minimum passphrase UTF-8 byte length (12 bytes).
+  static const int minPassphraseLen = 12;
+
+  /// Maximum passphrase UTF-8 byte length (1024 bytes).
+  static const int maxPassphraseLen = 1024;
+
+  /// Wrap a 32-byte [masterKey] with [passphrase] using Argon2id + ChaCha20Poly1305.
+  ///
+  /// **Blocking / Memory Note**: Runs Argon2id synchronously on the calling
+  /// isolate (64 MiB / 3 iterations with [Argon2Params.defaultParams]); use
+  /// [wrapAsync] on UI isolates. Native and temporary UTF-8 buffers are
+  /// zeroized, though the caller's immutable Dart [String] [passphrase]
+  /// remains on the Dart heap until GC. Callers should zeroize [masterKey]
+  /// once this call returns.
+  static Uint8List wrap({
+    required Uint8List masterKey,
+    required String passphrase,
+    Argon2Params? params,
+  }) {
+    if (masterKey.length != 32) {
+      throw const InvalidArgumentsException(
+        'masterKey must be exactly 32 bytes',
+      );
+    }
+    final passBytes = Uint8List.fromList(utf8.encode(passphrase));
+    if (passBytes.length < minPassphraseLen) {
+      passBytes.fillRange(0, passBytes.length, 0);
+      throw const InvalidArgumentsException(
+        'passphrase must be at least 12 UTF-8 bytes',
+      );
+    }
+    if (passBytes.length > maxPassphraseLen) {
+      passBytes.fillRange(0, passBytes.length, 0);
+      throw const TooLargeException('passphrase exceeds 1024 UTF-8 bytes');
+    }
+    final effectiveParams = params ?? const Argon2Params.defaultParams();
+    return using((Arena arena) {
+      final keyPtr = arena<ffi.Uint8>(32);
+      keyPtr.asTypedList(32).setAll(0, masterKey);
+      final passPtr = MeshChatBindings.copyBytesToArena(arena, passBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_master_key_wrap(
+          keyPtr,
+          32,
+          passPtr,
+          passBytes.length,
+          effectiveParams.mCostKib,
+          effectiveParams.tCost,
+          effectiveParams.pCost,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to wrap master key');
+        return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+      } finally {
+        keyPtr.asTypedList(32).fillRange(0, 32, 0);
+        passPtr.asTypedList(passBytes.length).fillRange(0, passBytes.length, 0);
+        passBytes.fillRange(0, passBytes.length, 0);
+      }
+    });
+  }
+
+  /// Unwrap an 89-byte [wrapped] master key blob using [passphrase].
+  ///
+  /// **Blocking / Memory Note**: Runs Argon2id synchronously on the calling
+  /// isolate; use [unwrapAsync] on UI isolates. Native and temporary UTF-8
+  /// buffers are zeroized, though the caller's immutable Dart [String]
+  /// [passphrase] remains on the Dart heap until GC. Callers should zeroize
+  /// the returned 32-byte `Uint8List` when done.
+  static Uint8List unwrap({
+    required Uint8List wrapped,
+    required String passphrase,
+  }) {
+    if (wrapped.length != wrappedMasterKeyBytes) {
+      throw const InvalidArgumentsException('wrapped must be exactly 89 bytes');
+    }
+    final passBytes = Uint8List.fromList(utf8.encode(passphrase));
+    if (passBytes.length < minPassphraseLen) {
+      passBytes.fillRange(0, passBytes.length, 0);
+      throw const InvalidArgumentsException(
+        'passphrase must be at least 12 UTF-8 bytes',
+      );
+    }
+    if (passBytes.length > maxPassphraseLen) {
+      passBytes.fillRange(0, passBytes.length, 0);
+      throw const TooLargeException('passphrase exceeds 1024 UTF-8 bytes');
+    }
+    return using((Arena arena) {
+      final wrappedPtr = MeshChatBindings.copyBytesToArena(arena, wrapped);
+      final passPtr = MeshChatBindings.copyBytesToArena(arena, passBytes);
+      final outKey = arena<ffi.Uint8>(32);
+      try {
+        final res = mesh_chat_master_key_unwrap(
+          wrappedPtr,
+          wrapped.length,
+          passPtr,
+          passBytes.length,
+          outKey,
+          32,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to unwrap master key');
+        return Uint8List.fromList(outKey.asTypedList(32));
+      } finally {
+        outKey.asTypedList(32).fillRange(0, 32, 0);
+        passPtr.asTypedList(passBytes.length).fillRange(0, passBytes.length, 0);
+        passBytes.fillRange(0, passBytes.length, 0);
+      }
+    });
+  }
+
+  /// Asynchronous variant of [wrap] that runs Argon2id off the calling isolate
+  /// via [Isolate.run].
+  static Future<Uint8List> wrapAsync({
+    required Uint8List masterKey,
+    required String passphrase,
+    Argon2Params? params,
+  }) {
+    final keyCopy = Uint8List.fromList(masterKey);
+    return Isolate.run(() {
+      try {
+        return wrap(masterKey: keyCopy, passphrase: passphrase, params: params);
+      } finally {
+        keyCopy.fillRange(0, keyCopy.length, 0);
+      }
+    });
+  }
+
+  /// Asynchronous variant of [unwrap] that runs Argon2id off the calling
+  /// isolate via [Isolate.run].
+  static Future<Uint8List> unwrapAsync({
+    required Uint8List wrapped,
+    required String passphrase,
+  }) {
+    final wrappedCopy = Uint8List.fromList(wrapped);
+    return Isolate.run(
+      () => unwrap(wrapped: wrappedCopy, passphrase: passphrase),
+    );
   }
 }

@@ -857,3 +857,238 @@ final class HistoryBackfillApplied {
         );
       });
 }
+
+/// Outcome returned by `ChatGroupHandle.receiveP2pFrame`.
+sealed class P2pReceiveOutcome {
+  const P2pReceiveOutcome({
+    required this.deliveryId,
+    required this.receiptNeeded,
+  });
+
+  /// Frame-scoped 32-byte P2P delivery identifier.
+  final Uint8List deliveryId;
+
+  /// Whether a `DeliveryReceipt` should be sent (`sendReceipts && !isControl`).
+  final bool receiptNeeded;
+
+  factory P2pReceiveOutcome.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        final deliveryId = hexToBytes(
+          json['delivery_id_hex'] as String,
+          expectedLength: 32,
+        );
+        final receiptNeeded = json['receipt_needed'] as bool;
+        return switch (json['status'] as String) {
+          'processed' => () {
+            final events = (json['events'] as List<Object?>)
+                .map((e) => ChatEvent.fromJson(e as Map<String, Object?>))
+                .toList(growable: false);
+            if (events.isEmpty) {
+              throw const ProtocolException(
+                'P2pProcessedOutcome.events cannot be empty',
+              );
+            }
+            return P2pProcessedOutcome(
+              events: events,
+              deliveryId: deliveryId,
+              receiptNeeded: receiptNeeded,
+            );
+          }(),
+          'already_processed' => P2pAlreadyProcessedOutcome(
+            deliveryId: deliveryId,
+            receiptNeeded: receiptNeeded,
+          ),
+          final other => throw ProtocolException(
+            'Unknown P2pReceiveOutcome status: $other',
+          ),
+        };
+      });
+}
+
+/// Frame was newly processed and committed in `receiveP2pFrame`.
+final class P2pProcessedOutcome extends P2pReceiveOutcome {
+  const P2pProcessedOutcome({
+    required this.events,
+    required super.deliveryId,
+    required super.receiptNeeded,
+  });
+
+  /// All causal events released by processing this frame (non-empty).
+  final List<ChatEvent> events;
+
+  /// Primary event returned for this frame (`events.first`).
+  ChatEvent get event => events.first;
+}
+
+/// Verified `ControlMessage::DeliveryReceipt` carrying both the 32-byte
+/// `deliveryId` and the MLS-authenticated `authorDeviceLeafPk`.
+final class VerifiedDeliveryReceipt {
+  const VerifiedDeliveryReceipt({
+    required this.deliveryId,
+    required this.authorDeviceLeafPk,
+  });
+
+  final Uint8List deliveryId;
+  final Uint8List authorDeviceLeafPk;
+
+  factory VerifiedDeliveryReceipt.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return VerifiedDeliveryReceipt(
+          deliveryId: hexToBytes(
+            json['delivery_id_hex'] as String,
+            expectedLength: 32,
+          ),
+          authorDeviceLeafPk: hexToBytes(
+            json['author_device_leaf_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+        );
+      });
+}
+
+/// Frame was already committed earlier (multi-path duplicate).
+final class P2pAlreadyProcessedOutcome extends P2pReceiveOutcome {
+  const P2pAlreadyProcessedOutcome({
+    required super.deliveryId,
+    required super.receiptNeeded,
+  });
+}
+
+/// Crash-safe pending P2P delivery receipt obligation persisted on a `ChatDevice`.
+final class PendingReceiptObligation {
+  const PendingReceiptObligation({
+    required this.groupId,
+    required this.deliveryId,
+    required this.recipientDevicePk,
+  });
+
+  final Uint8List groupId;
+  final Uint8List deliveryId;
+  final Uint8List recipientDevicePk;
+
+  factory PendingReceiptObligation.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return PendingReceiptObligation(
+          groupId: hexToBytes(json['group_id_hex'] as String),
+          deliveryId: hexToBytes(
+            json['delivery_id_hex'] as String,
+            expectedLength: 32,
+          ),
+          recipientDevicePk: hexToBytes(
+            json['recipient_device_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+        );
+      });
+}
+
+/// Verified `ChatPersonaBinding` linking an Encounter identity key, chat persona key,
+/// and ContactCard CBOR hash.
+final class VerifiedPersonaBinding {
+  const VerifiedPersonaBinding({
+    required this.chatPersonaPk,
+    required this.encounterIdentityPk,
+    required this.contactCardHash,
+    required this.expiresAt,
+  });
+
+  final Uint8List chatPersonaPk;
+  final Uint8List encounterIdentityPk;
+  final Uint8List contactCardHash;
+  final int expiresAt;
+
+  factory VerifiedPersonaBinding.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return VerifiedPersonaBinding(
+          chatPersonaPk: hexToBytes(
+            json['chat_persona_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+          encounterIdentityPk: hexToBytes(
+            json['encounter_identity_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+          contactCardHash: hexToBytes(
+            json['contact_card_hash_hex'] as String,
+            expectedLength: 32,
+          ),
+          expiresAt: (json['expires_at'] as num).toInt(),
+        );
+      });
+}
+
+/// Staged delegated device enrollment awaiting a D1-signed `DeviceAuthorization`.
+final class PendingDeviceEnrollment {
+  const PendingDeviceEnrollment({
+    required this.deviceMlsPk,
+    required this.deviceNonce,
+  });
+
+  final Uint8List deviceMlsPk;
+  final Uint8List deviceNonce;
+
+  factory PendingDeviceEnrollment.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return PendingDeviceEnrollment(
+          deviceMlsPk: hexToBytes(
+            json['device_mls_pk_hex'] as String,
+            expectedLength: 32,
+          ),
+          deviceNonce: hexToBytes(
+            json['device_nonce_hex'] as String,
+            expectedLength: 16,
+          ),
+        );
+      });
+}
+
+/// Argon2id parameters for `MasterKeyWrapper.wrap`.
+final class Argon2Params {
+  const Argon2Params({
+    required this.mCostKib,
+    required this.tCost,
+    required this.pCost,
+  });
+
+  /// Production defaults matching `mesh_chat::Argon2Params::default()`
+  /// (64 MiB memory, 3 iterations, 1 lane).
+  const Argon2Params.defaultParams() : mCostKib = 65536, tCost = 3, pCost = 1;
+
+  /// Fast low-memory parameters intended for unit tests only.
+  const Argon2Params.fastForTests() : mCostKib = 8192, tCost = 1, pCost = 1;
+
+  final int mCostKib;
+  final int tCost;
+  final int pCost;
+}
+
+/// An outbox destination currently in the P2P `Forwarded` state.
+final class ForwardedDestination {
+  const ForwardedDestination({
+    required this.outboxSeq,
+    required this.mailboxId,
+    required this.deliveryId,
+    required this.forwardedAt,
+  });
+
+  final int outboxSeq;
+  final Uint8List mailboxId;
+  final Uint8List deliveryId;
+  final int forwardedAt;
+
+  factory ForwardedDestination.fromJson(Map<String, Object?> json) =>
+      _guardJson(() {
+        return ForwardedDestination(
+          outboxSeq: (json['outboxSeq'] as num).toInt(),
+          mailboxId: hexToBytes(
+            json['mailboxIdHex'] as String,
+            expectedLength: 32,
+          ),
+          deliveryId: hexToBytes(
+            json['deliveryIdHex'] as String,
+            expectedLength: 32,
+          ),
+          forwardedAt: (json['forwardedAt'] as num).toInt(),
+        );
+      });
+}

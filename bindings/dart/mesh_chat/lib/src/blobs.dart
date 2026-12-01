@@ -552,10 +552,10 @@ class BlobPuller implements ffi.Finalizable {
 
 /// D1 multi-device history backfill exporter backed by a vault-resident [ChatDevice].
 ///
-/// **State & Replay Note**: Exporter opt-ins, the replay table, active offers,
-/// and staged ciphertext are held in memory only for the lifetime of this
-/// handle. Requests should use short TTLs and the exporter should remain alive
-/// for the request TTL window.
+/// **State & Replay Note**: Group opt-ins and the `seen_requests` replay table
+/// are durably persisted in the owning [ChatDevice]'s encrypted vault and
+/// restored by [BackfillExporter.fromDevice]. Active offers and staged
+/// ciphertext remain in memory for the request TTL window.
 ///
 /// **Concurrency Note**: Access only on the owning [ChatDevice]'s isolate.
 class BackfillExporter implements ffi.Finalizable {
@@ -609,6 +609,7 @@ class BackfillExporter implements ffi.Finalizable {
     int historyFromEpoch = 0,
   }) {
     final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
     if (groupId.isEmpty) {
       throw const InvalidArgumentsException('groupId cannot be empty');
     }
@@ -624,6 +625,7 @@ class BackfillExporter implements ffi.Finalizable {
       final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
       final res = mesh_chat_backfill_exporter_set_group_opt_in(
         handle,
+        devHandle,
         gidPtr,
         groupId.length,
         enabled ? 1 : 0,
@@ -774,6 +776,7 @@ class BackfillExporter implements ffi.Finalizable {
   int pruneExpired([int? now]) {
     final effectiveNow = now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
     if (effectiveNow < 0) {
       throw const InvalidArgumentsException('now cannot be negative');
     }
@@ -781,6 +784,7 @@ class BackfillExporter implements ffi.Finalizable {
       final outPruned = arena<ffi.Uint64>();
       final res = mesh_chat_backfill_exporter_prune_expired(
         handle,
+        devHandle,
         effectiveNow,
         outPruned,
       );

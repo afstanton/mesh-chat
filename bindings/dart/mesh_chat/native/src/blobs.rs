@@ -23,10 +23,11 @@ use crate::{
     DeviceHandle, GroupHandle, MAX_PATH_BYTES, MAX_ROSTER_MEMBERS, MESH_CHAT_ERR_AUTH,
     MESH_CHAT_ERR_INTERNAL, MESH_CHAT_ERR_INVALID_ARG, MESH_CHAT_ERR_NOT_FOUND,
     MESH_CHAT_ERR_PANIC, MESH_CHAT_ERR_POISONED, MESH_CHAT_ERR_PROTOCOL, MESH_CHAT_ERR_STORAGE,
-    MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK, clear_last_error, encode_hex, extract_panic_message,
-    ffi_guard, ffi_guard_device, ffi_guard_group_device, map_handle_error, poison_device,
-    poison_group, read_bytes, read_fixed_32, read_key_list_32, read_utf8, set_last_error,
-    with_device_ref, with_group_mut_checked, write_owned_bytes, write_two_owned_bytes,
+    MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK, check_exporter_active, clear_last_error, encode_hex,
+    extract_panic_message, ffi_guard, ffi_guard_device, ffi_guard_group_device, map_handle_error,
+    poison_device, poison_group, read_bytes, read_fixed_32, read_key_list_32, read_utf8,
+    register_exporter_handle, set_last_error, with_device_ref, with_device_wrapper_mut,
+    with_group_mut_checked, write_owned_bytes, write_two_owned_bytes,
 };
 
 const MAX_BLOB_PLAINTEXT_LEN: usize = MAX_BLOB_BYTES as usize;
@@ -839,6 +840,7 @@ struct BackfillExporterState {
 
 pub struct BackfillExporterHandle {
     owner_device_id: u64,
+    handle_generation: u64,
     inner: Option<BackfillExporterState>,
     poisoned: bool,
 }
@@ -878,6 +880,32 @@ fn ffi_guard_exporter(
                     (*handle).poisoned = true;
                 }
             }
+            set_last_error(format!(
+                "panic in {op_name}: {}",
+                extract_panic_message(payload)
+            ));
+            MESH_CHAT_ERR_PANIC
+        }
+    }
+}
+
+fn ffi_guard_exporter_device(
+    op_name: &str,
+    handle: *mut BackfillExporterHandle,
+    device_handle: *mut DeviceHandle,
+    f: impl FnOnce() -> i32,
+) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(payload) => {
+            if !handle.is_null() {
+                // SAFETY: caller guarantees `handle` is valid.
+                unsafe {
+                    (*handle).poisoned = true;
+                }
+            }
+            poison_device(device_handle);
             set_last_error(format!(
                 "panic in {op_name}: {}",
                 extract_panic_message(payload)
@@ -962,6 +990,33 @@ fn with_exporter_mut<T>(
     f(wrapper.owner_device_id, state)
 }
 
+fn with_exporter_mut_checked<T>(
+    handle: *mut BackfillExporterHandle,
+    device_handle: *const DeviceHandle,
+    f: impl FnOnce(u64, &mut BackfillExporterState) -> Result<T, i32>,
+) -> Result<T, i32> {
+    if handle.is_null() {
+        set_last_error("null BackfillExporterHandle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: caller guarantees `handle` is valid on the calling thread.
+    let wrapper = unsafe { &mut *handle };
+    if wrapper.poisoned {
+        set_last_error("BackfillExporterHandle is poisoned");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    check_exporter_active(
+        wrapper.owner_device_id,
+        wrapper.handle_generation,
+        device_handle,
+    )?;
+    let state = wrapper.inner.as_mut().ok_or_else(|| {
+        set_last_error("BackfillExporterHandle is disposed");
+        MESH_CHAT_ERR_INVALID_ARG
+    })?;
+    f(wrapper.owner_device_id, state)
+}
+
 fn with_backfill_req_mut<T>(
     handle: *mut PendingBackfillRequestHandle,
     f: impl FnOnce(u64, &mut PendingBackfillRequest) -> Result<T, i32>,
@@ -997,13 +1052,16 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_from_device(
                 set_last_error("null out_handle");
                 return MESH_CHAT_ERR_INVALID_ARG;
             }
-            let res = with_device_ref(device_handle, |device_id, dev| {
+            let res = with_device_wrapper_mut(device_handle, |dev_wrapper, dev| {
                 let exporter = BackfillExporter::from_device(dev).map_err(|e| {
                     set_last_error(e.to_string());
                     map_backfill_error(&e)
                 })?;
+                let owner_device_id = dev_wrapper.device_id;
+                let handle_generation = register_exporter_handle(dev_wrapper);
                 let boxed = Box::new(BackfillExporterHandle {
-                    owner_device_id: device_id,
+                    owner_device_id,
+                    handle_generation,
                     inner: Some(BackfillExporterState {
                         exporter,
                         chunk_source: InMemoryChunkSource::default(),
@@ -1037,18 +1095,21 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_free(handle: *mut BackfillE
     }
 }
 
-/// Enable or disable backfill export for `group_id` starting at `history_from_epoch`.
+/// Enable or disable backfill export for `group_id` starting at `history_from_epoch`,
+/// persisting the updated opt-in state into `device_handle`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mesh_chat_backfill_exporter_set_group_opt_in(
     handle: *mut BackfillExporterHandle,
+    device_handle: *mut DeviceHandle,
     group_id_ptr: *const u8,
     group_id_len: usize,
     enabled: u8,
     history_from_epoch: u64,
 ) -> i32 {
-    ffi_guard_exporter(
+    ffi_guard_exporter_device(
         "mesh_chat_backfill_exporter_set_group_opt_in",
         handle,
+        device_handle,
         || {
             let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
                 Ok(b) if !b.is_empty() => b.to_vec(),
@@ -1058,12 +1119,18 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_set_group_opt_in(
                 }
                 Err(code) => return code,
             };
-            match with_exporter_mut(handle, |_, state| {
-                state
-                    .exporter
-                    .set_group_opt_in(group_id, enabled != 0, history_from_epoch);
-                Ok(())
-            }) {
+            let res = with_exporter_mut_checked(handle, device_handle, |_, state| {
+                with_device_ref(device_handle, |_, dev| {
+                    state
+                        .exporter
+                        .set_group_opt_in_persisted(dev, group_id, enabled != 0, history_from_epoch)
+                        .map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_backfill_error(&e)
+                        })
+                })
+            });
+            match res {
                 Ok(()) => MESH_CHAT_OK,
                 Err(code) => code,
             }
@@ -1089,13 +1156,9 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_push_group_archive(
                 set_last_error("null out_pushed");
                 return MESH_CHAT_ERR_INVALID_ARG;
             }
-            let res = with_exporter_mut(handle, |owner_id, state| {
+            let res = with_exporter_mut_checked(handle, device_handle, |_, state| {
                 with_group_mut_checked(group_handle, device_handle, |grp| {
-                    with_device_ref(device_handle, |device_id, _| {
-                        if owner_id != device_id {
-                            set_last_error("backfill exporter does not belong to this device");
-                            return Err(MESH_CHAT_ERR_INVALID_ARG);
-                        }
+                    with_device_ref(device_handle, |_, _| {
                         let group_id = grp.group_id().to_vec();
                         let mut pushed = 0u64;
                         let history = grp.history();
@@ -1172,16 +1235,16 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_serve_request(
                     Ok(v) => v,
                     Err(code) => return code,
                 };
-            let res = with_exporter_mut(handle, |owner_id, state| {
+            let res = with_exporter_mut_checked(handle, device_handle, |_, state| {
                 with_group_mut_checked(group_handle, device_handle, |grp| {
-                    with_device_ref(device_handle, |device_id, dev| {
-                        if owner_id != device_id {
-                            set_last_error("backfill exporter does not belong to this device");
-                            return Err(MESH_CHAT_ERR_INVALID_ARG);
-                        }
+                    with_device_ref(device_handle, |_, dev| {
                         let pruned = state
                             .exporter
-                            .prune_expired_offers(now, &mut state.chunk_source);
+                            .prune_expired_offers_persisted(dev, now, &mut state.chunk_source)
+                            .map_err(|e| {
+                                set_last_error(e.to_string());
+                                map_backfill_error(&e)
+                            })?;
                         state.active_offers = state.active_offers.saturating_sub(pruned);
                         if state.active_offers >= MAX_ACTIVE_BACKFILL_OFFERS {
                             set_last_error(format!(
@@ -1194,7 +1257,8 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_serve_request(
                         let admission = HandleAdmissionProvider::new(grp, &roster);
                         let offer = state
                             .exporter
-                            .serve_request(
+                            .serve_request_persisted(
+                                dev,
                                 req_bytes,
                                 &roster,
                                 &admission,
@@ -1283,33 +1347,47 @@ pub unsafe extern "C" fn mesh_chat_backfill_exporter_complete_offer(
     })
 }
 
-/// Prune expired offers from the exporter's chunk source, returning the count pruned.
+/// Prune expired offers from the exporter's chunk source and persist replay cleanup,
+/// returning the count pruned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mesh_chat_backfill_exporter_prune_expired(
     handle: *mut BackfillExporterHandle,
+    device_handle: *mut DeviceHandle,
     now: u64,
     out_pruned: *mut u64,
 ) -> i32 {
-    ffi_guard_exporter("mesh_chat_backfill_exporter_prune_expired", handle, || {
-        if out_pruned.is_null() {
-            set_last_error("null out_pruned");
-            return MESH_CHAT_ERR_INVALID_ARG;
-        }
-        match with_exporter_mut(handle, |_, state| {
-            let pruned = state
-                .exporter
-                .prune_expired_offers(now, &mut state.chunk_source);
-            state.active_offers = state.active_offers.saturating_sub(pruned);
-            // SAFETY: `out_pruned` checked non-null above.
-            unsafe {
-                *out_pruned = pruned as u64;
+    ffi_guard_exporter_device(
+        "mesh_chat_backfill_exporter_prune_expired",
+        handle,
+        device_handle,
+        || {
+            if out_pruned.is_null() {
+                set_last_error("null out_pruned");
+                return MESH_CHAT_ERR_INVALID_ARG;
             }
-            Ok(())
-        }) {
-            Ok(()) => MESH_CHAT_OK,
-            Err(code) => code,
-        }
-    })
+            let res = with_exporter_mut_checked(handle, device_handle, |_, state| {
+                with_device_ref(device_handle, |_, dev| {
+                    let pruned = state
+                        .exporter
+                        .prune_expired_offers_persisted(dev, now, &mut state.chunk_source)
+                        .map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_backfill_error(&e)
+                        })?;
+                    state.active_offers = state.active_offers.saturating_sub(pruned);
+                    // SAFETY: `out_pruned` checked non-null above.
+                    unsafe {
+                        *out_pruned = pruned as u64;
+                    }
+                    Ok(())
+                })
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
 }
 
 /// Create a signed `BackfillRequest` and its `PendingBackfillRequestHandle` for `device_handle`.

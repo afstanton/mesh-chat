@@ -1374,3 +1374,144 @@ extension ChatGroupMailboxTransport on ChatGroupHandle {
     });
   }
 }
+
+/// P2P `Forwarded` outbox obligation helpers on [ChatDevice].
+extension ChatDeviceOutboxForwardedExtension on ChatDevice {
+  /// Mark `(outboxSeq, mailboxId)` as P2P `Forwarded` with [deliveryId] at
+  /// [now] (Unix timestamp in seconds).
+  /// Returns `true` if a matching destination was updated.
+  bool outboxMarkForwarded({
+    required int outboxSeq,
+    required Uint8List mailboxId,
+    required Uint8List deliveryId,
+    required int now,
+  }) {
+    final handle = _activeHandle;
+    if (outboxSeq < 0 || now < 0) {
+      throw const InvalidArgumentsException(
+        'outboxSeq and now must be non-negative',
+      );
+    }
+    if (mailboxId.length != 32) {
+      throw const InvalidArgumentsException('mailboxId must be 32 bytes');
+    }
+    if (deliveryId.length != 32) {
+      throw const InvalidArgumentsException('deliveryId must be 32 bytes');
+    }
+    return using((Arena arena) {
+      final mboxPtr = MeshChatBindings.copyBytesToArena(arena, mailboxId);
+      final didPtr = MeshChatBindings.copyBytesToArena(arena, deliveryId);
+      final outMarked = arena<ffi.Uint8>();
+      final res = mesh_chat_device_outbox_mark_forwarded(
+        handle,
+        outboxSeq,
+        mboxPtr,
+        32,
+        didPtr,
+        32,
+        now,
+        outMarked,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to mark outbox forwarded');
+      return outMarked.value != 0;
+    });
+  }
+
+  /// Confirm P2P delivery for `mailboxId` matching `deliveryId`, retiring any
+  /// outbox sequences whose obligations are now empty and returning their sorted
+  /// `outboxSeq` values.
+  List<int> outboxConfirmDeliveredByDeliveryId({
+    required Uint8List deliveryId,
+    required Uint8List mailboxId,
+  }) {
+    final handle = _activeHandle;
+    if (deliveryId.length != 32) {
+      throw const InvalidArgumentsException('deliveryId must be 32 bytes');
+    }
+    if (mailboxId.length != 32) {
+      throw const InvalidArgumentsException('mailboxId must be 32 bytes');
+    }
+    return using((Arena arena) {
+      final didPtr = MeshChatBindings.copyBytesToArena(arena, deliveryId);
+      final mboxPtr = MeshChatBindings.copyBytesToArena(arena, mailboxId);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_outbox_confirm_delivered_by_delivery_id(
+        handle,
+        didPtr,
+        32,
+        mboxPtr,
+        32,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(
+        res,
+        'Failed to confirm outbox delivery by deliveryId',
+      );
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return (jsonDecode(jsonStr) as List<Object?>)
+          .map((e) => (e as num).toInt())
+          .toList(growable: false);
+    });
+  }
+
+  /// Retire `Forwarded` P2P obligations whose `forwardedAt` age is
+  /// `>= maxAgeSecs` at [now] (Unix timestamp in seconds), returning sorted
+  /// retired `outboxSeq` values.
+  List<int> outboxExpireForwarded({required int now, required int maxAgeSecs}) {
+    final handle = _activeHandle;
+    if (now < 0 || maxAgeSecs < 0) {
+      throw const InvalidArgumentsException(
+        'now and maxAgeSecs must be non-negative',
+      );
+    }
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_outbox_expire_forwarded(
+        handle,
+        now,
+        maxAgeSecs,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to expire forwarded outbox');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return (jsonDecode(jsonStr) as List<Object?>)
+          .map((e) => (e as num).toInt())
+          .toList(growable: false);
+    });
+  }
+
+  /// List all outbox destinations currently in the `Forwarded` state.
+  List<ForwardedDestination> outboxForwardedDestinations() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_outbox_forwarded_destinations(
+        handle,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(
+        res,
+        'Failed to list forwarded outbox destinations',
+      );
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list.map(ForwardedDestination.fromJson).toList(growable: false);
+    });
+  }
+}

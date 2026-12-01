@@ -1,3 +1,13 @@
+## 0.1.2
+
+- Upgraded native dependency to `mesh-chat 0.1.2`.
+- Added P2P outbox `Forwarded` lifecycle (`outboxMarkForwarded`, `outboxConfirmDeliveredByDeliveryId`, `outboxExpireForwarded`, `outboxForwardedDestinations`).
+- Added P2P delivery receipts & durable deduplication (`ChatGroupHandle.computeP2pDeliveryId`, `sendDeliveryReceipt`, `receiveP2pFrame`, `verifyDeliveryReceipt`, `verifyDeliveryReceiptEnvelope`, `ChatDevice.pendingReceiptObligations`, `acknowledgeReceiptSent`).
+- Added `ChatPersonaBinding` (`sign`, `verifyWithContactCard`, `verifyForPersona`) for in-person Encounter-to-chat persona cross-binding.
+- Added `MasterKeyWrapper` (`wrap`, `unwrap`, `wrapAsync`, `unwrapAsync`, `Argon2Params`) for Argon2id + ChaCha20Poly1305 vault master key wrapping (`wrapAsync`/`unwrapAsync` run off-isolate).
+- Added delegated secondary device enrollment (`ChatDevice.prepareDelegatedEnrollment`, `ChatDevice.signDeviceAuthorization`, `ChatDevice.openWithAuthorization`).
+- Persisted `BackfillExporter` group opt-ins and `seen_requests` replay table across device restarts (`setGroupOptIn`, `serveRequest`, and `pruneExpired` now persist to vault storage, can throw `StorageException`, and reject superseded exporter handles).
+
 ## 0.1.1
 
 - Published on pub.dev as `mesh_chat_dart`.

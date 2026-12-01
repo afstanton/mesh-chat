@@ -498,4 +498,272 @@ class ChatDevice implements ffi.Finalizable {
       MeshChatBindings.checkResult(res, 'Failed to save notification prefs');
     });
   }
+
+  /// Generate a fresh device leaf keypair on a new secondary vault at [dbPath]
+  /// and persist a [PendingDeviceEnrollment] without touching a persona seed.
+  ///
+  /// Callers should zeroize [masterKey] once this call returns.
+  static PendingDeviceEnrollment prepareDelegatedEnrollment({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+  }) {
+    final pathBytes = Uint8List.fromList(utf8.encode(dbPath));
+    if (pathBytes.isEmpty) {
+      throw const InvalidArgumentsException('dbPath cannot be empty');
+    }
+    if (pathBytes.length > maxPathBytes) {
+      throw const TooLargeException('dbPath exceeds 4096 UTF-8 bytes');
+    }
+    Uint8List? anchorBytes;
+    if (anchorPath != null) {
+      anchorBytes = Uint8List.fromList(utf8.encode(anchorPath));
+      if (anchorBytes.isEmpty) {
+        throw const InvalidArgumentsException('anchorPath cannot be empty');
+      }
+      if (anchorBytes.length > maxPathBytes) {
+        throw const TooLargeException('anchorPath exceeds 4096 UTF-8 bytes');
+      }
+    }
+    if (masterKey.length != 32) {
+      throw const InvalidArgumentsException(
+        'masterKey must be exactly 32 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+      final anchorPtr = anchorBytes == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, anchorBytes);
+      final masterPtr = arena<ffi.Uint8>(32);
+      masterPtr.asTypedList(32).setAll(0, masterKey);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_device_prepare_delegated_enrollment(
+          pathPtr,
+          pathBytes.length,
+          anchorPtr,
+          anchorBytes?.length ?? 0,
+          masterPtr,
+          32,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(
+          res,
+          'Failed to prepare delegated enrollment',
+        );
+        final jsonStr = MeshChatBindings.takeOwnedUtf8(
+          outBuf.value,
+          outLen.value,
+        );
+        return PendingDeviceEnrollment.fromJson(
+          jsonDecode(jsonStr) as Map<String, Object?>,
+        );
+      } finally {
+        masterPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+    });
+  }
+
+  /// Sign a CBOR-encoded `DeviceAuthorization` on D1 for a secondary device's
+  /// [PendingDeviceEnrollment].
+  ///
+  /// Callers should zeroize [personaSeed] once this call returns.
+  static Uint8List signDeviceAuthorization({
+    required Uint8List personaSeed,
+    required Uint8List deviceMlsPk,
+    required Uint8List deviceNonce,
+    required int issuedSeq,
+  }) {
+    if (personaSeed.length != 32) {
+      throw const InvalidArgumentsException(
+        'personaSeed must be exactly 32 bytes',
+      );
+    }
+    if (deviceMlsPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'deviceMlsPk must be exactly 32 bytes',
+      );
+    }
+    if (deviceNonce.length != 16) {
+      throw const InvalidArgumentsException(
+        'deviceNonce must be exactly 16 bytes',
+      );
+    }
+    if (issuedSeq < 0) {
+      throw const InvalidArgumentsException('issuedSeq cannot be negative');
+    }
+    return using((Arena arena) {
+      final seedPtr = arena<ffi.Uint8>(32);
+      seedPtr.asTypedList(32).setAll(0, personaSeed);
+      final pkPtr = MeshChatBindings.copyBytesToArena(arena, deviceMlsPk);
+      final noncePtr = MeshChatBindings.copyBytesToArena(arena, deviceNonce);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      try {
+        final res = mesh_chat_device_authorization_sign(
+          seedPtr,
+          32,
+          pkPtr,
+          32,
+          noncePtr,
+          16,
+          issuedSeq,
+          outBuf,
+          outLen,
+        );
+        MeshChatBindings.checkResult(res, 'Failed to sign DeviceAuthorization');
+        return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+      } finally {
+        seedPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+    });
+  }
+
+  /// Complete delegated D2 enrollment by installing a D1-signed
+  /// [authorizationCbor] and opening the secondary [ChatDevice].
+  ///
+  /// Callers should zeroize [masterKey] once this call returns.
+  factory ChatDevice.openWithAuthorization({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+    required Uint8List authorizationCbor,
+  }) {
+    final pathBytes = Uint8List.fromList(utf8.encode(dbPath));
+    if (pathBytes.isEmpty) {
+      throw const InvalidArgumentsException('dbPath cannot be empty');
+    }
+    if (pathBytes.length > maxPathBytes) {
+      throw const TooLargeException('dbPath exceeds 4096 UTF-8 bytes');
+    }
+    Uint8List? anchorBytes;
+    if (anchorPath != null) {
+      anchorBytes = Uint8List.fromList(utf8.encode(anchorPath));
+      if (anchorBytes.isEmpty) {
+        throw const InvalidArgumentsException('anchorPath cannot be empty');
+      }
+      if (anchorBytes.length > maxPathBytes) {
+        throw const TooLargeException('anchorPath exceeds 4096 UTF-8 bytes');
+      }
+    }
+    if (masterKey.length != 32) {
+      throw const InvalidArgumentsException(
+        'masterKey must be exactly 32 bytes',
+      );
+    }
+    if (authorizationCbor.isEmpty) {
+      throw const InvalidArgumentsException(
+        'authorizationCbor cannot be empty',
+      );
+    }
+    if (authorizationCbor.length > ChatGroupHandle.maxEnvelopeBytes) {
+      throw const TooLargeException(
+        'authorizationCbor exceeds maxEnvelopeBytes',
+      );
+    }
+    return using((Arena arena) {
+      final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+      final anchorPtr = anchorBytes == null
+          ? ffi.nullptr
+          : MeshChatBindings.copyBytesToArena(arena, anchorBytes);
+      final masterPtr = arena<ffi.Uint8>(32);
+      masterPtr.asTypedList(32).setAll(0, masterKey);
+      final authPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        authorizationCbor,
+      );
+      final outHandle = arena<ffi.Pointer<ffi.Void>>();
+      try {
+        final res = mesh_chat_device_open_with_authorization(
+          pathPtr,
+          pathBytes.length,
+          anchorPtr,
+          anchorBytes?.length ?? 0,
+          masterPtr,
+          32,
+          authPtr,
+          authorizationCbor.length,
+          outHandle,
+        );
+        MeshChatBindings.checkResult(
+          res,
+          'Failed to open device with authorization',
+        );
+      } finally {
+        masterPtr.asTypedList(32).fillRange(0, 32, 0);
+      }
+      final handle = outHandle.value;
+      if (handle == ffi.nullptr) {
+        throw const GenericMeshChatException(
+          'Native returned null device handle',
+        );
+      }
+      return ChatDevice._(handle);
+    });
+  }
+
+  /// List all pending P2P delivery receipt obligations persisted on this device.
+  List<PendingReceiptObligation> pendingReceiptObligations() {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_device_pending_receipt_obligations(
+        handle,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(
+        res,
+        'Failed to read pending receipt obligations',
+      );
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      final list = (jsonDecode(jsonStr) as List<Object?>)
+          .cast<Map<String, Object?>>();
+      return list
+          .map(PendingReceiptObligation.fromJson)
+          .toList(growable: false);
+    });
+  }
+
+  /// Acknowledge and remove a pending P2P delivery receipt obligation for
+  /// `(groupId, deliveryId)`. Returns `true` if a matching obligation existed.
+  bool acknowledgeReceiptSent({
+    required Uint8List groupId,
+    required Uint8List deliveryId,
+  }) {
+    final handle = _activeHandle;
+    if (groupId.isEmpty) {
+      throw const InvalidArgumentsException('groupId cannot be empty');
+    }
+    if (groupId.length > maxGroupIdBytes) {
+      throw const TooLargeException('groupId exceeds 64 bytes');
+    }
+    if (deliveryId.length != 32) {
+      throw const InvalidArgumentsException(
+        'deliveryId must be exactly 32 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final didPtr = MeshChatBindings.copyBytesToArena(arena, deliveryId);
+      final outRemoved = arena<ffi.Uint8>();
+      final res = mesh_chat_device_acknowledge_receipt_sent(
+        handle,
+        gidPtr,
+        groupId.length,
+        didPtr,
+        32,
+        outRemoved,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to acknowledge receipt sent');
+      return outRemoved.value != 0;
+    });
+  }
 }

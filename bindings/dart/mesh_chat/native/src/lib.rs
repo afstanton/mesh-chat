@@ -1,14 +1,16 @@
 use ed25519_dalek::SigningKey;
 use mesh_chat::{
-    AnchorProvider, AppArtifact, BackupArchive, BackupGroupMetadata, Channel, ChatContent,
-    ChatDevice, ChatEvent, ChatGroupHandle, ContactBook, ContactProfile, DeviceRevocation,
-    Envelope, HandleError, MAX_ARTIFACT_PAYLOAD_BYTES, MAX_BACKUP_BYTES, MAX_CAUSAL_PARENTS,
-    MAX_CONTACTS, MAX_DRAFT_BYTES, MAX_ENVELOPE_BYTES, MAX_GROUP_ID_BYTES, MAX_GROUP_LEAVES,
-    MAX_IMPORT_FILE_BYTES, MAX_KEY_PACKAGE_BYTES, MAX_MIME_BYTES, MAX_WELCOME_FRAME_BYTES,
-    MAX_WIRE_FRAME_BYTES, MasterKey, MuteSetting, NotificationPrefs, PresenceControl, QolError,
-    RecoveryKey, SafetyNumber, StaticRoster, StorageError, TrustLevel, clear_draft, export_backup,
-    export_csv, export_vcard, import_csv, import_vcard, load_draft, restore_backup, save_draft,
-    search_messages,
+    AnchorProvider, AppArtifact, Argon2Params, BackupArchive, BackupGroupMetadata, Channel,
+    ChatContent, ChatDevice, ChatEvent, ChatGroupHandle, ChatPersonaBinding, ContactBook,
+    ContactProfile, ControlMessage, DeviceAuthorization, DeviceRevocation, Envelope, HandleError,
+    MAX_ARTIFACT_PAYLOAD_BYTES, MAX_BACKUP_BYTES, MAX_CAUSAL_PARENTS, MAX_CONTACTS,
+    MAX_DRAFT_BYTES, MAX_ENVELOPE_BYTES, MAX_GROUP_ID_BYTES, MAX_GROUP_LEAVES,
+    MAX_IMPORT_FILE_BYTES, MAX_KEY_PACKAGE_BYTES, MAX_MIME_BYTES, MAX_PASSPHRASE_LEN,
+    MAX_WELCOME_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, MasterKey, MuteSetting, NotificationPrefs,
+    P2pReceiveOutcome, PresenceControl, QolError, RecoveryKey, SafetyNumber, StaticRoster,
+    StorageError, TrustLevel, WRAPPED_MASTER_KEY_BYTES, clear_draft, compute_p2p_delivery_id,
+    export_backup, export_csv, export_vcard, import_csv, import_vcard, load_draft, restore_backup,
+    save_draft, search_messages, unwrap_master_key, wrap_master_key,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -226,6 +228,7 @@ pub struct DeviceHandle {
     device_id: u64,
     next_group_gen: u64,
     active_group_generations: HashMap<Vec<u8>, u64>,
+    active_exporter_gen: u64,
     inner: Option<ChatDevice>,
     poisoned: bool,
 }
@@ -292,6 +295,17 @@ pub(crate) fn read_fixed_32(ptr: *const u8, len: usize, label: &str) -> Result<[
     }
     let slice = read_bytes(ptr, 32, 32)?;
     let mut out = [0u8; 32];
+    out.copy_from_slice(slice);
+    Ok(out)
+}
+
+pub(crate) fn read_fixed_16(ptr: *const u8, len: usize, label: &str) -> Result<[u8; 16], i32> {
+    if len != 16 {
+        set_last_error(format!("{label} must be exactly 16 bytes (got {len})"));
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    let slice = read_bytes(ptr, 16, 16)?;
+    let mut out = [0u8; 16];
     out.copy_from_slice(slice);
     Ok(out)
 }
@@ -500,6 +514,39 @@ pub(crate) fn check_group_active(
     }
     if dev_wrapper.active_group_generations.get(group_id).copied() != Some(handle_generation) {
         set_last_error("stale group handle superseded by a newer handle for this group");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    Ok(())
+}
+
+pub(crate) fn register_exporter_handle(wrapper: &mut DeviceHandle) -> u64 {
+    wrapper.active_exporter_gen = wrapper.active_exporter_gen.saturating_add(1);
+    wrapper.active_exporter_gen
+}
+
+pub(crate) fn check_exporter_active(
+    owner_device_id: u64,
+    handle_generation: u64,
+    device_handle: *const DeviceHandle,
+) -> Result<(), i32> {
+    if device_handle.is_null() {
+        set_last_error("null device handle");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    // SAFETY: Caller passes an opaque handle created by `mesh_chat_device_open_*`.
+    let dev_wrapper = unsafe { &*device_handle };
+    if dev_wrapper.poisoned {
+        set_last_error("device handle is poisoned after an earlier native panic");
+        return Err(MESH_CHAT_ERR_POISONED);
+    }
+    if owner_device_id != dev_wrapper.device_id {
+        set_last_error("backfill exporter does not belong to this device");
+        return Err(MESH_CHAT_ERR_INVALID_ARG);
+    }
+    if dev_wrapper.active_exporter_gen != handle_generation {
+        set_last_error(
+            "stale backfill exporter handle superseded by a newer handle for this device",
+        );
         return Err(MESH_CHAT_ERR_INVALID_ARG);
     }
     Ok(())
@@ -1419,6 +1466,7 @@ pub unsafe extern "C" fn mesh_chat_device_open_or_create(
                     device_id,
                     next_group_gen: 0,
                     active_group_generations: HashMap::new(),
+                    active_exporter_gen: 0,
                     inner: Some(device),
                     poisoned: false,
                 });
@@ -1492,6 +1540,7 @@ pub unsafe extern "C" fn mesh_chat_device_open_existing(
                     device_id,
                     next_group_gen: 0,
                     active_group_generations: HashMap::new(),
+                    active_exporter_gen: 0,
                     inner: Some(device),
                     poisoned: false,
                 });
@@ -4090,6 +4139,934 @@ pub unsafe extern "C" fn mesh_chat_presence_decode(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 0.1.2 APIs: P2P receipts/dedup, ChatPersonaBinding, Argon2id wrap, D2 delegation
+// ---------------------------------------------------------------------------
+
+fn parse_anchor_arg(
+    anchor_path_ptr: *const u8,
+    anchor_path_len: usize,
+) -> Result<Option<Box<dyn AnchorProvider + Send + Sync>>, i32> {
+    if anchor_path_len == 0 {
+        if !anchor_path_ptr.is_null() {
+            set_last_error("anchor_path cannot be empty when pointer is non-null");
+            return Err(MESH_CHAT_ERR_INVALID_ARG);
+        }
+        Ok(None)
+    } else {
+        read_utf8(anchor_path_ptr, anchor_path_len, MAX_PATH_BYTES).map(|p| {
+            Some(Box::new(FileAnchor::new(PathBuf::from(p)))
+                as Box<dyn AnchorProvider + Send + Sync>)
+        })
+    }
+}
+
+/// Compute the deterministic, frame-scoped 32-byte P2P `delivery_id` for `(group_id, frame_bytes)`.
+///
+/// # Safety
+///
+/// - `group_id_ptr`, `frame_ptr`, and `out_delivery_id_ptr` (>= 32 bytes) must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_p2p_delivery_id(
+    group_id_ptr: *const u8,
+    group_id_len: usize,
+    frame_ptr: *const u8,
+    frame_len: usize,
+    out_delivery_id_ptr: *mut u8,
+    out_delivery_id_len: usize,
+) -> i32 {
+    ffi_guard("mesh_chat_p2p_delivery_id", || {
+        if out_delivery_id_ptr.is_null() || out_delivery_id_len < 32 {
+            set_last_error("out_delivery_id must be non-null and at least 32 bytes");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("group_id cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let frame = match read_bytes(frame_ptr, frame_len, MAX_WIRE_FRAME_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("frame cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let id = compute_p2p_delivery_id(group_id, frame);
+        // SAFETY: `out_delivery_id_ptr` checked non-null and >= 32 bytes above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(id.as_ptr(), out_delivery_id_ptr, 32);
+        }
+        MESH_CHAT_OK
+    })
+}
+
+/// Send an authenticated `ControlMessage::DeliveryReceipt` for `delivery_id`.
+///
+/// # Safety
+///
+/// - `handle` and `device_handle` must be valid owning handles; `delivery_id_ptr`, `out_frame_buf`, and `out_frame_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_send_delivery_receipt(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    delivery_id_ptr: *const u8,
+    delivery_id_len: usize,
+    out_frame_buf: *mut *mut u8,
+    out_frame_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_send_delivery_receipt",
+        handle,
+        device_handle,
+        || {
+            let delivery_id = match read_fixed_32(delivery_id_ptr, delivery_id_len, "delivery_id") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let out = with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_ref(device_handle, |_, dev| {
+                    let (_env, frame) =
+                        grp.send_delivery_receipt(dev, delivery_id).map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_handle_error(&e)
+                        })?;
+                    write_owned_bytes(frame, out_frame_buf, out_frame_len)
+                })
+            });
+            match out {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Receive a P2P MLS wire frame with durable `delivery_id` dedup and pending receipt tracking.
+///
+/// # Safety
+///
+/// - `handle` and `device_handle` must be valid owning handles; input/output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_receive_p2p_frame(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    frame_ptr: *const u8,
+    frame_len: usize,
+    roster_pks_ptr: *const u8,
+    roster_count: usize,
+    send_receipts: u8,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_receive_p2p_frame",
+        handle,
+        device_handle,
+        || {
+            let frame = match read_bytes(frame_ptr, frame_len, MAX_WIRE_FRAME_BYTES) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    set_last_error("frame cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let roster_pks =
+                match read_key_list_32(roster_pks_ptr, roster_count, MAX_ROSTER_MEMBERS) {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
+            let out = with_group_mut_checked(handle, device_handle, |grp| {
+                with_device_mut(device_handle, |_, dev| {
+                    let mut roster = StaticRoster::from_members(roster_pks);
+                    roster.insert(dev.persona_pk());
+                    let outcome = grp
+                        .receive_p2p_frame(dev, frame, &roster, send_receipts != 0)
+                        .map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_handle_error(&e)
+                        })?;
+                    let json_val = match outcome {
+                        P2pReceiveOutcome::Processed {
+                            event,
+                            delivery_id,
+                            receipt_needed,
+                        } => {
+                            let mut events = vec![ChatEventDto::from_domain(&event)];
+                            for extra in grp.drain_events() {
+                                events.push(ChatEventDto::from_domain(&extra));
+                            }
+                            serde_json::json!({
+                                "status": "processed",
+                                "events": events,
+                                "delivery_id_hex": encode_hex(&delivery_id),
+                                "receipt_needed": receipt_needed,
+                            })
+                        }
+                        P2pReceiveOutcome::AlreadyProcessed {
+                            delivery_id,
+                            receipt_needed,
+                        } => serde_json::json!({
+                            "status": "already_processed",
+                            "delivery_id_hex": encode_hex(&delivery_id),
+                            "receipt_needed": receipt_needed,
+                        }),
+                    };
+                    let json = serde_json::to_vec(&json_val).map_err(|e| {
+                        set_last_error(e.to_string());
+                        MESH_CHAT_ERR_INTERNAL
+                    })?;
+                    write_owned_bytes(json, out_json_buf, out_json_len)
+                })
+            });
+            match out {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Decode and authenticate a `ControlMessage::DeliveryReceipt` envelope via
+/// [`ControlMessage::verify_delivery_receipt_envelope`], returning JSON with
+/// `delivery_id_hex` and `author_device_leaf_pk_hex`.
+///
+/// # Safety
+///
+/// - `channel_ptr`, `author_device_pk_ptr`, `body_ptr`, `out_json_buf`, and `out_json_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_control_verify_delivery_receipt(
+    channel_ptr: *const u8,
+    channel_len: usize,
+    author_device_pk_ptr: *const u8,
+    author_device_pk_len: usize,
+    body_ptr: *const u8,
+    body_len: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_control_verify_delivery_receipt", || {
+        let channel_str = match read_utf8(channel_ptr, channel_len, MAX_MIME_BYTES) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                set_last_error("channel cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let channel = match channel_str.as_str() {
+            "control" => Channel::Control,
+            "chat" => Channel::Chat,
+            other => Channel::AppState(other.to_owned()),
+        };
+        let author_device_pk = match read_fixed_32(
+            author_device_pk_ptr,
+            author_device_pk_len,
+            "author_device_pk",
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let body = match read_bytes(body_ptr, body_len, MAX_ENVELOPE_BYTES) {
+            Ok(b) if !b.is_empty() => b.to_vec(),
+            Ok(_) => {
+                set_last_error("control body cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let env = Envelope {
+            version: 1,
+            group_id: Vec::new(),
+            channel,
+            epoch: 0,
+            author_persona: [0u8; 32],
+            author_device_leaf_pk: author_device_pk,
+            parents: Vec::new(),
+            body,
+            msg_id: [0u8; 32],
+        };
+        let (delivery_id, verified_author_pk) =
+            match ControlMessage::verify_delivery_receipt_envelope(&env) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    return map_handle_error(&e);
+                }
+            };
+        let json = match serde_json::to_vec(&serde_json::json!({
+            "delivery_id_hex": encode_hex(&delivery_id),
+            "author_device_leaf_pk_hex": encode_hex(&verified_author_pk),
+        })) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Return all pending P2P delivery receipt obligations persisted on `device_handle` as JSON.
+///
+/// # Safety
+///
+/// - `device_handle`, `out_json_buf`, and `out_json_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_pending_receipt_obligations(
+    device_handle: *mut DeviceHandle,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_device_pending_receipt_obligations",
+        device_handle,
+        || match with_device_ref(device_handle, |_, dev| {
+            let obligations = dev.pending_receipt_obligations().map_err(|e| {
+                set_last_error(e.to_string());
+                map_handle_error(&e)
+            })?;
+            let dtos: Vec<serde_json::Value> = obligations
+                .into_iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "group_id_hex": encode_hex(&o.group_id),
+                        "delivery_id_hex": encode_hex(&o.delivery_id),
+                        "recipient_device_pk_hex": encode_hex(&o.recipient_device_pk),
+                    })
+                })
+                .collect();
+            let json = serde_json::to_vec(&dtos).map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_INTERNAL
+            })?;
+            write_owned_bytes(json, out_json_buf, out_json_len)
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        },
+    )
+}
+
+/// Acknowledge and remove a pending P2P delivery receipt obligation for `(group_id, delivery_id)`.
+///
+/// # Safety
+///
+/// - `device_handle`, `group_id_ptr`, `delivery_id_ptr`, and `out_removed` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_acknowledge_receipt_sent(
+    device_handle: *mut DeviceHandle,
+    group_id_ptr: *const u8,
+    group_id_len: usize,
+    delivery_id_ptr: *const u8,
+    delivery_id_len: usize,
+    out_removed: *mut u8,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_device_acknowledge_receipt_sent",
+        device_handle,
+        || {
+            if out_removed.is_null() {
+                set_last_error("null out_removed");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            let group_id = match read_bytes(group_id_ptr, group_id_len, MAX_GROUP_ID_BYTES) {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => {
+                    set_last_error("group_id cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let delivery_id = match read_fixed_32(delivery_id_ptr, delivery_id_len, "delivery_id") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            match with_device_ref(device_handle, |_, dev| {
+                let removed = dev
+                    .acknowledge_receipt_sent(group_id, &delivery_id)
+                    .map_err(|e| {
+                        set_last_error(e.to_string());
+                        map_handle_error(&e)
+                    })?;
+                // SAFETY: `out_removed` checked non-null above.
+                unsafe {
+                    *out_removed = u8::from(removed);
+                }
+                Ok(())
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Sign a [`ChatPersonaBinding`] cross-linking `encounter_seed`, `persona_seed`, and `card_cbor`.
+///
+/// # Safety
+///
+/// - `encounter_seed_ptr`, `persona_seed_ptr`, `card_cbor_ptr`, `out_buf`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_persona_binding_sign(
+    encounter_seed_ptr: *const u8,
+    encounter_seed_len: usize,
+    persona_seed_ptr: *const u8,
+    persona_seed_len: usize,
+    card_cbor_ptr: *const u8,
+    card_cbor_len: usize,
+    expires_at: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_persona_binding_sign", || {
+        let encounter_seed = Zeroizing::new(
+            match read_fixed_32(encounter_seed_ptr, encounter_seed_len, "encounter_seed") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let persona_seed = Zeroizing::new(
+            match read_fixed_32(persona_seed_ptr, persona_seed_len, "persona_seed") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let card_cbor = match read_bytes(card_cbor_ptr, card_cbor_len, MAX_ENVELOPE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("card_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let encounter_key = SigningKey::from_bytes(&encounter_seed);
+        let persona_key = SigningKey::from_bytes(&persona_seed);
+        let binding =
+            match ChatPersonaBinding::sign(&encounter_key, &persona_key, card_cbor, expires_at) {
+                Ok(b) => b,
+                Err(e) => {
+                    set_last_error(e.to_string());
+                    return MESH_CHAT_ERR_AUTH;
+                }
+            };
+        let cbor = match binding.to_cbor_bytes() {
+            Ok(c) => c,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(cbor, out_buf, out_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Verify a CBOR-encoded [`ChatPersonaBinding`] against `expected_encounter_pk`, `card_cbor`, and `now`.
+///
+/// # Safety
+///
+/// - All input buffer and output pointers must be valid for their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_persona_binding_verify_with_contact_card(
+    binding_cbor_ptr: *const u8,
+    binding_cbor_len: usize,
+    expected_encounter_pk_ptr: *const u8,
+    expected_encounter_pk_len: usize,
+    card_cbor_ptr: *const u8,
+    card_cbor_len: usize,
+    now: u64,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_persona_binding_verify_with_contact_card", || {
+        let binding_cbor = match read_bytes(binding_cbor_ptr, binding_cbor_len, MAX_ENVELOPE_BYTES)
+        {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("binding_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let expected_encounter_pk = match read_fixed_32(
+            expected_encounter_pk_ptr,
+            expected_encounter_pk_len,
+            "expected_encounter_pk",
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let card_cbor = match read_bytes(card_cbor_ptr, card_cbor_len, MAX_ENVELOPE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("card_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let binding = match ChatPersonaBinding::from_cbor_bytes(binding_cbor) {
+            Ok(b) => b,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_AUTH;
+            }
+        };
+        if let Err(e) = binding.verify_with_contact_card(&expected_encounter_pk, card_cbor, now) {
+            set_last_error(e.to_string());
+            return MESH_CHAT_ERR_AUTH;
+        }
+        let json = match serde_json::to_vec(&serde_json::json!({
+            "chat_persona_pk_hex": encode_hex(&binding.chat_persona_pk),
+            "encounter_identity_pk_hex": encode_hex(&binding.encounter_identity_pk),
+            "contact_card_hash_hex": encode_hex(&binding.contact_card_hash),
+            "expires_at": binding.expires_at,
+        })) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Verify a CBOR-encoded [`ChatPersonaBinding`] against `expected_encounter_pk`, `expected_persona_pk`, `card_cbor`, and `now`.
+///
+/// # Safety
+///
+/// - All input buffer and output pointers must be valid for their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_persona_binding_verify_for_persona(
+    binding_cbor_ptr: *const u8,
+    binding_cbor_len: usize,
+    expected_encounter_pk_ptr: *const u8,
+    expected_encounter_pk_len: usize,
+    expected_persona_pk_ptr: *const u8,
+    expected_persona_pk_len: usize,
+    card_cbor_ptr: *const u8,
+    card_cbor_len: usize,
+    now: u64,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_persona_binding_verify_for_persona", || {
+        let binding_cbor = match read_bytes(binding_cbor_ptr, binding_cbor_len, MAX_ENVELOPE_BYTES)
+        {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("binding_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let expected_encounter_pk = match read_fixed_32(
+            expected_encounter_pk_ptr,
+            expected_encounter_pk_len,
+            "expected_encounter_pk",
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let expected_persona_pk = match read_fixed_32(
+            expected_persona_pk_ptr,
+            expected_persona_pk_len,
+            "expected_persona_pk",
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let card_cbor = match read_bytes(card_cbor_ptr, card_cbor_len, MAX_ENVELOPE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("card_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let binding = match ChatPersonaBinding::from_cbor_bytes(binding_cbor) {
+            Ok(b) => b,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_AUTH;
+            }
+        };
+        if let Err(e) =
+            binding.verify_for_persona(&expected_encounter_pk, &expected_persona_pk, card_cbor, now)
+        {
+            set_last_error(e.to_string());
+            return MESH_CHAT_ERR_AUTH;
+        }
+        let json = match serde_json::to_vec(&serde_json::json!({
+            "chat_persona_pk_hex": encode_hex(&binding.chat_persona_pk),
+            "encounter_identity_pk_hex": encode_hex(&binding.encounter_identity_pk),
+            "contact_card_hash_hex": encode_hex(&binding.contact_card_hash),
+            "expires_at": binding.expires_at,
+        })) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Wrap a 32-byte `MasterKey` with an Argon2id + ChaCha20Poly1305 passphrase envelope.
+///
+/// # Safety
+///
+/// - `master_key_ptr`, `passphrase_ptr`, `out_buf`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_master_key_wrap(
+    master_key_ptr: *const u8,
+    master_key_len: usize,
+    passphrase_ptr: *const u8,
+    passphrase_len: usize,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_master_key_wrap", || {
+        let master_bytes = Zeroizing::new(
+            match read_fixed_32(master_key_ptr, master_key_len, "master_key") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let passphrase_bytes = Zeroizing::new(
+            match read_bytes(passphrase_ptr, passphrase_len, MAX_PASSPHRASE_LEN) {
+                Ok(b) => b.to_vec(),
+                Err(code) => return code,
+            },
+        );
+        let passphrase_str = match std::str::from_utf8(&passphrase_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(format!("invalid UTF-8 passphrase: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        let params = if m_cost_kib == 0 && t_cost == 0 && p_cost == 0 {
+            Argon2Params::default()
+        } else {
+            Argon2Params {
+                m_cost_kib,
+                t_cost,
+                p_cost,
+            }
+        };
+        let master_key = MasterKey(*master_bytes);
+        let wrapped = match wrap_master_key(&master_key, passphrase_str, params) {
+            Ok(w) => w,
+            Err(StorageError::AuthFailed) => {
+                set_last_error("master key wrap failed");
+                return MESH_CHAT_ERR_AUTH;
+            }
+            Err(StorageError::InvalidKeyWrap(msg)) => {
+                set_last_error(msg);
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_STORAGE;
+            }
+        };
+        match write_owned_bytes(wrapped, out_buf, out_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Unwrap an Argon2id + ChaCha20Poly1305 wrapped `MasterKey` envelope into `out_key_ptr` (32 bytes).
+///
+/// # Safety
+///
+/// - `wrapped_ptr`, `passphrase_ptr`, and `out_key_ptr` (32 bytes) must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_master_key_unwrap(
+    wrapped_ptr: *const u8,
+    wrapped_len: usize,
+    passphrase_ptr: *const u8,
+    passphrase_len: usize,
+    out_key_ptr: *mut u8,
+    out_key_len: usize,
+) -> i32 {
+    ffi_guard("mesh_chat_master_key_unwrap", || {
+        if out_key_ptr.is_null() || out_key_len != 32 {
+            set_last_error("out_key_ptr must be non-null and exactly 32 bytes");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        if wrapped_len != WRAPPED_MASTER_KEY_BYTES {
+            set_last_error(format!(
+                "wrapped key length {wrapped_len} != {WRAPPED_MASTER_KEY_BYTES}"
+            ));
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let wrapped = match read_bytes(wrapped_ptr, wrapped_len, WRAPPED_MASTER_KEY_BYTES) {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let passphrase_bytes = Zeroizing::new(
+            match read_bytes(passphrase_ptr, passphrase_len, MAX_PASSPHRASE_LEN) {
+                Ok(b) => b.to_vec(),
+                Err(code) => return code,
+            },
+        );
+        let passphrase_str = match std::str::from_utf8(&passphrase_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(format!("invalid UTF-8 passphrase: {e}"));
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+        };
+        match unwrap_master_key(wrapped, passphrase_str) {
+            Ok(key) => {
+                // SAFETY: `out_key_ptr` checked non-null and 32 bytes above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(key.0.as_ptr(), out_key_ptr, 32);
+                }
+                MESH_CHAT_OK
+            }
+            Err(StorageError::AuthFailed) => {
+                set_last_error("master key unwrap authentication failed");
+                MESH_CHAT_ERR_AUTH
+            }
+            Err(StorageError::InvalidKeyWrap(msg)) => {
+                set_last_error(msg);
+                MESH_CHAT_ERR_INVALID_ARG
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_STORAGE
+            }
+        }
+    })
+}
+
+/// Generate a fresh device leaf keypair on a new D2 vault and persist a [`PendingDeviceEnrollment`].
+///
+/// # Safety
+///
+/// - `db_path_ptr`, `master_key_ptr`, `out_json_buf`, and `out_json_len` must be valid; `anchor_path_ptr` may be null if `anchor_path_len == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_prepare_delegated_enrollment(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    anchor_path_ptr: *const u8,
+    anchor_path_len: usize,
+    master_key_ptr: *const u8,
+    master_key_len: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_device_prepare_delegated_enrollment", || {
+        let db_path = match read_utf8(db_path_ptr, db_path_len, MAX_PATH_BYTES) {
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) => {
+                set_last_error("db_path cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let anchor = match parse_anchor_arg(anchor_path_ptr, anchor_path_len) {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        let master_bytes = Zeroizing::new(
+            match read_fixed_32(master_key_ptr, master_key_len, "master_key") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let master_key = MasterKey(*master_bytes);
+        let pending = match ChatDevice::prepare_delegated_enrollment(db_path, &master_key, anchor) {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return map_handle_error(&e);
+            }
+        };
+        let json = match serde_json::to_vec(&serde_json::json!({
+            "device_mls_pk_hex": encode_hex(&pending.device_mls_pk),
+            "device_nonce_hex": encode_hex(&pending.device_nonce),
+        })) {
+            Ok(j) => j,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(json, out_json_buf, out_json_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Sign a [`DeviceAuthorization`] on D1 for a secondary device's [`PendingDeviceEnrollment`].
+///
+/// # Safety
+///
+/// - `persona_seed_ptr`, `device_mls_pk_ptr`, `device_nonce_ptr`, `out_buf`, and `out_len` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_authorization_sign(
+    persona_seed_ptr: *const u8,
+    persona_seed_len: usize,
+    device_mls_pk_ptr: *const u8,
+    device_mls_pk_len: usize,
+    device_nonce_ptr: *const u8,
+    device_nonce_len: usize,
+    issued_seq: u64,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_device_authorization_sign", || {
+        let persona_seed = Zeroizing::new(
+            match read_fixed_32(persona_seed_ptr, persona_seed_len, "persona_seed") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let device_mls_pk =
+            match read_fixed_32(device_mls_pk_ptr, device_mls_pk_len, "device_mls_pk") {
+                Ok(b) => b,
+                Err(code) => return code,
+            };
+        let device_nonce = match read_fixed_16(device_nonce_ptr, device_nonce_len, "device_nonce") {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let persona_key = SigningKey::from_bytes(&persona_seed);
+        let auth = match DeviceAuthorization::sign(
+            &persona_key,
+            device_mls_pk,
+            device_nonce,
+            issued_seq,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_AUTH;
+            }
+        };
+        let cbor = match auth.to_credential_bytes() {
+            Ok(c) => c,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_INTERNAL;
+            }
+        };
+        match write_owned_bytes(cbor, out_buf, out_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Complete delegated D2 enrollment by installing a D1-signed [`DeviceAuthorization`] and opening `DeviceHandle`.
+///
+/// # Safety
+///
+/// - `db_path_ptr`, `master_key_ptr`, `auth_cbor_ptr`, and `out_handle` must be valid; `anchor_path_ptr` may be null if `anchor_path_len == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_open_with_authorization(
+    db_path_ptr: *const u8,
+    db_path_len: usize,
+    anchor_path_ptr: *const u8,
+    anchor_path_len: usize,
+    master_key_ptr: *const u8,
+    master_key_len: usize,
+    auth_cbor_ptr: *const u8,
+    auth_cbor_len: usize,
+    out_handle: *mut *mut DeviceHandle,
+) -> i32 {
+    ffi_guard("mesh_chat_device_open_with_authorization", || {
+        if out_handle.is_null() {
+            set_last_error("null out_handle");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let db_path = match read_utf8(db_path_ptr, db_path_len, MAX_PATH_BYTES) {
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) => {
+                set_last_error("db_path cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let anchor = match parse_anchor_arg(anchor_path_ptr, anchor_path_len) {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        let master_bytes = Zeroizing::new(
+            match read_fixed_32(master_key_ptr, master_key_len, "master_key") {
+                Ok(b) => b,
+                Err(code) => return code,
+            },
+        );
+        let auth_cbor = match read_bytes(auth_cbor_ptr, auth_cbor_len, MAX_ENVELOPE_BYTES) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                set_last_error("auth_cbor cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let auth = match DeviceAuthorization::from_credential_bytes(auth_cbor) {
+            Ok(a) => a,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return MESH_CHAT_ERR_AUTH;
+            }
+        };
+        let master_key = MasterKey(*master_bytes);
+        match ChatDevice::open_with_device_authorization(db_path, &master_key, anchor, auth) {
+            Ok(device) => {
+                let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
+                let boxed = Box::new(DeviceHandle {
+                    device_id,
+                    next_group_gen: 0,
+                    active_group_generations: HashMap::new(),
+                    active_exporter_gen: 0,
+                    inner: Some(device),
+                    poisoned: false,
+                });
+                // SAFETY: `out_handle` checked non-null above.
+                unsafe {
+                    *out_handle = Box::into_raw(boxed);
+                }
+                MESH_CHAT_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                map_handle_error(&e)
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4252,6 +5229,7 @@ mod tests {
             device_id: 999,
             next_group_gen: 0,
             active_group_generations: HashMap::new(),
+            active_exporter_gen: 0,
             inner: None,
             poisoned: true,
         };

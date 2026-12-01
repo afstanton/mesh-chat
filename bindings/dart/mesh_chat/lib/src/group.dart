@@ -879,4 +879,176 @@ class ChatGroupHandle implements ffi.Finalizable {
       );
     });
   }
+
+  /// Compute the deterministic, frame-scoped 32-byte P2P `deliveryId` for
+  /// `(groupId, frameBytes)`.
+  static Uint8List computeP2pDeliveryId({
+    required Uint8List groupId,
+    required Uint8List frameBytes,
+  }) {
+    _validateGroupId(groupId, name: 'groupId');
+    if (frameBytes.isEmpty) {
+      throw const InvalidArgumentsException('frameBytes cannot be empty');
+    }
+    if (frameBytes.length > maxWireFrameBytes) {
+      throw const TooLargeException('frameBytes exceeds maxWireFrameBytes');
+    }
+    return using((Arena arena) {
+      final gidPtr = MeshChatBindings.copyBytesToArena(arena, groupId);
+      final framePtr = MeshChatBindings.copyBytesToArena(arena, frameBytes);
+      final outId = arena<ffi.Uint8>(32);
+      final res = mesh_chat_p2p_delivery_id(
+        gidPtr,
+        groupId.length,
+        framePtr,
+        frameBytes.length,
+        outId,
+        32,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to compute P2P delivery ID');
+      return Uint8List.fromList(outId.asTypedList(32));
+    });
+  }
+
+  /// Send an authenticated `ControlMessage::DeliveryReceipt` for [deliveryId].
+  Uint8List sendDeliveryReceipt({required Uint8List deliveryId}) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (deliveryId.length != 32) {
+      throw const InvalidArgumentsException(
+        'deliveryId must be exactly 32 bytes',
+      );
+    }
+    return using((Arena arena) {
+      final didPtr = MeshChatBindings.copyBytesToArena(arena, deliveryId);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_send_delivery_receipt(
+        handle,
+        devHandle,
+        didPtr,
+        32,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to send delivery receipt');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
+
+  /// Receive a P2P MLS wire frame with durable `deliveryId` deduplication and
+  /// pending delivery receipt tracking.
+  P2pReceiveOutcome receiveP2pFrame({
+    required Uint8List frameBytes,
+    List<Uint8List> rosterPersonaPks = const [],
+    bool sendReceipts = true,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    if (frameBytes.isEmpty) {
+      throw const InvalidArgumentsException('frameBytes cannot be empty');
+    }
+    if (frameBytes.length > maxWireFrameBytes) {
+      throw const TooLargeException('frameBytes exceeds maxWireFrameBytes');
+    }
+    _validateRoster(rosterPersonaPks);
+    return using((Arena arena) {
+      final framePtr = MeshChatBindings.copyBytesToArena(arena, frameBytes);
+      final rosterPtr = MeshChatBindings.copyKeyList32ToArena(
+        arena,
+        rosterPersonaPks,
+        label: 'rosterPersonaPks',
+      );
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_receive_p2p_frame(
+        handle,
+        devHandle,
+        framePtr,
+        frameBytes.length,
+        rosterPtr,
+        rosterPersonaPks.length,
+        sendReceipts ? 1 : 0,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to receive P2P frame');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return P2pReceiveOutcome.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
+    });
+  }
+
+  /// Decode and authenticate a `ControlMessage::DeliveryReceipt` body against
+  /// the MLS-authenticated [authorDeviceLeafPk]. Returns a
+  /// [VerifiedDeliveryReceipt] containing both `deliveryId` and
+  /// `authorDeviceLeafPk`, or throws [AuthException] on mismatch.
+  static VerifiedDeliveryReceipt verifyDeliveryReceipt({
+    required Uint8List authorDeviceLeafPk,
+    required Uint8List controlBody,
+    String channel = 'control',
+  }) {
+    if (authorDeviceLeafPk.length != 32) {
+      throw const InvalidArgumentsException(
+        'authorDeviceLeafPk must be exactly 32 bytes',
+      );
+    }
+    if (controlBody.isEmpty) {
+      throw const InvalidArgumentsException('controlBody cannot be empty');
+    }
+    if (controlBody.length > maxEnvelopeBytes) {
+      throw const TooLargeException('controlBody exceeds maxEnvelopeBytes');
+    }
+    final channelBytes = Uint8List.fromList(utf8.encode(channel));
+    if (channelBytes.isEmpty) {
+      throw const InvalidArgumentsException('channel cannot be empty');
+    }
+    if (channelBytes.length > maxMimeBytes) {
+      throw const TooLargeException('channel exceeds maxMimeBytes');
+    }
+    return using((Arena arena) {
+      final chanPtr = MeshChatBindings.copyBytesToArena(arena, channelBytes);
+      final pkPtr = MeshChatBindings.copyBytesToArena(
+        arena,
+        authorDeviceLeafPk,
+      );
+      final bodyPtr = MeshChatBindings.copyBytesToArena(arena, controlBody);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_control_verify_delivery_receipt(
+        chanPtr,
+        channelBytes.length,
+        pkPtr,
+        32,
+        bodyPtr,
+        controlBody.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to verify delivery receipt');
+      final jsonStr = MeshChatBindings.takeOwnedUtf8(
+        outBuf.value,
+        outLen.value,
+      );
+      return VerifiedDeliveryReceipt.fromJson(
+        jsonDecode(jsonStr) as Map<String, Object?>,
+      );
+    });
+  }
+
+  /// Verify that [envelope] is a `control` [ChatEnvelope] carrying an
+  /// authenticated `DeliveryReceipt`, returning [VerifiedDeliveryReceipt].
+  static VerifiedDeliveryReceipt verifyDeliveryReceiptEnvelope(
+    ChatEnvelope envelope,
+  ) {
+    return verifyDeliveryReceipt(
+      authorDeviceLeafPk: envelope.authorDeviceLeafPk,
+      controlBody: envelope.body,
+      channel: envelope.channel,
+    );
+  }
 }

@@ -305,6 +305,14 @@ fn persist_tracker(
     tracker: &OutboxTracker,
     retire_outbox_seq: Option<u64>,
 ) -> Result<(), i32> {
+    persist_tracker_retiring(dev, tracker, retire_outbox_seq.as_slice())
+}
+
+fn persist_tracker_retiring(
+    dev: &mesh_chat::ChatDevice,
+    tracker: &OutboxTracker,
+    retire_outbox_seqs: &[u64],
+) -> Result<(), i32> {
     let encoded = to_det_vec(tracker).map_err(|e| {
         set_last_error(e.to_string());
         MESH_CHAT_ERR_PROTOCOL
@@ -319,7 +327,7 @@ fn persist_tracker(
             set_last_error(e.to_string());
             MESH_CHAT_ERR_STORAGE
         })?;
-    if let Some(seq) = retire_outbox_seq {
+    for &seq in retire_outbox_seqs {
         dev.storage().ack_outbox_frame(seq).map_err(|e| {
             set_last_error(e.to_string());
             MESH_CHAT_ERR_STORAGE
@@ -1247,6 +1255,161 @@ pub unsafe extern "C" fn mesh_chat_device_outbox_confirm_delivered(
                     *out_retired = u8::from(retired);
                 }
                 Ok(())
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Mark a `(outbox_seq, mailbox_id)` destination as P2P `Forwarded`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_outbox_mark_forwarded(
+    device_ptr: *mut DeviceHandle,
+    outbox_seq: u64,
+    mbox_ptr: *const u8,
+    mbox_len: usize,
+    delivery_id_ptr: *const u8,
+    delivery_id_len: usize,
+    now: u64,
+    out_marked: *mut u8,
+) -> i32 {
+    ffi_guard_device("mesh_chat_device_outbox_mark_forwarded", device_ptr, || {
+        if out_marked.is_null() {
+            set_last_error("out_marked pointer is null");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        let mbox = match read_fixed_32(mbox_ptr, mbox_len, "mailbox_id") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let delivery_id = match read_fixed_32(delivery_id_ptr, delivery_id_len, "delivery_id") {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let res = with_device_mut(device_ptr, |_, dev| {
+            let mut tracker = load_tracker(dev)?;
+            let marked = tracker.mark_forwarded(outbox_seq, &mbox, delivery_id, now);
+            if marked {
+                persist_tracker(dev, &tracker, None)?;
+            }
+            // SAFETY: out_marked was checked non-null above.
+            unsafe {
+                *out_marked = u8::from(marked);
+            }
+            Ok(())
+        });
+        match res {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
+/// Confirm delivery of an `InFlight` or `Forwarded` destination by `(delivery_id, mailbox_id)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_outbox_confirm_delivered_by_delivery_id(
+    device_ptr: *mut DeviceHandle,
+    delivery_id_ptr: *const u8,
+    delivery_id_len: usize,
+    mbox_ptr: *const u8,
+    mbox_len: usize,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_device_outbox_confirm_delivered_by_delivery_id",
+        device_ptr,
+        || {
+            let delivery_id = match read_fixed_32(delivery_id_ptr, delivery_id_len, "delivery_id") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let mbox = match read_fixed_32(mbox_ptr, mbox_len, "mailbox_id") {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            let res = with_device_mut(device_ptr, |_, dev| {
+                let mut tracker = load_tracker(dev)?;
+                let retired = tracker.confirm_delivered_by_delivery_id(&delivery_id, &mbox);
+                persist_tracker_retiring(dev, &tracker, &retired)?;
+                let json = serde_json::to_vec(&retired).map_err(|e| {
+                    set_last_error(e.to_string());
+                    MESH_CHAT_ERR_INTERNAL
+                })?;
+                write_owned_bytes(json, out_json_buf, out_json_len)
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// Transition `Forwarded` entries older than `max_age_secs` back to `Pending`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_outbox_expire_forwarded(
+    device_ptr: *mut DeviceHandle,
+    now: u64,
+    max_age_secs: u64,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_device_outbox_expire_forwarded",
+        device_ptr,
+        || {
+            let res = with_device_mut(device_ptr, |_, dev| {
+                let mut tracker = load_tracker(dev)?;
+                let retired = tracker.expire_forwarded(now, max_age_secs);
+                persist_tracker_retiring(dev, &tracker, &retired)?;
+                let json = serde_json::to_vec(&retired).map_err(|e| {
+                    set_last_error(e.to_string());
+                    MESH_CHAT_ERR_INTERNAL
+                })?;
+                write_owned_bytes(json, out_json_buf, out_json_len)
+            });
+            match res {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
+}
+
+/// List all destinations currently in the `Forwarded` state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_outbox_forwarded_destinations(
+    device_ptr: *mut DeviceHandle,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+) -> i32 {
+    ffi_guard_device(
+        "mesh_chat_device_outbox_forwarded_destinations",
+        device_ptr,
+        || {
+            let res = with_device_ref(device_ptr, |_, dev| {
+                let tracker = load_tracker(dev)?;
+                let dtos: Vec<serde_json::Value> = tracker
+                    .forwarded_destinations()
+                    .into_iter()
+                    .map(|(outbox_seq, mbox, delivery_id, forwarded_at)| {
+                        serde_json::json!({
+                            "outboxSeq": outbox_seq,
+                            "mailboxIdHex": encode_hex(&mbox),
+                            "deliveryIdHex": encode_hex(&delivery_id),
+                            "forwardedAt": forwarded_at,
+                        })
+                    })
+                    .collect();
+                let json = serde_json::to_vec(&dtos).map_err(|e| {
+                    set_last_error(e.to_string());
+                    MESH_CHAT_ERR_INTERNAL
+                })?;
+                write_owned_bytes(json, out_json_buf, out_json_len)
             });
             match res {
                 Ok(()) => MESH_CHAT_OK,

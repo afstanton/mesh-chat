@@ -1590,6 +1590,7 @@ external void mesh_chat_backfill_exporter_free(ffi.Pointer<ffi.Void> handle);
 @ffi.Native<
   ffi.Int32 Function(
     ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
     ffi.Pointer<ffi.Uint8>,
     ffi.Size,
     ffi.Uint8,
@@ -1598,6 +1599,7 @@ external void mesh_chat_backfill_exporter_free(ffi.Pointer<ffi.Void> handle);
 >()
 external int mesh_chat_backfill_exporter_set_group_opt_in(
   ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
   ffi.Pointer<ffi.Uint8> groupIdPtr,
   int groupIdLen,
   int enabled,
@@ -1679,10 +1681,16 @@ external int mesh_chat_backfill_exporter_complete_offer(
 );
 
 @ffi.Native<
-  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Uint64, ffi.Pointer<ffi.Uint64>)
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint64>,
+  )
 >()
 external int mesh_chat_backfill_exporter_prune_expired(
   ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
   int now,
   ffi.Pointer<ffi.Uint64> outPruned,
 );
@@ -1739,6 +1747,394 @@ external int mesh_chat_backfill_request_unseal_offer(
 );
 
 /// Internal helpers for FFI error handling and buffer management.
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+  )
+>()
+external int mesh_chat_p2p_delivery_id(
+  ffi.Pointer<ffi.Uint8> groupIdPtr,
+  int groupIdLen,
+  ffi.Pointer<ffi.Uint8> framePtr,
+  int frameLen,
+  ffi.Pointer<ffi.Uint8> outDeliveryIdPtr,
+  int outDeliveryIdLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_send_delivery_receipt(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> deliveryIdPtr,
+  int deliveryIdLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outFrameBuf,
+  ffi.Pointer<ffi.Size> outFrameLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint8,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_receive_p2p_frame(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> framePtr,
+  int frameLen,
+  ffi.Pointer<ffi.Uint8> rosterPksPtr,
+  int rosterCount,
+  int sendReceipts,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_control_verify_delivery_receipt(
+  ffi.Pointer<ffi.Uint8> channelPtr,
+  int channelLen,
+  ffi.Pointer<ffi.Uint8> authorDevicePkPtr,
+  int authorDevicePkLen,
+  ffi.Pointer<ffi.Uint8> bodyPtr,
+  int bodyLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_pending_receipt_obligations(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_device_acknowledge_receipt_sent(
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> groupIdPtr,
+  int groupIdLen,
+  ffi.Pointer<ffi.Uint8> deliveryIdPtr,
+  int deliveryIdLen,
+  ffi.Pointer<ffi.Uint8> outRemoved,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_persona_binding_sign(
+  ffi.Pointer<ffi.Uint8> encounterSeedPtr,
+  int encounterSeedLen,
+  ffi.Pointer<ffi.Uint8> personaSeedPtr,
+  int personaSeedLen,
+  ffi.Pointer<ffi.Uint8> cardCborPtr,
+  int cardCborLen,
+  int expiresAt,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_persona_binding_verify_with_contact_card(
+  ffi.Pointer<ffi.Uint8> bindingCborPtr,
+  int bindingCborLen,
+  ffi.Pointer<ffi.Uint8> expectedEncounterPkPtr,
+  int expectedEncounterPkLen,
+  ffi.Pointer<ffi.Uint8> cardCborPtr,
+  int cardCborLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_persona_binding_verify_for_persona(
+  ffi.Pointer<ffi.Uint8> bindingCborPtr,
+  int bindingCborLen,
+  ffi.Pointer<ffi.Uint8> expectedEncounterPkPtr,
+  int expectedEncounterPkLen,
+  ffi.Pointer<ffi.Uint8> expectedPersonaPkPtr,
+  int expectedPersonaPkLen,
+  ffi.Pointer<ffi.Uint8> cardCborPtr,
+  int cardCborLen,
+  int now,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint32,
+    ffi.Uint32,
+    ffi.Uint32,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_master_key_wrap(
+  ffi.Pointer<ffi.Uint8> masterKeyPtr,
+  int masterKeyLen,
+  ffi.Pointer<ffi.Uint8> passphrasePtr,
+  int passphraseLen,
+  int mCostKib,
+  int tCost,
+  int pCost,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+  )
+>()
+external int mesh_chat_master_key_unwrap(
+  ffi.Pointer<ffi.Uint8> wrappedPtr,
+  int wrappedLen,
+  ffi.Pointer<ffi.Uint8> passphrasePtr,
+  int passphraseLen,
+  ffi.Pointer<ffi.Uint8> outKeyPtr,
+  int outKeyLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_prepare_delegated_enrollment(
+  ffi.Pointer<ffi.Uint8> dbPathPtr,
+  int dbPathLen,
+  ffi.Pointer<ffi.Uint8> anchorPathPtr,
+  int anchorPathLen,
+  ffi.Pointer<ffi.Uint8> masterKeyPtr,
+  int masterKeyLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_authorization_sign(
+  ffi.Pointer<ffi.Uint8> personaSeedPtr,
+  int personaSeedLen,
+  ffi.Pointer<ffi.Uint8> deviceMlsPkPtr,
+  int deviceMlsPkLen,
+  ffi.Pointer<ffi.Uint8> deviceNoncePtr,
+  int deviceNonceLen,
+  int issuedSeq,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Void>>,
+  )
+>()
+external int mesh_chat_device_open_with_authorization(
+  ffi.Pointer<ffi.Uint8> dbPathPtr,
+  int dbPathLen,
+  ffi.Pointer<ffi.Uint8> anchorPathPtr,
+  int anchorPathLen,
+  ffi.Pointer<ffi.Uint8> masterKeyPtr,
+  int masterKeyLen,
+  ffi.Pointer<ffi.Uint8> authCborPtr,
+  int authCborLen,
+  ffi.Pointer<ffi.Pointer<ffi.Void>> outHandle,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+  )
+>()
+external int mesh_chat_device_outbox_mark_forwarded(
+  ffi.Pointer<ffi.Void> devicePtr,
+  int outboxSeq,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Uint8> deliveryIdPtr,
+  int deliveryIdLen,
+  int now,
+  ffi.Pointer<ffi.Uint8> outMarked,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_confirm_delivered_by_delivery_id(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Uint8> deliveryIdPtr,
+  int deliveryIdLen,
+  ffi.Pointer<ffi.Uint8> mboxPtr,
+  int mboxLen,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_expire_forwarded(
+  ffi.Pointer<ffi.Void> devicePtr,
+  int now,
+  int maxAgeSecs,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_device_outbox_forwarded_destinations(
+  ffi.Pointer<ffi.Void> devicePtr,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outJsonBuf,
+  ffi.Pointer<ffi.Size> outJsonLen,
+);
+
 abstract final class MeshChatBindings {
   static const int ok = 0;
   static const int errPanic = -1;
