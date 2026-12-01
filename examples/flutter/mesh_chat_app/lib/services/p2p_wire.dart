@@ -1,0 +1,300 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import '../core/formatters.dart';
+
+/// Maximum allowed wire payload size (1 MiB) before decoding untrusted input.
+const int maxP2pWirePayloadBytes = 1024 * 1024;
+const int maxWireTitleLength = 128;
+const int maxWireRosterEntries = 64;
+const int maxWireOriginLength = 256;
+const int maxWireReasonLength = 256;
+
+String _reqString(
+  Map<String, Object?> json,
+  String key, {
+  int? maxLen,
+  bool allowEmpty = true,
+}) {
+  final val = json[key];
+  if (val is! String) {
+    throw FormatException('Missing or invalid string field "$key"');
+  }
+  if (!allowEmpty && val.isEmpty) {
+    throw FormatException('Field "$key" cannot be empty');
+  }
+  if (maxLen != null && val.length > maxLen) {
+    throw FormatException('Field "$key" exceeds max length ($maxLen)');
+  }
+  return val;
+}
+
+bool _reqBool(Map<String, Object?> json, String key) {
+  final val = json[key];
+  if (val is! bool) {
+    throw FormatException('Missing or invalid bool field "$key"');
+  }
+  return val;
+}
+
+Uint8List _reqBase64(
+  Map<String, Object?> json,
+  String key, {
+  int? exactLen,
+  bool allowEmpty = false,
+}) {
+  final raw = _reqString(json, key, allowEmpty: allowEmpty);
+  final bytes = Uint8List.fromList(base64Decode(raw));
+  if (!allowEmpty && bytes.isEmpty) {
+    throw FormatException('Field "$key" cannot be empty');
+  }
+  if (exactLen != null && bytes.length != exactLen) {
+    throw FormatException('Field "$key" must be $exactLen bytes');
+  }
+  return bytes;
+}
+
+/// Tagged wire messages exchanged over `AppP2pTransport`.
+///
+/// Format: `[1-byte tag][UTF-8 JSON payload]`.
+sealed class P2pWireMessage {
+  const P2pWireMessage();
+
+  int get tag;
+  Map<String, Object?> toJson();
+
+  Uint8List encode() {
+    final jsonBytes = utf8.encode(jsonEncode(toJson()));
+    final total = 1 + jsonBytes.length;
+    if (total > maxP2pWirePayloadBytes) {
+      throw ArgumentError(
+        'Wire payload ($total bytes) exceeds $maxP2pWirePayloadBytes bytes',
+      );
+    }
+    final out = Uint8List(total);
+    out[0] = tag;
+    out.setRange(1, total, jsonBytes);
+    return out;
+  }
+
+  static P2pWireMessage decode(Uint8List bytes) {
+    if (bytes.isEmpty) {
+      throw const FormatException('Empty P2P wire message');
+    }
+    if (bytes.length > maxP2pWirePayloadBytes) {
+      throw FormatException(
+        'P2P wire message (${bytes.length} bytes) exceeds 1 MiB ceiling',
+      );
+    }
+    final tag = bytes[0];
+    final jsonStr = utf8.decode(Uint8List.sublistView(bytes, 1));
+    final decoded = jsonDecode(jsonStr);
+    if (decoded is! Map<String, Object?>) {
+      throw const FormatException('P2P wire payload must be a JSON object');
+    }
+
+    return switch (tag) {
+      AuthChallengeWire.wireTag => AuthChallengeWire.fromJson(decoded),
+      AuthResponseWire.wireTag => AuthResponseWire.fromJson(decoded),
+      WelcomeWire.wireTag => WelcomeWire.fromJson(decoded),
+      GroupFrameWire.wireTag => GroupFrameWire.fromJson(decoded),
+      AuthRejectWire.wireTag => AuthRejectWire.fromJson(decoded),
+      _ => throw FormatException('Unknown P2P wire tag: $tag'),
+    };
+  }
+}
+
+/// Mutual endpoint authentication challenge sent before `KeyPackage` exchange.
+final class AuthChallengeWire extends P2pWireMessage {
+  const AuthChallengeWire({required this.nonce, this.origin = ''});
+
+  static const int wireTag = 0x01;
+
+  final Uint8List nonce;
+  final String origin;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'nonce_b64': base64Encode(nonce),
+    if (origin.isNotEmpty) 'origin': origin,
+  };
+
+  factory AuthChallengeWire.fromJson(Map<String, Object?> json) {
+    final nonce = _reqBase64(json, 'nonce_b64', exactLen: 32);
+    final rawOrigin = json['origin'];
+    var origin = '';
+    if (rawOrigin != null) {
+      if (rawOrigin is! String || rawOrigin.length > maxWireOriginLength) {
+        throw const FormatException('Invalid AuthChallenge origin');
+      }
+      origin = rawOrigin;
+    }
+    return AuthChallengeWire(nonce: nonce, origin: origin);
+  }
+}
+
+/// Responder's `AuthProof` + fresh MLS `KeyPackage` (+ optional `ContactCard`).
+final class AuthResponseWire extends P2pWireMessage {
+  const AuthResponseWire({
+    required this.authProofCbor,
+    required this.keyPackageBytes,
+    this.contactCardCbor,
+  });
+
+  static const int wireTag = 0x02;
+
+  final Uint8List authProofCbor;
+  final Uint8List keyPackageBytes;
+  final Uint8List? contactCardCbor;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'auth_proof_b64': base64Encode(authProofCbor),
+    'key_package_b64': base64Encode(keyPackageBytes),
+    if (contactCardCbor != null)
+      'contact_card_b64': base64Encode(contactCardCbor!),
+  };
+
+  factory AuthResponseWire.fromJson(Map<String, Object?> json) {
+    final cardRaw = json['contact_card_b64'];
+    Uint8List? cardBytes;
+    if (cardRaw != null) {
+      if (cardRaw is! String) {
+        throw const FormatException('Invalid contact_card_b64 field');
+      }
+      cardBytes = Uint8List.fromList(base64Decode(cardRaw));
+    }
+    return AuthResponseWire(
+      authProofCbor: _reqBase64(json, 'auth_proof_b64'),
+      keyPackageBytes: _reqBase64(json, 'key_package_b64'),
+      contactCardCbor: cardBytes,
+    );
+  }
+}
+
+/// Inviter's MLS `Welcome` + initial group metadata.
+final class WelcomeWire extends P2pWireMessage {
+  const WelcomeWire({
+    required this.groupId,
+    required this.title,
+    required this.isOneToOne,
+    required this.rosterPersonaPks,
+    required this.welcomeFrame,
+  });
+
+  static const int wireTag = 0x03;
+
+  final Uint8List groupId;
+  final String title;
+  final bool isOneToOne;
+  final List<Uint8List> rosterPersonaPks;
+  final Uint8List welcomeFrame;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'group_id_hex': encodeHex(groupId),
+    'title': title,
+    'is_one_to_one': isOneToOne,
+    'roster_persona_pks_hex': rosterPersonaPks.map(encodeHex).toList(),
+    'welcome_frame_b64': base64Encode(welcomeFrame),
+  };
+
+  factory WelcomeWire.fromJson(Map<String, Object?> json) {
+    final groupId = decodeHex(
+      _reqString(json, 'group_id_hex', allowEmpty: false),
+    );
+    if (groupId.isEmpty || groupId.length > 64) {
+      throw const FormatException('WelcomeWire groupId must be 1..=64 bytes');
+    }
+    final title = _reqString(json, 'title', maxLen: maxWireTitleLength);
+    final isOneToOne = _reqBool(json, 'is_one_to_one');
+    final rosterObj = json['roster_persona_pks_hex'];
+    if (rosterObj is! List<Object?> ||
+        rosterObj.isEmpty ||
+        rosterObj.length > maxWireRosterEntries) {
+      throw const FormatException('Invalid WelcomeWire roster');
+    }
+    final roster = <Uint8List>[];
+    for (final entry in rosterObj) {
+      if (entry is! String) {
+        throw const FormatException('Roster entry must be hex string');
+      }
+      final pk = decodeHex(entry);
+      if (pk.length != 32) {
+        throw const FormatException('Roster persona PK must be 32 bytes');
+      }
+      roster.add(pk);
+    }
+    return WelcomeWire(
+      groupId: groupId,
+      title: title,
+      isOneToOne: isOneToOne,
+      rosterPersonaPks: roster,
+      welcomeFrame: _reqBase64(json, 'welcome_frame_b64'),
+    );
+  }
+}
+
+/// Encrypted MLS application or commit frame for an existing group.
+final class GroupFrameWire extends P2pWireMessage {
+  const GroupFrameWire({required this.groupId, required this.wireFrame});
+
+  static const int wireTag = 0x04;
+
+  final Uint8List groupId;
+  final Uint8List wireFrame;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'group_id_hex': encodeHex(groupId),
+    'wire_frame_b64': base64Encode(wireFrame),
+  };
+
+  factory GroupFrameWire.fromJson(Map<String, Object?> json) {
+    final groupId = decodeHex(
+      _reqString(json, 'group_id_hex', allowEmpty: false),
+    );
+    if (groupId.isEmpty || groupId.length > 64) {
+      throw const FormatException(
+        'GroupFrameWire groupId must be 1..=64 bytes',
+      );
+    }
+    return GroupFrameWire(
+      groupId: groupId,
+      wireFrame: _reqBase64(json, 'wire_frame_b64'),
+    );
+  }
+}
+
+/// Explicit rejection sent when mutual endpoint authentication fails.
+final class AuthRejectWire extends P2pWireMessage {
+  const AuthRejectWire({required this.reason});
+
+  static const int wireTag = 0x05;
+
+  final String reason;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {'reason': reason};
+
+  factory AuthRejectWire.fromJson(Map<String, Object?> json) {
+    return AuthRejectWire(
+      reason: _reqString(json, 'reason', maxLen: maxWireReasonLength),
+    );
+  }
+}

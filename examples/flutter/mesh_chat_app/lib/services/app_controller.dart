@@ -1,0 +1,404 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:mesh_chat_dart/mesh_chat_dart.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../core/formatters.dart';
+import 'keystore_service.dart';
+import 'vault_engine.dart';
+import 'vault_protocol.dart';
+
+enum AppLifecyclePhase { loading, onboarding, ready, error }
+
+/// Reactive application controller bridging [KeystoreService] and [VaultEngine]
+/// to the adaptive Flutter UI.
+class AppController extends ChangeNotifier {
+  AppController({
+    required this.keystore,
+    Future<VaultEngine> Function()? engineFactory,
+    Future<Directory> Function()? supportDirProvider,
+  }) : _engineFactory = engineFactory ?? VaultEngine.spawn,
+       _supportDirProvider =
+           supportDirProvider ?? getApplicationSupportDirectory;
+
+  final KeystoreService keystore;
+  final Future<VaultEngine> Function() _engineFactory;
+  final Future<Directory> Function() _supportDirProvider;
+
+  VaultEngine? _engine;
+  StreamSubscription<VaultEvent>? _eventSub;
+
+  AppLifecyclePhase _phase = AppLifecyclePhase.loading;
+  String? _errorMessage;
+  bool _needsDeviceRestart = false;
+  VaultIdentityInfo? _identity;
+  List<GroupSummary> _groups = const [];
+  List<ContactView> _contacts = const [];
+  List<DiscoveredPeerInfo> _peers = const [];
+  final Map<String, List<ChatMessageItem>> _messagesByGroup = {};
+  String? _selectedGroupIdHex;
+  String? _selectedContactPersonaHex;
+
+  AppLifecyclePhase get phase => _phase;
+  String? get errorMessage => _errorMessage;
+  bool get needsDeviceRestart => _needsDeviceRestart;
+  VaultIdentityInfo? get identity => _identity;
+  List<GroupSummary> get groups => _groups;
+  List<ContactView> get contacts => _contacts;
+  List<DiscoveredPeerInfo> get peers => _peers;
+  String? get selectedGroupIdHex => _selectedGroupIdHex;
+  String? get selectedContactPersonaHex => _selectedContactPersonaHex;
+  bool get isUsingDevKeystoreFallback => keystore.isUsingDevFallback;
+  String? get keystoreDiagnostics => keystore.fallbackDiagnostics;
+
+  List<ChatMessageItem> messagesFor(String groupIdHex) =>
+      _messagesByGroup[groupIdHex] ?? const [];
+
+  GroupSummary? groupById(String groupIdHex) {
+    for (final g in _groups) {
+      if (g.groupIdHex == groupIdHex) return g;
+    }
+    return null;
+  }
+
+  ContactView? contactByPersonaHex(String personaPkHex) {
+    for (final c in _contacts) {
+      if (c.personaPkHex == personaPkHex) return c;
+    }
+    return null;
+  }
+
+  Future<String> _vaultDbPath() async {
+    final dir = await _supportDirProvider();
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return p.join(dir.path, 'mesh_chat.redb');
+  }
+
+  Future<void> initialize() async {
+    _phase = AppLifecyclePhase.loading;
+    _errorMessage = null;
+    _needsDeviceRestart = false;
+    notifyListeners();
+
+    try {
+      final dbPath = await _vaultDbPath();
+      final masterKey = await keystore.readMasterKey();
+      final dbExists = await File(dbPath).exists();
+
+      if (!dbExists) {
+        _phase = AppLifecyclePhase.onboarding;
+        notifyListeners();
+        return;
+      }
+
+      if (masterKey == null) {
+        _errorMessage =
+            'An existing encrypted vault was found, but its unlock key is '
+            'missing from secure storage. Recovery is required to avoid '
+            'overwriting existing data.';
+        _phase = AppLifecyclePhase.error;
+        notifyListeners();
+        return;
+      }
+
+      var p2pSeed = await keystore.readP2pSeed();
+      if (p2pSeed == null) {
+        p2pSeed = generateRandomBytes(32);
+        await keystore.writeP2pSeed(p2pSeed);
+      }
+
+      await _startEngine();
+      try {
+        _identity = await _engine!.openExisting(
+          dbPath: dbPath,
+          anchorPath: '$dbPath.anchor',
+          masterKey: masterKey,
+          p2pSeed: p2pSeed,
+        );
+      } finally {
+        zeroizeBytes(masterKey);
+        zeroizeBytes(p2pSeed);
+      }
+      await _refreshAll();
+      _phase = AppLifecyclePhase.ready;
+      notifyListeners();
+    } catch (e) {
+      _errorMessage = e.toString();
+      _phase = AppLifecyclePhase.error;
+      notifyListeners();
+    }
+  }
+
+  Future<void> createIdentity({required String displayName}) async {
+    _phase = AppLifecyclePhase.loading;
+    _errorMessage = null;
+    notifyListeners();
+
+    final dbPath = await _vaultDbPath();
+    if (await File(dbPath).exists()) {
+      const msg =
+          'Cannot create a new identity: an encrypted vault already exists.';
+      _errorMessage = msg;
+      _phase = AppLifecyclePhase.error;
+      notifyListeners();
+      throw StateError(msg);
+    }
+
+    final masterKey = generateRandomBytes(32);
+    final personaSeed = generateRandomBytes(32);
+    final p2pSeed = generateRandomBytes(32);
+    try {
+      await keystore.writeMasterKey(masterKey);
+      await keystore.writePersonaSeed(personaSeed);
+      await keystore.writeP2pSeed(p2pSeed);
+
+      await _startEngine();
+      _identity = await _engine!.openOrCreate(
+        dbPath: dbPath,
+        anchorPath: '$dbPath.anchor',
+        masterKey: masterKey,
+        personaSeed: personaSeed,
+        p2pSeed: p2pSeed,
+        displayName: displayName,
+      );
+      await _refreshAll();
+      _phase = AppLifecyclePhase.ready;
+      notifyListeners();
+    } catch (e) {
+      try {
+        await keystore.clearAll();
+      } catch (_) {}
+      _errorMessage = e.toString();
+      _phase = AppLifecyclePhase.error;
+      notifyListeners();
+    } finally {
+      zeroizeBytes(masterKey);
+      zeroizeBytes(personaSeed);
+      zeroizeBytes(p2pSeed);
+    }
+  }
+
+  Future<void> _startEngine() async {
+    await _eventSub?.cancel();
+    await _engine?.dispose();
+    final engine = await _engineFactory();
+    _engine = engine;
+    _eventSub = engine.events.listen(_handleVaultEvent);
+  }
+
+  void _handleVaultEvent(VaultEvent event) {
+    switch (event) {
+      case VaultReadyEvent():
+        _identity = event.identity;
+        notifyListeners();
+      case GroupsUpdatedEvent():
+        unawaited(_refreshGroups());
+      case MessagesUpdatedEvent():
+        unawaited(_refreshMessages(event.groupIdHex));
+      case ContactsUpdatedEvent():
+        unawaited(_refreshContacts());
+      case PeersUpdatedEvent():
+        unawaited(_refreshPeers());
+      case BootstrapCompletedEvent():
+        _selectedGroupIdHex = event.groupIdHex;
+        unawaited(_refreshAll());
+      case BootstrapFailedEvent():
+        _errorMessage = event.message;
+        notifyListeners();
+      case GroupHandleReloadRequiredEvent():
+        unawaited(_refreshGroups());
+      case DeviceRestartRequiredEvent():
+        _needsDeviceRestart = true;
+        _errorMessage = event.message;
+        notifyListeners();
+    }
+  }
+
+  Future<void> _refreshAll() async {
+    await Future.wait([
+      _refreshIdentity(),
+      _refreshGroups(),
+      _refreshContacts(),
+      _refreshPeers(),
+    ]);
+    if (_selectedGroupIdHex != null) {
+      await _refreshMessages(_selectedGroupIdHex!);
+    }
+  }
+
+  Future<void> _refreshIdentity() async {
+    final engine = _engine;
+    if (engine == null) return;
+    _identity = await engine.identityInfo();
+    notifyListeners();
+  }
+
+  Future<void> _refreshGroups() async {
+    final engine = _engine;
+    if (engine == null) return;
+    _groups = await engine.listGroups();
+    notifyListeners();
+  }
+
+  Future<void> _refreshContacts() async {
+    final engine = _engine;
+    if (engine == null) return;
+    _contacts = await engine.loadContacts();
+    notifyListeners();
+  }
+
+  Future<void> _refreshPeers() async {
+    final engine = _engine;
+    if (engine == null) return;
+    _peers = await engine.discoveredPeers();
+    notifyListeners();
+  }
+
+  Future<void> _refreshMessages(String groupIdHex) async {
+    final engine = _engine;
+    if (engine == null) return;
+    _messagesByGroup[groupIdHex] = await engine.loadMessages(groupIdHex);
+    notifyListeners();
+  }
+
+  void selectGroup(String? groupIdHex) {
+    _selectedGroupIdHex = groupIdHex;
+    if (groupIdHex != null) {
+      unawaited(_refreshMessages(groupIdHex));
+    }
+    notifyListeners();
+  }
+
+  void selectContact(String? personaPkHex) {
+    _selectedContactPersonaHex = personaPkHex;
+    notifyListeners();
+  }
+
+  Future<String> generateInviteUri() async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final seed = await keystore.readPersonaSeed();
+    if (seed == null) {
+      throw StateError('Persona seed is not stored on this device');
+    }
+    try {
+      return await engine.generateInviteUri(personaSeed: seed);
+    } finally {
+      zeroizeBytes(seed);
+    }
+  }
+
+  Future<ContactView> importInviteUri(String uri) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final contact = await engine.importInviteUri(uri);
+    await _refreshContacts();
+    _selectedContactPersonaHex = contact.personaPkHex;
+    notifyListeners();
+    return contact;
+  }
+
+  Future<void> setContactTrustLevel(
+    Uint8List personaPk,
+    TrustLevel trustLevel,
+  ) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.setContactTrustLevel(personaPk, trustLevel);
+    await _refreshContacts();
+  }
+
+  Future<String> connectAndBootstrapContact({
+    required String addr,
+    required ContactView contact,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final groupIdHex = await engine.connectAndBootstrapContact(
+      addr: addr,
+      contactPersonaPk: contact.profile.personaPk,
+      groupTitle: contact.profile.displayName,
+      isOneToOne: true,
+    );
+    _selectedGroupIdHex = groupIdHex;
+    await _refreshAll();
+    return groupIdHex;
+  }
+
+  Future<GroupSummary> createLocalGroup(String title) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final summary = await engine.createLocalGroup(title: title);
+    _selectedGroupIdHex = summary.groupIdHex;
+    await _refreshGroups();
+    return summary;
+  }
+
+  Future<void> sendMessage({
+    required String groupIdHex,
+    required String text,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendMessage(groupIdHex: groupIdHex, text: text);
+    await _refreshMessages(groupIdHex);
+    await _refreshGroups();
+  }
+
+  Future<void> retryMessage({
+    required String groupIdHex,
+    required String msgIdHex,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.retryMessage(groupIdHex: groupIdHex, msgIdHex: msgIdHex);
+    await _refreshMessages(groupIdHex);
+  }
+
+  Future<void> saveDraft({
+    required String groupIdHex,
+    required String text,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.saveDraft(groupIdHex: groupIdHex, text: text);
+    await _refreshGroups();
+  }
+
+  Future<String?> loadDraft(String groupIdHex) async {
+    final engine = _engine;
+    if (engine == null) return null;
+    return engine.loadDraft(groupIdHex);
+  }
+
+  Future<List<SearchHitView>> searchMessages(String query) async {
+    final engine = _engine;
+    if (engine == null) return const [];
+    return engine.searchMessages(query);
+  }
+
+  Future<List<ActiveLeafView>> activeLeaves(String groupIdHex) async {
+    final engine = _engine;
+    if (engine == null) return const [];
+    return engine.activeLeaves(groupIdHex);
+  }
+
+  Future<void> restartVault() async {
+    await _eventSub?.cancel();
+    await _engine?.dispose();
+    _engine = null;
+    await initialize();
+  }
+
+  @override
+  void dispose() {
+    unawaited(_eventSub?.cancel());
+    unawaited(_engine?.dispose());
+    super.dispose();
+  }
+}
