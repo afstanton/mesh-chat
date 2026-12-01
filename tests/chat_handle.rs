@@ -427,6 +427,7 @@ fn offline_partition_and_causal_dag_convergence() {
                         ControlMessage::SyncResponse { .. } => {
                             let _ = handles[peer].apply_sync_response(&devs[peer], &ctrl);
                         }
+                        ControlMessage::DeliveryReceipt { .. } => {}
                     }
                 }
             }
@@ -465,7 +466,8 @@ fn offline_partition_and_causal_dag_convergence() {
                         ControlMessage::SyncResponse { .. } => {
                             let _ = handles[peer].apply_sync_response(&devs[peer], &ctrl);
                         }
-                        ControlMessage::FrontierSummary { .. } => {}
+                        ControlMessage::FrontierSummary { .. }
+                        | ControlMessage::DeliveryReceipt { .. } => {}
                     }
                 }
             }

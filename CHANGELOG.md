@@ -2,7 +2,17 @@
 
 All notable changes to `mesh-chat` will be documented in this file.
 
-## [0.1.1] - Unreleased
+## [0.1.2] - 2026-12-01
+
+### Added
+- `OutboxDeliveryState::Forwarded`, `OutboxTracker::mark_forwarded`, `confirm_delivered_by_delivery_id`, `expire_forwarded`, and `forwarded_destinations` (under `transport-protocol`) to retain durable outbox frames until P2P delivery confirmation or TTL expiry.
+- `ControlMessage::DeliveryReceipt`, `ChatGroupHandle::send_delivery_receipt`, `ChatGroupHandle::receive_p2p_frame`, `compute_p2p_delivery_id`, `ChatDevice::pending_receipt_obligations`, and `ChatDevice::acknowledge_receipt_sent` for frame-scoped P2P deduplication, crash-safe receipt obligations, and No-Loop enforcement.
+- `ChatPersonaBinding` (`sign`, `verify`, `to_cbor_bytes`, `from_cbor_bytes`) for dual-signed `mesh_identity` Encounter ↔ `mesh-chat` persona binding.
+- Rust Argon2id master-key wrapping (`Argon2Params`, `wrap_master_key`, `unwrap_master_key`).
+- Delegated secondary-device enrollment without `persona_key` on D2 (`ChatDevice::prepare_delegated_enrollment`, `ChatDevice::open_with_device_authorization`, `PendingDeviceEnrollment`).
+- Persisted `BackfillExporter` opt-ins, `seen_requests` replay table, and `active_offers` in encrypted vault storage (`BackfillExporter::from_device`, `persist_to_device`, `set_group_opt_in_persisted`, `serve_request_persisted`, `prune_expired_offers_persisted`).
+
+## [0.1.1] - 2026-11-30
 
 ### Added
 - `EncryptedRedbStorage::open_existing`, `ChatDevice::open_existing`, and `ChatDevice::load_from_storage` to reopen an initialized device vault without creating a file on missing paths or requiring `persona_key`.

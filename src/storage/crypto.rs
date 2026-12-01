@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use cbor2::Value;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -10,9 +11,10 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::limits::SCHEMA_VERSION;
+use crate::storage::vault::StorageError;
 
 const DOMAIN_CANARY: &str = "mesh/chat/storage/canary/v1";
 const DOMAIN_COMMIT_SEQ: &str = "mesh/chat/storage/commit-seq/v1";
@@ -167,4 +169,173 @@ pub fn decrypt_aead(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, 
     cipher
         .decrypt(Nonce::from_slice(nonce_bytes), Payload { msg: ct, aad })
         .map_err(|_| AeadError)
+}
+
+/// Format version byte for Argon2id-wrapped [`MasterKey`] blobs.
+pub const WRAPPED_KEY_VERSION: u8 = 1;
+
+/// Minimum passphrase length (in bytes) required for [`wrap_master_key`].
+pub const MIN_PASSPHRASE_LEN: usize = 12;
+
+/// Maximum passphrase length (in bytes) accepted by [`wrap_master_key`] / [`unwrap_master_key`].
+pub const MAX_PASSPHRASE_LEN: usize = 1024;
+
+/// Exact byte length of a wrapped [`MasterKey`] blob (`41`-byte header + `32`-byte key + `16`-byte tag).
+pub const WRAPPED_MASTER_KEY_BYTES: usize = 89;
+
+const WRAPPED_HEADER_LEN: usize = 1 + 4 + 4 + 4 + 16 + NONCE_LEN;
+
+/// Tunable Argon2id cost parameters for [`wrap_master_key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Argon2Params {
+    /// Memory cost in KiB (`8_192..=524_288`, default `65_536` = 64 MiB).
+    pub m_cost_kib: u32,
+    /// Time cost / iterations (`1..=16`, default `3`).
+    pub t_cost: u32,
+    /// Parallelism lanes (`1..=8`, default `1`).
+    pub p_cost: u32,
+}
+
+impl Default for Argon2Params {
+    fn default() -> Self {
+        Self {
+            m_cost_kib: 65_536,
+            t_cost: 3,
+            p_cost: 1,
+        }
+    }
+}
+
+impl Argon2Params {
+    /// Validate that parameters fall within defensive resource bounds.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if !(8_192..=524_288).contains(&self.m_cost_kib) {
+            return Err(StorageError::InvalidKeyWrap(format!(
+                "m_cost_kib {} must be in 8192..=524288",
+                self.m_cost_kib
+            )));
+        }
+        if !(1..=16).contains(&self.t_cost) {
+            return Err(StorageError::InvalidKeyWrap(format!(
+                "t_cost {} must be in 1..=16",
+                self.t_cost
+            )));
+        }
+        if !(1..=8).contains(&self.p_cost) {
+            return Err(StorageError::InvalidKeyWrap(format!(
+                "p_cost {} must be in 1..=8",
+                self.p_cost
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn derive_wrapping_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+    params: Argon2Params,
+) -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    params.validate()?;
+    if passphrase.len() < MIN_PASSPHRASE_LEN {
+        return Err(StorageError::InvalidKeyWrap(format!(
+            "passphrase must be at least {MIN_PASSPHRASE_LEN} bytes"
+        )));
+    }
+    if passphrase.len() > MAX_PASSPHRASE_LEN {
+        return Err(StorageError::InvalidKeyWrap(format!(
+            "passphrase exceeds {MAX_PASSPHRASE_LEN} bytes"
+        )));
+    }
+    let a2_params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
+        .map_err(|e| StorageError::InvalidKeyWrap(format!("argon2 params: {e}")))?;
+    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, a2_params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    a2.hash_password_into(passphrase.as_bytes(), salt, out.as_mut())
+        .map_err(|e| StorageError::InvalidKeyWrap(format!("argon2 kdf: {e}")))?;
+    Ok(out)
+}
+
+/// Derive a 32-byte wrapping key from `passphrase` using Argon2id and encrypt `master_key`
+/// with ChaCha20Poly1305 (binding the versioned KDF header as AAD).
+pub fn wrap_master_key(
+    master_key: &MasterKey,
+    passphrase: &str,
+    params: Argon2Params,
+) -> Result<Vec<u8>, StorageError> {
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let key = derive_wrapping_key(passphrase, &salt, params)?;
+    let mut out = Vec::with_capacity(WRAPPED_MASTER_KEY_BYTES);
+    out.push(WRAPPED_KEY_VERSION);
+    out.extend_from_slice(&params.m_cost_kib.to_be_bytes());
+    out.extend_from_slice(&params.t_cost.to_be_bytes());
+    out.extend_from_slice(&params.p_cost.to_be_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+
+    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &master_key.0,
+                aad: &out,
+            },
+        )
+        .map_err(|_| StorageError::AuthFailed)?;
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Unwrap an Argon2id + ChaCha20Poly1305 wrapped [`MasterKey`] blob using `passphrase`.
+pub fn unwrap_master_key(wrapped: &[u8], passphrase: &str) -> Result<MasterKey, StorageError> {
+    if wrapped.len() != WRAPPED_MASTER_KEY_BYTES {
+        return Err(StorageError::InvalidKeyWrap(format!(
+            "wrapped key length {} != {WRAPPED_MASTER_KEY_BYTES}",
+            wrapped.len()
+        )));
+    }
+    if wrapped[0] != WRAPPED_KEY_VERSION {
+        return Err(StorageError::InvalidKeyWrap(format!(
+            "unsupported wrapped key version {}",
+            wrapped[0]
+        )));
+    }
+    let m_cost_kib = u32::from_be_bytes(wrapped[1..5].try_into().expect("4 bytes"));
+    let t_cost = u32::from_be_bytes(wrapped[5..9].try_into().expect("4 bytes"));
+    let p_cost = u32::from_be_bytes(wrapped[9..13].try_into().expect("4 bytes"));
+    let salt: [u8; 16] = wrapped[13..29].try_into().expect("16 bytes");
+    let nonce_bytes: [u8; NONCE_LEN] = wrapped[29..WRAPPED_HEADER_LEN]
+        .try_into()
+        .expect("12 bytes");
+    let header = &wrapped[..WRAPPED_HEADER_LEN];
+    let ct = &wrapped[WRAPPED_HEADER_LEN..];
+
+    let params = Argon2Params {
+        m_cost_kib,
+        t_cost,
+        p_cost,
+    };
+    let key = derive_wrapping_key(passphrase, &salt, params)?;
+    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: header,
+                },
+            )
+            .map_err(|_| StorageError::AuthFailed)?,
+    );
+    let arr: [u8; 32] = pt
+        .as_slice()
+        .try_into()
+        .map_err(|_| StorageError::AuthFailed)?;
+    Ok(MasterKey(arr))
 }

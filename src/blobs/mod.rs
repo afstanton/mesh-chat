@@ -4,9 +4,9 @@ pub mod backfill;
 pub mod puller;
 
 pub use backfill::{
-    BackfillError, BackfillExporter, BackfillRequest, GroupAdmissionProvider,
-    HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle, HistoryOffer,
-    InMemoryAdmissionProvider, PendingBackfillRequest, import_history_bundle,
+    BACKFILL_EXPORTER_META_KEY, BackfillError, BackfillExporter, BackfillRequest,
+    GroupAdmissionProvider, HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle,
+    HistoryOffer, InMemoryAdmissionProvider, PendingBackfillRequest, import_history_bundle,
 };
 pub use puller::{
     BAO_BLOCK_SIZE, BlobEncoder, BlobError, BlobKey, BlobPointer, BlobPuller, ChunkSource,

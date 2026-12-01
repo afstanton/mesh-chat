@@ -1,6 +1,6 @@
 [package]
 name = "mesh-chat"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
@@ -13,7 +13,7 @@ categories = ["cryptography", "network-programming"]
 
 [features]
 default = ["blobs"]
-blobs = ["dep:bao-tree", "dep:blake3", "dep:hpke"]
+blobs = ["dep:bao-tree", "dep:hpke"]
 transport-protocol = ["dep:base64"]
 transport-client = [
     "transport-protocol",
@@ -25,9 +25,10 @@ transport-client = [
 test-support = []
 
 [dependencies]
+argon2 = "0.5"
 bao-tree = { version = "0.17.0", default-features = false, features = ["validate"], optional = true }
 base64 = { version = "0.22", optional = true }
-blake3 = { version = "1.8", optional = true }
+blake3 = "1.8"
 cbor2 = "1.2"
 chacha20poly1305 = "0.10"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }

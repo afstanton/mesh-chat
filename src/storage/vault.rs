@@ -123,6 +123,9 @@ pub enum StorageError {
     /// Storage key exceeded [`MAX_STORAGE_KEY_BYTES`].
     #[error("storage key exceeds {MAX_STORAGE_KEY_BYTES} bytes: {0}")]
     KeyTooLarge(usize),
+    /// Passphrase key-wrapping or unwrapping failed validation.
+    #[error("invalid wrapped key or passphrase: {0}")]
+    InvalidKeyWrap(String),
     /// Storage value exceeded [`MAX_STORAGE_VALUE_BYTES`].
     #[error("storage value exceeds {MAX_STORAGE_VALUE_BYTES} bytes: {0}")]
     ValueTooLarge(usize),

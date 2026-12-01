@@ -944,11 +944,11 @@ impl ChatTransportDriver {
                     last_seq: seq,
                 };
                 let cursor_bytes = to_det_vec(&next_cursor)?;
-                match grp.receive_frame_with_meta_internal(
+                match grp.receive_frame_with_metas_internal(
                     &mut dev,
                     &frame_bytes,
                     &roster,
-                    Some((&cursor_key, cursor_bytes.clone())),
+                    &[(cursor_key.clone(), cursor_bytes.clone())],
                 ) {
                     Ok(ev) => {
                         let drained = grp.drain_events();

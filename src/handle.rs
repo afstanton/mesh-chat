@@ -138,17 +138,25 @@ pub enum HandleError {
     /// Unexpected MLS message or control payload variant.
     #[error("unexpected message type")]
     UnexpectedMessageType,
+    /// Pending P2P delivery receipt obligation queue reached its capacity ceiling.
+    #[error("pending receipt obligations full (limit {limit})")]
+    PendingReceiptsFull {
+        /// Configured capacity ceiling.
+        limit: usize,
+    },
 }
 
 impl HandleError {
     /// Return `true` if this error is transient/retryable (storage I/O, future epoch awaiting
-    /// Commit, or full causal pending buffer) rather than a permanent malformed/unauthorized frame.
+    /// Commit, full causal pending buffer, or full pending receipt queue) rather than a permanent
+    /// malformed/unauthorized frame.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             Self::Storage(_)
                 | Self::FutureEpoch { .. }
                 | Self::RollbackReloadFailed { .. }
+                | Self::PendingReceiptsFull { .. }
                 | Self::Dag(
                     DagError::SenderPendingFull { .. }
                         | DagError::GroupPendingFull { .. }
@@ -225,9 +233,50 @@ pub enum ControlMessage {
         /// IDs within range that are currently unavailable.
         unavailable_ids: Vec<[u8; 32]>,
     },
+    /// Authenticated delivery acknowledgement for a P2P frame (`Channel::Control`, no-loop).
+    DeliveryReceipt {
+        /// Frame-scoped P2P delivery identifier.
+        #[serde(with = "serde_bytes")]
+        delivery_id: [u8; 32],
+        /// Recipient device MLS public key acknowledging receipt.
+        #[serde(with = "serde_bytes")]
+        recipient_device_pk: [u8; 32],
+    },
 }
 
 impl ControlMessage {
+    /// Construct a [`ControlMessage::DeliveryReceipt`].
+    pub fn delivery_receipt(delivery_id: [u8; 32], recipient_device_pk: [u8; 32]) -> Self {
+        Self::DeliveryReceipt {
+            delivery_id,
+            recipient_device_pk,
+        }
+    }
+
+    /// Verify that `env` is a `Channel::Control` [`ControlMessage::DeliveryReceipt`] whose
+    /// `recipient_device_pk` matches the MLS-authenticated `env.author_device_leaf_pk`.
+    ///
+    /// Returns `Ok((delivery_id, env.author_device_leaf_pk))` on success.
+    pub fn verify_delivery_receipt_envelope(
+        env: &Envelope,
+    ) -> Result<([u8; 32], [u8; 32]), HandleError> {
+        if !matches!(env.channel, Channel::Control) {
+            return Err(HandleError::UnexpectedMessageType);
+        }
+        match Self::decode(&env.body)? {
+            Self::DeliveryReceipt {
+                delivery_id,
+                recipient_device_pk,
+            } => {
+                if recipient_device_pk != env.author_device_leaf_pk {
+                    return Err(HandleError::Auth(AuthError::InvalidPublicKey));
+                }
+                Ok((delivery_id, env.author_device_leaf_pk))
+            }
+            _ => Err(HandleError::UnexpectedMessageType),
+        }
+    }
+
     /// Construct a [`ControlMessage::FrontierSummary`].
     pub fn frontier_summary(tips: &[[u8; 32]]) -> Self {
         Self::FrontierSummary {
@@ -328,7 +377,75 @@ pub struct ChatDevice {
 }
 
 const DEVICE_META_KEY: &[u8] = b"mesh/chat/device-meta/v1";
+const PENDING_ENROLLMENT_META_KEY: &[u8] = b"mesh/chat/pending-enrollment/v1";
 const REVOCATIONS_META_KEY: &[u8] = b"mesh/chat/revocations-meta/v1";
+const P2P_DEDUP_META_PREFIX: &[u8] = b"mesh/chat/p2p-dedup/v1/";
+const P2P_PENDING_RECEIPTS_META_KEY: &[u8] = b"mesh/chat/p2p-pending-receipts/v1";
+
+/// Domain separation tag for frame-scoped P2P delivery IDs.
+pub const P2P_DELIVERY_ID_DOMAIN: &[u8] = b"mesh/chat/p2p-delivery/v1";
+
+/// Maximum number of P2P `delivery_id` entries retained per group.
+pub const MAX_P2P_DEDUP_ENTRIES: usize = 8_192;
+
+/// Maximum number of pending P2P delivery receipt obligations stored on a device.
+pub const MAX_PENDING_RECEIPT_OBLIGATIONS: usize = 4_096;
+
+/// Compute the deterministic, frame-scoped 32-byte P2P `delivery_id` for `(group_id, frame_bytes)`.
+pub fn compute_p2p_delivery_id(group_id: &[u8], frame_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(P2P_DELIVERY_ID_DOMAIN);
+    hasher.update(&(group_id.len() as u64).to_be_bytes());
+    hasher.update(group_id);
+    hasher.update(frame_bytes);
+    *hasher.finalize().as_bytes()
+}
+
+/// Staged delegated device enrollment awaiting a D1-signed [`DeviceAuthorization`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeviceEnrollment {
+    /// Fresh Ed25519 MLS leaf verifying key generated on the secondary device.
+    #[serde(with = "serde_bytes")]
+    pub device_mls_pk: [u8; 32],
+    /// Random 16-byte device nonce bound into the [`DeviceAuthorization`].
+    #[serde(with = "serde_bytes")]
+    pub device_nonce: [u8; 16],
+}
+
+/// Crash-safe pending P2P delivery receipt obligation persisted atomically with `receive_p2p_frame`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReceiptObligation {
+    /// Target MLS group identifier.
+    #[serde(with = "serde_bytes")]
+    pub group_id: Vec<u8>,
+    /// Frame-scoped P2P delivery identifier to acknowledge.
+    #[serde(with = "serde_bytes")]
+    pub delivery_id: [u8; 32],
+    /// Local recipient device MLS public key that processed the frame.
+    #[serde(with = "serde_bytes")]
+    pub recipient_device_pk: [u8; 32],
+}
+
+/// Outcome returned by [`ChatGroupHandle::receive_p2p_frame`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum P2pReceiveOutcome {
+    /// Frame was newly processed and committed.
+    Processed {
+        /// Decoded MLS/application event.
+        event: Box<ChatEvent>,
+        /// Frame-scoped P2P delivery identifier.
+        delivery_id: [u8; 32],
+        /// Whether a `DeliveryReceipt` should be sent (`send_receipts && !is_control`).
+        receipt_needed: bool,
+    },
+    /// Frame was already committed earlier (multi-path duplicate).
+    AlreadyProcessed {
+        /// Frame-scoped P2P delivery identifier.
+        delivery_id: [u8; 32],
+        /// Whether a `DeliveryReceipt` should be regenerated (`send_receipts && !was_control`).
+        receipt_needed: bool,
+    },
+}
 
 impl ChatDevice {
     /// Open (or create) an encrypted vault at `path` and initialize or reload a [`ChatDevice`].
@@ -354,6 +471,112 @@ impl ChatDevice {
     ) -> Result<Self, HandleError> {
         let storage = EncryptedRedbStorage::open_existing(path, master_key, anchor)?;
         Self::load_from_storage(storage)
+    }
+
+    /// Prepare a secondary device (`D2`) for delegated enrollment without `persona_key`.
+    ///
+    /// Generates and persists a fresh MLS leaf keypair and random `device_nonce` in the vault
+    /// (idempotent if already staged) and returns [`PendingDeviceEnrollment`] for `D1` to sign.
+    pub fn prepare_delegated_enrollment(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+    ) -> Result<PendingDeviceEnrollment, HandleError> {
+        let storage = EncryptedRedbStorage::open(path, master_key, anchor)?;
+        let provider = EncryptedOpenMlsProvider::new(storage);
+        if provider
+            .storage()
+            .get_group_meta(DEVICE_META_KEY)?
+            .is_some()
+        {
+            return Err(HandleError::OpenMls(
+                "device vault is already initialized".into(),
+            ));
+        }
+        if let Some(bytes) = provider
+            .storage()
+            .get_group_meta(PENDING_ENROLLMENT_META_KEY)?
+        {
+            return Ok(from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?);
+        }
+        let signer = SignatureKeyPair::new(CHAT_CIPHERSUITE.signature_algorithm())
+            .map_err(|e| HandleError::OpenMls(format!("SignatureKeyPair::new: {e:?}")))?;
+        let device_mls_pk: [u8; 32] = signer
+            .public()
+            .try_into()
+            .map_err(|_| HandleError::OpenMls("expected 32-byte Ed25519 leaf key".into()))?;
+        let mut device_nonce = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut device_nonce);
+        let pending = PendingDeviceEnrollment {
+            device_mls_pk,
+            device_nonce,
+        };
+        let tx = provider.storage().begin_tx()?;
+        signer
+            .store(provider.storage())
+            .map_err(|e| HandleError::OpenMls(format!("signer.store: {e:?}")))?;
+        provider
+            .storage()
+            .put_group_meta(PENDING_ENROLLMENT_META_KEY, to_det_vec(&pending)?)?;
+        tx.commit()?;
+        Ok(pending)
+    }
+
+    /// Initialize or reload a delegated secondary device (`D2`) using a `D1`-signed
+    /// [`DeviceAuthorization`], without ever holding `persona_key` on `D2`.
+    pub fn open_with_device_authorization(
+        path: impl AsRef<Path>,
+        master_key: &MasterKey,
+        anchor: Option<Box<dyn AnchorProvider + Send + Sync>>,
+        auth: DeviceAuthorization,
+    ) -> Result<Self, HandleError> {
+        auth.verify()?;
+        let storage = EncryptedRedbStorage::open(path, master_key, anchor)?;
+        let provider = EncryptedOpenMlsProvider::new(storage);
+        if let Some(bytes) = provider.storage().get_group_meta(DEVICE_META_KEY)? {
+            let existing = DeviceAuthorization::from_credential_bytes(&bytes)?;
+            if existing != auth {
+                return Err(HandleError::Auth(AuthError::InvalidPublicKey));
+            }
+            let signer = SignatureKeyPair::read(
+                provider.storage(),
+                &existing.device_mls_pk,
+                CHAT_CIPHERSUITE.signature_algorithm(),
+            )
+            .ok_or_else(|| {
+                HandleError::OpenMls("persisted device signer missing from vault".into())
+            })?;
+            return Self::finalize_device(provider, signer, existing);
+        }
+
+        let pending_bytes = provider
+            .storage()
+            .get_group_meta(PENDING_ENROLLMENT_META_KEY)?
+            .ok_or_else(|| {
+                HandleError::OpenMls("no pending delegated enrollment found in vault".into())
+            })?;
+        let pending: PendingDeviceEnrollment =
+            from_det_slice(&pending_bytes, MAX_STORAGE_VALUE_BYTES)?;
+        if pending.device_mls_pk != auth.device_mls_pk || pending.device_nonce != auth.device_nonce
+        {
+            return Err(HandleError::Auth(AuthError::InvalidPublicKey));
+        }
+        let signer = SignatureKeyPair::read(
+            provider.storage(),
+            &auth.device_mls_pk,
+            CHAT_CIPHERSUITE.signature_algorithm(),
+        )
+        .ok_or_else(|| HandleError::OpenMls("staged device signer missing from vault".into()))?;
+
+        let tx = provider.storage().begin_tx()?;
+        provider
+            .storage()
+            .put_group_meta(DEVICE_META_KEY, auth.to_credential_bytes()?)?;
+        provider
+            .storage()
+            .delete_group_meta(PENDING_ENROLLMENT_META_KEY)?;
+        tx.commit()?;
+        Self::finalize_device(provider, signer, auth)
     }
 
     /// Reload an already-initialized [`ChatDevice`] over `storage` without requiring `persona_key`.
@@ -451,6 +674,50 @@ impl ChatDevice {
             credential_with_key,
             revocations,
         })
+    }
+
+    /// Return all crash-safe pending P2P [`PendingReceiptObligation`]s persisted on this device.
+    pub fn pending_receipt_obligations(
+        &self,
+    ) -> Result<Vec<PendingReceiptObligation>, HandleError> {
+        let Some(bytes) = self
+            .provider
+            .storage()
+            .get_group_meta(P2P_PENDING_RECEIPTS_META_KEY)?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?)
+    }
+
+    /// Remove a satisfied [`PendingReceiptObligation`] matching `(group_id, delivery_id)`.
+    ///
+    /// Note: sending a receipt and calling `acknowledge_receipt_sent` are separate transactions,
+    /// so a crash in between yields at-least-once receipt delivery (idempotent on the sender).
+    /// Returns `true` if a matching obligation was found and removed.
+    pub fn acknowledge_receipt_sent(
+        &self,
+        group_id: &[u8],
+        delivery_id: &[u8; 32],
+    ) -> Result<bool, HandleError> {
+        let mut obligations = self.pending_receipt_obligations()?;
+        let before = obligations.len();
+        obligations.retain(|o| !(o.group_id == group_id && &o.delivery_id == delivery_id));
+        if obligations.len() == before {
+            return Ok(false);
+        }
+        let tx = self.provider.storage().begin_tx()?;
+        if obligations.is_empty() {
+            self.provider
+                .storage()
+                .delete_group_meta(P2P_PENDING_RECEIPTS_META_KEY)?;
+        } else {
+            self.provider
+                .storage()
+                .put_group_meta(P2P_PENDING_RECEIPTS_META_KEY, to_det_vec(&obligations)?)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     fn stage_revocation_in_tx(
@@ -1965,7 +2232,7 @@ impl ChatGroupHandle {
                 (commit, Some(revocation))
             }
         };
-        let msg_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+        let msg_in = MlsMessageIn::tls_deserialize_exact(mls_bytes)
             .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
         let proto_msg = msg_in
             .try_into_protocol_message()
@@ -2457,7 +2724,135 @@ impl ChatGroupHandle {
         frame_bytes: &[u8],
         target_roster: &impl CertifiedRoster,
     ) -> Result<ChatEvent, HandleError> {
-        self.receive_frame_with_meta_internal(device, frame_bytes, target_roster, None)
+        self.receive_frame_with_metas_internal(device, frame_bytes, target_roster, &[])
+    }
+
+    /// Encrypt and persist a [`ControlMessage::DeliveryReceipt`] on `Channel::Control` (no-loop).
+    ///
+    /// Callers should follow with [`ChatDevice::acknowledge_receipt_sent`]; if a crash occurs
+    /// between sending and acknowledging, startup recovery re-emits the receipt (at-least-once).
+    pub fn send_delivery_receipt(
+        &mut self,
+        device: &ChatDevice,
+        delivery_id: [u8; 32],
+    ) -> Result<(Envelope, Vec<u8>), HandleError> {
+        let msg = ControlMessage::delivery_receipt(delivery_id, device.device_mls_pk());
+        let bytes = msg.encode()?;
+        self.send_envelope(device, Channel::Control, bytes, Vec::new())
+    }
+
+    fn p2p_dedup_key(group_id: &[u8]) -> Vec<u8> {
+        let mut key = Vec::with_capacity(P2P_DEDUP_META_PREFIX.len() + group_id.len());
+        key.extend_from_slice(P2P_DEDUP_META_PREFIX);
+        key.extend_from_slice(group_id);
+        key
+    }
+
+    /// Process an inbound P2P [`WireFrame`] with frame-scoped `delivery_id` deduplication and
+    /// crash-safe receipt obligation persistence committed in the same `redb` transaction.
+    ///
+    /// - Enforces the No-Loop Rule: only `ChatMessageReceived` and `AppStateReceived` frames
+    ///   trigger a receipt obligation (`Control` frames and MLS commits/proposals never do).
+    /// - When `send_receipts` is `true` and the frame is receipt-eligible, a
+    ///   [`PendingReceiptObligation`] is committed atomically alongside the MLS state.
+    /// - Returns [`HandleError::PendingReceiptsFull`] (retryable) instead of silently evicting
+    ///   unacknowledged obligations when [`MAX_PENDING_RECEIPT_OBLIGATIONS`] is reached.
+    pub fn receive_p2p_frame(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        target_roster: &impl CertifiedRoster,
+        send_receipts: bool,
+    ) -> Result<P2pReceiveOutcome, HandleError> {
+        #[derive(Serialize, Deserialize)]
+        struct P2pDedupEntry {
+            #[serde(with = "serde_bytes")]
+            delivery_id: [u8; 32],
+            receipt_eligible: bool,
+        }
+
+        let group_id = self.group_id().to_vec();
+        let delivery_id = compute_p2p_delivery_id(&group_id, frame_bytes);
+        let dedup_key = Self::p2p_dedup_key(&group_id);
+        let mut dedup: Vec<P2pDedupEntry> =
+            if let Some(bytes) = device.storage().get_group_meta(&dedup_key)? {
+                from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
+            } else {
+                Vec::new()
+            };
+
+        if let Some(existing) = dedup.iter().find(|e| e.delivery_id == delivery_id) {
+            return Ok(P2pReceiveOutcome::AlreadyProcessed {
+                delivery_id,
+                receipt_needed: send_receipts && existing.receipt_eligible,
+            });
+        }
+
+        let wire = WireFrame::decode_bounded(frame_bytes)?;
+        let (mls_bytes, pending_revocation) = match wire {
+            WireFrame::Mls(b) => (b, None),
+            WireFrame::RevocationCommit { revocation, commit } => {
+                revocation.verify()?;
+                (commit, Some(revocation))
+            }
+        };
+
+        let own_device_pk = device.device_mls_pk();
+        let mut obligations = device.pending_receipt_obligations()?;
+        let event = self.receive_frame_tx_core(
+            device,
+            frame_bytes,
+            &mls_bytes,
+            pending_revocation,
+            target_roster,
+            |ev| {
+                let mut tx_metas = Vec::new();
+                let receipt_eligible = matches!(
+                    ev,
+                    ChatEvent::ChatMessageReceived(_) | ChatEvent::AppStateReceived { .. }
+                );
+                let receipt_needed = send_receipts && receipt_eligible;
+                if receipt_needed
+                    && !obligations
+                        .iter()
+                        .any(|o| o.group_id == group_id && o.delivery_id == delivery_id)
+                {
+                    if obligations.len() >= MAX_PENDING_RECEIPT_OBLIGATIONS {
+                        return Err(HandleError::PendingReceiptsFull {
+                            limit: MAX_PENDING_RECEIPT_OBLIGATIONS,
+                        });
+                    }
+                    obligations.push(PendingReceiptObligation {
+                        group_id: group_id.clone(),
+                        delivery_id,
+                        recipient_device_pk: own_device_pk,
+                    });
+                    tx_metas.push((
+                        P2P_PENDING_RECEIPTS_META_KEY.to_vec(),
+                        to_det_vec(&obligations)?,
+                    ));
+                }
+                dedup.push(P2pDedupEntry {
+                    delivery_id,
+                    receipt_eligible,
+                });
+                if dedup.len() > MAX_P2P_DEDUP_ENTRIES {
+                    let excess = dedup.len() - MAX_P2P_DEDUP_ENTRIES;
+                    dedup.drain(0..excess);
+                }
+                tx_metas.push((dedup_key.clone(), to_det_vec(&dedup)?));
+                Ok(tx_metas)
+            },
+        )?;
+        let receipt_eligible = matches!(
+            event,
+            ChatEvent::ChatMessageReceived(_) | ChatEvent::AppStateReceived { .. }
+        );
+        Ok(P2pReceiveOutcome::Processed {
+            event: Box::new(event),
+            delivery_id,
+            receipt_needed: send_receipts && receipt_eligible,
+        })
     }
 
     /// Process an inbound MLS wire frame and atomically commit optional caller metadata
@@ -2487,7 +2882,10 @@ impl ChatGroupHandle {
                 )));
             }
         }
-        self.receive_frame_with_meta_internal(device, frame_bytes, target_roster, extra_meta)
+        let owned = extra_meta
+            .map(|(k, v)| vec![(k.to_vec(), v)])
+            .unwrap_or_default();
+        self.receive_frame_with_metas_internal(device, frame_bytes, target_roster, &owned)
     }
 
     /// Process an inbound MLS wire frame and atomically commit the [`crate::transport::RelayCursor`]
@@ -2503,22 +2901,21 @@ impl ChatGroupHandle {
     ) -> Result<ChatEvent, HandleError> {
         let key = crate::transport::relay_cursor_meta_key(mailbox_id);
         let value = to_det_vec(cursor)?;
-        self.receive_frame_with_meta_internal(
+        self.receive_frame_with_metas_internal(
             device,
             frame_bytes,
             target_roster,
-            Some((&key, value)),
+            &[(key.to_vec(), value)],
         )
     }
 
-    pub(crate) fn receive_frame_with_meta_internal(
+    pub(crate) fn receive_frame_with_metas_internal(
         &mut self,
         device: &mut ChatDevice,
         frame_bytes: &[u8],
         target_roster: &impl CertifiedRoster,
-        extra_meta: Option<(&[u8], Vec<u8>)>,
+        extra_metas: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<ChatEvent, HandleError> {
-        device.storage().ensure_fresh_handle(&self.tracked)?;
         let wire = WireFrame::decode_bounded(frame_bytes)?;
         let (mls_bytes, pending_revocation) = match wire {
             WireFrame::Mls(b) => (b, None),
@@ -2527,8 +2924,31 @@ impl ChatGroupHandle {
                 (commit, Some(revocation))
             }
         };
+        self.receive_frame_tx_core(
+            device,
+            frame_bytes,
+            &mls_bytes,
+            pending_revocation,
+            target_roster,
+            |_| Ok(extra_metas.to_vec()),
+        )
+    }
 
-        let msg_in = MlsMessageIn::tls_deserialize_exact(&mls_bytes)
+    fn receive_frame_tx_core<F>(
+        &mut self,
+        device: &mut ChatDevice,
+        frame_bytes: &[u8],
+        mls_bytes: &[u8],
+        pending_revocation: Option<DeviceRevocation>,
+        target_roster: &impl CertifiedRoster,
+        build_metas: F,
+    ) -> Result<ChatEvent, HandleError>
+    where
+        F: FnOnce(&ChatEvent) -> Result<Vec<(Vec<u8>, Vec<u8>)>, HandleError>,
+    {
+        device.storage().ensure_fresh_handle(&self.tracked)?;
+
+        let msg_in = MlsMessageIn::tls_deserialize_exact(mls_bytes)
             .map_err(|e| HandleError::TlsCodec(e.to_string()))?;
         let proto_msg = msg_in
             .try_into_protocol_message()
@@ -2739,8 +3159,9 @@ impl ChatGroupHandle {
                 } else {
                     None
                 };
-                if let Some((meta_key, meta_val)) = extra_meta {
-                    device.storage().put_group_meta(meta_key, meta_val)?;
+                let extra_metas = build_metas(&ev)?;
+                for (meta_key, meta_val) in extra_metas {
+                    device.storage().put_group_meta(&meta_key, meta_val)?;
                 }
                 tx.commit()?;
                 if let Some(delta) = delta {
@@ -2765,5 +3186,80 @@ impl ChatGroupHandle {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StaticRoster;
+    use tempfile::TempDir;
+
+    #[test]
+    fn receive_p2p_frame_returns_pending_receipts_full_without_eviction() {
+        let dir = TempDir::new().unwrap();
+        let alice_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let bob_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let alice = ChatDevice::open_or_create(
+            dir.path().join("alice_cap.redb"),
+            &MasterKey([1u8; 32]),
+            None,
+            &alice_key,
+            1,
+        )
+        .unwrap();
+        let mut bob = ChatDevice::open_or_create(
+            dir.path().join("bob_cap.redb"),
+            &MasterKey([2u8; 32]),
+            None,
+            &bob_key,
+            1,
+        )
+        .unwrap();
+
+        let roster = StaticRoster::from_members([alice.persona_pk(), bob.persona_pk()]);
+        let group_id = b"cap-group".to_vec();
+        let mut alice_grp =
+            ChatGroupHandle::create_group(&alice, &group_id, true, &roster).unwrap();
+        let bob_kp = bob.create_key_package().unwrap();
+        let (_, welcome) = alice_grp.add_leaves(&alice, &[&bob_kp], &roster).unwrap();
+        let mut bob_grp =
+            ChatGroupHandle::join_from_welcome(&bob, &welcome, Some(&group_id), true, &roster)
+                .unwrap();
+
+        // Pre-fill Bob's pending receipt obligations to MAX_PENDING_RECEIPT_OBLIGATIONS.
+        let seeded: Vec<PendingReceiptObligation> = (0..MAX_PENDING_RECEIPT_OBLIGATIONS)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                PendingReceiptObligation {
+                    group_id: group_id.clone(),
+                    delivery_id: id,
+                    recipient_device_pk: bob.device_mls_pk(),
+                }
+            })
+            .collect();
+        let tx = bob.storage().begin_tx().unwrap();
+        bob.storage()
+            .put_group_meta(P2P_PENDING_RECEIPTS_META_KEY, to_det_vec(&seeded).unwrap())
+            .unwrap();
+        tx.commit().unwrap();
+
+        let (_, msg_frame) = alice_grp.send_chat(&alice, "overflow", Vec::new()).unwrap();
+        let err = bob_grp
+            .receive_p2p_frame(&mut bob, &msg_frame, &roster, true)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HandleError::PendingReceiptsFull {
+                limit: MAX_PENDING_RECEIPT_OBLIGATIONS
+            }
+        ));
+        assert!(err.is_retryable());
+        // Existing obligations are intact and none were evicted.
+        assert_eq!(
+            bob.pending_receipt_obligations().unwrap().len(),
+            MAX_PENDING_RECEIPT_OBLIGATIONS
+        );
     }
 }

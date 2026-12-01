@@ -39,6 +39,16 @@ const DOMAIN_HISTORY_OFFER_HPKE: &str = "mesh/chat/history-offer-hpke/v1";
 type HpkeKem = X25519HkdfSha256;
 type HpkeKdf = HkdfSha256;
 
+/// Encrypted vault metadata key storing persisted [`BackfillExporter`] opt-ins and replay state.
+pub const BACKFILL_EXPORTER_META_KEY: &[u8] = b"mesh/chat/backfill-exporter/v1";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedBackfillExporterState {
+    opt_in_groups: Vec<serde_bytes::ByteBuf>,
+    history_from_epoch: Vec<(serde_bytes::ByteBuf, u64)>,
+    seen_requests: Vec<(serde_bytes::ByteBuf, u64)>,
+}
+
 /// Errors returned during multi-device history backfill export, HPKE sealing, or import.
 #[derive(Debug, Error)]
 pub enum BackfillError {
@@ -132,6 +142,9 @@ pub enum BackfillError {
     /// Cursor or `msg_id` field had an invalid byte length.
     #[error("msg_id digest mismatch")]
     MsgIdMismatch,
+    /// Encrypted vault storage error.
+    #[error("storage error: {0}")]
+    Storage(#[from] crate::storage::StorageError),
 }
 
 /// Trusted host-provided group admission lookup so `D1` never trusts `D2`'s self-asserted `d2_join_epoch`.
@@ -599,7 +612,8 @@ impl BackfillExporter {
         })
     }
 
-    /// Construct a new [`BackfillExporter`] directly from a vault-backed [`ChatDevice`].
+    /// Construct a [`BackfillExporter`] directly from a vault-backed [`ChatDevice`],
+    /// restoring any persisted opt-ins, `seen_requests`, and `active_offers`.
     pub fn from_device(device: &ChatDevice) -> Result<Self, BackfillError> {
         device.auth.verify()?;
         let public_key = device.device_mls_pk();
@@ -612,7 +626,7 @@ impl BackfillExporter {
         if signer.public() != public_key {
             return Err(BackfillError::DeviceMismatch);
         }
-        Ok(Self {
+        let mut exporter = Self {
             persona_pk: device.persona_pk(),
             d1_device_signer: DeviceSigner::MlsLeaf { signer, public_key },
             d1_device_auth: device.auth.clone(),
@@ -623,7 +637,121 @@ impl BackfillExporter {
             records: BTreeMap::new(),
             max_records_per_page: MAX_HISTORY_RECORDS,
             max_bundle_bytes: MAX_HISTORY_BUNDLE_BYTES,
-        })
+        };
+        if let Some(bytes) = device
+            .storage()
+            .get_group_meta(BACKFILL_EXPORTER_META_KEY)?
+        {
+            let persisted: PersistedBackfillExporterState =
+                from_det_slice(&bytes, crate::limits::MAX_STORAGE_VALUE_BYTES)?;
+            for g in persisted.opt_in_groups {
+                exporter.opt_in_groups.insert(g.into_vec());
+            }
+            for (g, epoch) in persisted.history_from_epoch {
+                exporter.history_from_epoch.insert(g.into_vec(), epoch);
+            }
+            for (req_id, exp) in persisted.seen_requests {
+                let arr = <[u8; 16]>::try_from(req_id.into_vec())
+                    .map_err(|_| BackfillError::RequestIdMismatch)?;
+                exporter.seen_requests.insert(arr, exp);
+            }
+        }
+        Ok(exporter)
+    }
+
+    /// Persist opt-ins, `history_from_epoch`, and `seen_requests` to `device` storage.
+    pub fn persist_to_device(&self, device: &ChatDevice) -> Result<(), BackfillError> {
+        let state = PersistedBackfillExporterState {
+            opt_in_groups: self
+                .opt_in_groups
+                .iter()
+                .map(|g| serde_bytes::ByteBuf::from(g.clone()))
+                .collect(),
+            history_from_epoch: self
+                .history_from_epoch
+                .iter()
+                .map(|(g, e)| (serde_bytes::ByteBuf::from(g.clone()), *e))
+                .collect(),
+            seen_requests: self
+                .seen_requests
+                .iter()
+                .map(|(id, exp)| (serde_bytes::ByteBuf::from(id.to_vec()), *exp))
+                .collect(),
+        };
+        let bytes = to_det_vec(&state)?;
+        let tx = device.storage().begin_tx()?;
+        device
+            .storage()
+            .put_group_meta(BACKFILL_EXPORTER_META_KEY, bytes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update per-group backfill opt-in and persist the updated exporter state to `device` storage.
+    pub fn set_group_opt_in_persisted(
+        &mut self,
+        device: &ChatDevice,
+        group_id: Vec<u8>,
+        enabled: bool,
+        history_available_from_epoch: u64,
+    ) -> Result<(), BackfillError> {
+        self.set_group_opt_in(group_id, enabled, history_available_from_epoch);
+        self.persist_to_device(device)
+    }
+
+    /// Validate `request_bytes`, serve a paginated [`HistoryOffer`], and persist the updated
+    /// `seen_requests` replay table to `device` storage (rolling back in-memory mutations on error).
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_request_persisted(
+        &mut self,
+        device: &ChatDevice,
+        request_bytes: &[u8],
+        roster: &dyn CertifiedRoster,
+        admission: &dyn GroupAdmissionProvider,
+        revocations: &RevocationRegistry,
+        now: u64,
+        offer_ttl_secs: u64,
+        chunk_source: &mut InMemoryChunkSource,
+    ) -> Result<Vec<u8>, BackfillError> {
+        let prev_seen = self.seen_requests.clone();
+        let prev_offers = self.active_offers.clone();
+        let offer_bytes = self.serve_request(
+            request_bytes,
+            roster,
+            admission,
+            revocations,
+            now,
+            offer_ttl_secs,
+            chunk_source,
+        )?;
+        if let Err(err) = self.persist_to_device(device) {
+            let new_hashes: Vec<[u8; 32]> = self
+                .active_offers
+                .keys()
+                .filter(|h| !prev_offers.contains_key(*h))
+                .copied()
+                .collect();
+            for h in new_hashes {
+                chunk_source.remove(&h);
+            }
+            self.seen_requests = prev_seen;
+            self.active_offers = prev_offers;
+            return Err(err);
+        }
+        Ok(offer_bytes)
+    }
+
+    /// Prune expired offers/replay entries and persist the updated state to `device` storage.
+    pub fn prune_expired_offers_persisted(
+        &mut self,
+        device: &ChatDevice,
+        now: u64,
+        chunk_source: &mut InMemoryChunkSource,
+    ) -> Result<usize, BackfillError> {
+        self.seen_requests.retain(|_, exp| *exp >= now);
+        let pruned = self.prune_expired_offers(now, chunk_source);
+        self.persist_to_device(device)?;
+        Ok(pruned)
     }
 
     /// Configure the maximum number of records per exported [`HistoryBundle`] page.

@@ -14,6 +14,12 @@ pub const DEVICE_AUTH_DOMAIN: &str = "mesh/chat/device-auth/v1";
 /// Domain separation tag for [`DeviceRevocation`] signatures.
 pub const DEVICE_REVOKE_DOMAIN: &str = "mesh/chat/device-revoke/v1";
 
+/// Domain separation tag for [`ChatPersonaBinding`] signatures.
+pub const CHAT_PERSONA_BINDING_DOMAIN: &[u8] = b"mesh/chat/persona-binding/v1";
+
+/// Maximum serialized CBOR byte length accepted for [`ChatPersonaBinding`].
+pub const MAX_CHAT_PERSONA_BINDING_BYTES: usize = 512;
+
 /// Errors returned during device authorization or revocation verification.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthError {
@@ -43,6 +49,15 @@ pub enum AuthError {
     /// The persona is not a certified member of the group roster.
     #[error("persona is not a certified group member")]
     NotCertifiedMember,
+    /// Signed payload exceeded [`MAX_ENVELOPE_BYTES`].
+    #[error("payload exceeds maximum size")]
+    PayloadTooLarge,
+    /// Binding has expired relative to caller-supplied timestamp.
+    #[error("persona binding expired")]
+    Expired,
+    /// Binding's `contact_card_hash` does not match the provided `ContactCard` bytes.
+    #[error("contact card hash mismatch")]
+    ContactCardHashMismatch,
 }
 
 pub(crate) mod serde_bytes_64 {
@@ -388,5 +403,175 @@ pub struct MeshIdentityRoster<'a>(pub &'a VouchedGroup);
 impl CertifiedRoster for MeshIdentityRoster<'_> {
     fn is_certified_member(&self, persona_pk: &[u8; 32]) -> bool {
         self.0.membership(*persona_pk).is_some()
+    }
+}
+
+/// Dual-signed cryptographic binding linking a `mesh_identity` Encounter key to a `mesh-chat`
+/// persona root key and `ContactCard` hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPersonaBinding {
+    /// Encounter `mesh_identity` Ed25519 verifying key.
+    #[serde(with = "serde_bytes")]
+    pub encounter_identity_pk: [u8; 32],
+    /// `mesh-chat` persona root Ed25519 verifying key.
+    #[serde(with = "serde_bytes")]
+    pub chat_persona_pk: [u8; 32],
+    /// BLAKE3 hash of the canonical CBOR `ContactCard`.
+    #[serde(with = "serde_bytes")]
+    pub contact_card_hash: [u8; 32],
+    /// Unix expiration timestamp (seconds).
+    pub expires_at: u64,
+    /// Signature by `encounter_identity_pk` over the canonical binding payload.
+    #[serde(with = "serde_bytes")]
+    pub encounter_signature: [u8; 64],
+    /// Signature by `chat_persona_pk` over the canonical binding payload.
+    #[serde(with = "serde_bytes")]
+    pub chat_persona_signature: [u8; 64],
+}
+
+impl ChatPersonaBinding {
+    fn signing_payload(
+        encounter_identity_pk: &[u8; 32],
+        chat_persona_pk: &[u8; 32],
+        contact_card_hash: &[u8; 32],
+        expires_at: u64,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            CHAT_PERSONA_BINDING_DOMAIN.len() + 32 + 32 + 32 + std::mem::size_of::<u64>(),
+        );
+        out.extend_from_slice(CHAT_PERSONA_BINDING_DOMAIN);
+        out.extend_from_slice(encounter_identity_pk);
+        out.extend_from_slice(chat_persona_pk);
+        out.extend_from_slice(contact_card_hash);
+        out.extend_from_slice(&expires_at.to_be_bytes());
+        out
+    }
+
+    /// Sign a [`ChatPersonaBinding`] with both the Encounter identity key and chat persona key.
+    pub fn sign(
+        encounter_key: &SigningKey,
+        chat_persona_key: &SigningKey,
+        contact_card_cbor: &[u8],
+        expires_at: u64,
+    ) -> Result<Self, AuthError> {
+        if contact_card_cbor.is_empty() || contact_card_cbor.len() > MAX_ENVELOPE_BYTES {
+            return Err(AuthError::PayloadTooLarge);
+        }
+        let encounter_identity_pk = encounter_key.verifying_key().to_bytes();
+        let chat_persona_pk = chat_persona_key.verifying_key().to_bytes();
+        let contact_card_hash = *blake3::hash(contact_card_cbor).as_bytes();
+        let payload = Self::signing_payload(
+            &encounter_identity_pk,
+            &chat_persona_pk,
+            &contact_card_hash,
+            expires_at,
+        );
+        let encounter_signature = encounter_key.sign(&payload).to_bytes();
+        let chat_persona_signature = chat_persona_key.sign(&payload).to_bytes();
+        Ok(Self {
+            encounter_identity_pk,
+            chat_persona_pk,
+            contact_card_hash,
+            expires_at,
+            encounter_signature,
+            chat_persona_signature,
+        })
+    }
+
+    /// Verify expiration, `expected_encounter_pk`, `contact_card_cbor` hash, and both signatures.
+    pub fn verify(
+        &self,
+        expected_encounter_pk: &[u8; 32],
+        contact_card_cbor: &[u8],
+        now: u64,
+    ) -> Result<(), AuthError> {
+        if now > self.expires_at {
+            return Err(AuthError::Expired);
+        }
+        if self.encounter_identity_pk != *expected_encounter_pk {
+            return Err(AuthError::InvalidPublicKey);
+        }
+        if contact_card_cbor.is_empty() || contact_card_cbor.len() > MAX_ENVELOPE_BYTES {
+            return Err(AuthError::PayloadTooLarge);
+        }
+        let expected_hash = *blake3::hash(contact_card_cbor).as_bytes();
+        if self.contact_card_hash != expected_hash {
+            return Err(AuthError::ContactCardHashMismatch);
+        }
+        let enc_vk = VerifyingKey::from_bytes(&self.encounter_identity_pk)
+            .map_err(|_| AuthError::InvalidPublicKey)?;
+        let chat_vk = VerifyingKey::from_bytes(&self.chat_persona_pk)
+            .map_err(|_| AuthError::InvalidPublicKey)?;
+        if enc_vk.is_weak() || chat_vk.is_weak() {
+            return Err(AuthError::InvalidPublicKey);
+        }
+        let payload = Self::signing_payload(
+            &self.encounter_identity_pk,
+            &self.chat_persona_pk,
+            &self.contact_card_hash,
+            self.expires_at,
+        );
+        let enc_sig = Signature::from_bytes(&self.encounter_signature);
+        let chat_sig = Signature::from_bytes(&self.chat_persona_signature);
+        enc_vk
+            .verify_strict(&payload, &enc_sig)
+            .map_err(|_| AuthError::InvalidSignature)?;
+        chat_vk
+            .verify_strict(&payload, &chat_sig)
+            .map_err(|_| AuthError::InvalidSignature)?;
+        Ok(())
+    }
+
+    /// Verify this binding and require `self.chat_persona_pk == *expected_chat_persona_pk`.
+    pub fn verify_for_persona(
+        &self,
+        expected_encounter_pk: &[u8; 32],
+        expected_chat_persona_pk: &[u8; 32],
+        contact_card_cbor: &[u8],
+        now: u64,
+    ) -> Result<(), AuthError> {
+        if self.chat_persona_pk != *expected_chat_persona_pk {
+            return Err(AuthError::InvalidPublicKey);
+        }
+        self.verify(expected_encounter_pk, contact_card_cbor, now)
+    }
+
+    /// Verify this binding and decode/verify `contact_card_cbor`, enforcing that
+    /// `card.persona_pk == self.chat_persona_pk`.
+    #[cfg(feature = "transport-protocol")]
+    pub fn verify_with_contact_card(
+        &self,
+        expected_encounter_pk: &[u8; 32],
+        contact_card_cbor: &[u8],
+        now: u64,
+    ) -> Result<crate::transport::ContactCard, AuthError> {
+        self.verify(expected_encounter_pk, contact_card_cbor, now)?;
+        let card = crate::transport::ContactCard::from_bytes(contact_card_cbor, now).map_err(
+            |e| match e {
+                crate::transport::ProtocolError::Expired => AuthError::Expired,
+                _ => AuthError::InvalidSignature,
+            },
+        )?;
+        if card.persona_pk != self.chat_persona_pk {
+            return Err(AuthError::InvalidPublicKey);
+        }
+        Ok(card)
+    }
+
+    /// Encode this binding to deterministic CBOR bytes.
+    pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, AuthError> {
+        let bytes = to_det_vec(self)?;
+        if bytes.len() > MAX_CHAT_PERSONA_BINDING_BYTES {
+            return Err(AuthError::PayloadTooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Decode a [`ChatPersonaBinding`] from deterministic CBOR bytes (capped at [`MAX_CHAT_PERSONA_BINDING_BYTES`]).
+    pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, AuthError> {
+        if bytes.is_empty() || bytes.len() > MAX_CHAT_PERSONA_BINDING_BYTES {
+            return Err(AuthError::PayloadTooLarge);
+        }
+        Ok(from_det_slice(bytes, MAX_CHAT_PERSONA_BINDING_BYTES)?)
     }
 }

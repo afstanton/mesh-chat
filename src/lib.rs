@@ -18,16 +18,17 @@ pub mod storage;
 pub mod transport;
 
 pub use auth::{
-    AuthError, CertifiedRoster, DEVICE_AUTH_DOMAIN, DEVICE_REVOKE_DOMAIN, DeviceAuthorization,
-    DeviceRevocation, MeshIdentityRoster, RevocationRegistry, StaticRoster,
+    AuthError, CHAT_PERSONA_BINDING_DOMAIN, CertifiedRoster, ChatPersonaBinding,
+    DEVICE_AUTH_DOMAIN, DEVICE_REVOKE_DOMAIN, DeviceAuthorization, DeviceRevocation,
+    MAX_CHAT_PERSONA_BINDING_BYTES, MeshIdentityRoster, RevocationRegistry, StaticRoster,
 };
 #[cfg(feature = "blobs")]
 pub use blobs::{
-    BAO_BLOCK_SIZE, BackfillError, BackfillExporter, BackfillRequest, BlobEncoder, BlobError,
-    BlobKey, BlobPointer, BlobPuller, ChunkSource, ChunkStore, EncodedBlob, GroupAdmissionProvider,
-    HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle, HistoryOffer,
-    InMemoryAdmissionProvider, InMemoryChunkSource, PendingBackfillRequest, PullManager,
-    SparseMemoryStore, VaultChunkStore, VerifiedBaoParents, chunk_aad, chunk_nonce,
+    BACKFILL_EXPORTER_META_KEY, BAO_BLOCK_SIZE, BackfillError, BackfillExporter, BackfillRequest,
+    BlobEncoder, BlobError, BlobKey, BlobPointer, BlobPuller, ChunkSource, ChunkStore, EncodedBlob,
+    GroupAdmissionProvider, HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle,
+    HistoryOffer, InMemoryAdmissionProvider, InMemoryChunkSource, PendingBackfillRequest,
+    PullManager, SparseMemoryStore, VaultChunkStore, VerifiedBaoParents, chunk_aad, chunk_nonce,
     expected_chunk_ciphertext_len, import_history_bundle, verify_bao_range,
     verify_bao_range_with_parents,
 };
@@ -46,7 +47,9 @@ pub use fork::{
 };
 pub use handle::{
     CHAT_CIPHERSUITE, ChatDevice, ChatEvent, ChatGroupHandle, ControlMessage, HandleError,
-    SyncReplyWire, WireFrame,
+    MAX_P2P_DEDUP_ENTRIES, MAX_PENDING_RECEIPT_OBLIGATIONS, P2P_DELIVERY_ID_DOMAIN,
+    P2pReceiveOutcome, PendingDeviceEnrollment, PendingReceiptObligation, SyncReplyWire, WireFrame,
+    compute_p2p_delivery_id,
 };
 pub use limits::*;
 pub use qol::{
@@ -59,9 +62,10 @@ pub use qol::{
 #[cfg(any(test, feature = "test-support"))]
 pub use storage::CommitFault;
 pub use storage::{
-    AnchorProvider, BaoHashPair, CommitReceipt, EncryptedOpenMlsProvider, EncryptedRedbStorage,
-    EvictedBlobs, FsChunkStore, MasterKey, MemoryAnchor, StorageError, TrackedGroupHandle, TxGuard,
-    VaultKeys,
+    AnchorProvider, Argon2Params, BaoHashPair, CommitReceipt, EncryptedOpenMlsProvider,
+    EncryptedRedbStorage, EvictedBlobs, FsChunkStore, MAX_PASSPHRASE_LEN, MIN_PASSPHRASE_LEN,
+    MasterKey, MemoryAnchor, StorageError, TrackedGroupHandle, TxGuard, VaultKeys,
+    WRAPPED_KEY_VERSION, WRAPPED_MASTER_KEY_BYTES, unwrap_master_key, wrap_master_key,
 };
 #[cfg(feature = "transport-protocol")]
 pub use transport::{

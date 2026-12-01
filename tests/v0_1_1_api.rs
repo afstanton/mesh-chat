@@ -1,6 +1,8 @@
 //! Integration tests for `mesh-chat` `0.1.1` public API additions.
 
-use ed25519_dalek::{Signer, SigningKey};
+#[cfg(any(feature = "blobs", feature = "transport-protocol"))]
+use ed25519_dalek::Signer;
+use ed25519_dalek::SigningKey;
 use mesh_chat::MAX_STORAGE_VALUE_BYTES;
 use mesh_chat::auth::StaticRoster;
 use mesh_chat::handle::{ChatDevice, ChatEvent, ChatGroupHandle, HandleError};

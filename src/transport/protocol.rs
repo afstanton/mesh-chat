@@ -577,6 +577,14 @@ pub enum OutboxDeliveryState {
         /// Sequence number assigned by that relay.
         relay_seq: u64,
     },
+    /// Forwarded to a direct P2P peer or group carrier; durable frame retained until confirmed.
+    Forwarded {
+        /// Frame-scoped P2P delivery identifier.
+        #[serde(with = "serde_bytes")]
+        delivery_id: [u8; 32],
+        /// Unix timestamp (seconds) when forwarding was recorded.
+        forwarded_at: u64,
+    },
 }
 
 /// Single destination mailbox obligation for a persisted outbox frame.
@@ -674,7 +682,10 @@ impl OutboxTracker {
 
     /// Handle relay `Enqueued` acknowledgement for `(outbox_seq, mailbox_id)`.
     ///
-    /// For [`OutboxFrameClass::PrivateMessage`], removes `mailbox_id` from remaining obligations.
+    /// For [`OutboxFrameClass::PrivateMessage`], removes `mailbox_id` from remaining obligations
+    /// unless it is currently [`OutboxDeliveryState::Forwarded`] (P2P obligations are preserved
+    /// until [`Self::confirm_delivered`], [`Self::confirm_delivered_by_delivery_id`], or
+    /// [`Self::expire_forwarded`]).
     /// For [`OutboxFrameClass::Commit`] and [`OutboxFrameClass::Welcome`], transitions `mailbox_id`
     /// to `InFlight { relay_boot_id, relay_seq }`.
     ///
@@ -692,7 +703,10 @@ impl OutboxTracker {
         };
         match ob.frame_class {
             OutboxFrameClass::PrivateMessage => {
-                ob.destinations.retain(|d| &d.mailbox_id != mailbox_id);
+                ob.destinations.retain(|d| {
+                    &d.mailbox_id != mailbox_id
+                        || matches!(d.state, OutboxDeliveryState::Forwarded { .. })
+                });
             }
             OutboxFrameClass::Commit | OutboxFrameClass::Welcome => {
                 if let Some(dest) = ob
@@ -713,6 +727,100 @@ impl OutboxTracker {
         } else {
             false
         }
+    }
+
+    /// Record that `(outbox_seq, mailbox_id)` was forwarded over P2P under `delivery_id`,
+    /// preserving the durable vault outbox row until delivery is confirmed or expires.
+    ///
+    /// Returns `true` if a matching destination obligation was updated.
+    pub fn mark_forwarded(
+        &mut self,
+        outbox_seq: u64,
+        mailbox_id: &[u8; 32],
+        delivery_id: [u8; 32],
+        forwarded_at: u64,
+    ) -> bool {
+        let Some(ob) = self.obligations.get_mut(&outbox_seq) else {
+            return false;
+        };
+        let Some(dest) = ob
+            .destinations
+            .iter_mut()
+            .find(|d| &d.mailbox_id == mailbox_id)
+        else {
+            return false;
+        };
+        dest.state = OutboxDeliveryState::Forwarded {
+            delivery_id,
+            forwarded_at,
+        };
+        true
+    }
+
+    /// Confirm P2P delivery for `mailbox_id` matching `delivery_id`, removing that destination
+    /// obligation and returning sorted `outbox_seq` values whose obligations are now empty.
+    pub fn confirm_delivered_by_delivery_id(
+        &mut self,
+        delivery_id: &[u8; 32],
+        mailbox_id: &[u8; 32],
+    ) -> Vec<u64> {
+        let mut retired = Vec::new();
+        for (&seq, ob) in &mut self.obligations {
+            ob.destinations.retain(|d| {
+                !(&d.mailbox_id == mailbox_id
+                    && matches!(
+                        d.state,
+                        OutboxDeliveryState::Forwarded { delivery_id: id, .. }
+                            if id == *delivery_id
+                    ))
+            });
+            if ob.destinations.is_empty() {
+                retired.push(seq);
+            }
+        }
+        for seq in &retired {
+            self.obligations.remove(seq);
+        }
+        retired
+    }
+
+    /// Retire `Forwarded` P2P obligations whose `forwarded_at` age is `>= max_age_secs`,
+    /// returning sorted `outbox_seq` values whose obligations are now empty.
+    pub fn expire_forwarded(&mut self, now: u64, max_age_secs: u64) -> Vec<u64> {
+        let mut retired = Vec::new();
+        for (&seq, ob) in &mut self.obligations {
+            ob.destinations.retain(|d| match d.state {
+                OutboxDeliveryState::Forwarded { forwarded_at, .. } => {
+                    now.saturating_sub(forwarded_at) < max_age_secs
+                }
+                _ => true,
+            });
+            if ob.destinations.is_empty() {
+                retired.push(seq);
+            }
+        }
+        for seq in &retired {
+            self.obligations.remove(seq);
+        }
+        retired
+    }
+
+    /// Return all currently `Forwarded` destinations as
+    /// `(outbox_seq, mailbox_id, delivery_id, forwarded_at)`.
+    pub fn forwarded_destinations(&self) -> Vec<(u64, [u8; 32], [u8; 32], u64)> {
+        let mut out = Vec::new();
+        for (&seq, ob) in &self.obligations {
+            for dest in &ob.destinations {
+                if let OutboxDeliveryState::Forwarded {
+                    delivery_id,
+                    forwarded_at,
+                } = dest.state
+                {
+                    out.push((seq, dest.mailbox_id, delivery_id, forwarded_at));
+                }
+            }
+        }
+        out
     }
 
     /// Confirm delivery of `(outbox_seq, mailbox_id)` and remove that destination obligation.
@@ -769,7 +877,8 @@ impl OutboxTracker {
                     OutboxDeliveryState::Pending => {
                         affected = true;
                     }
-                    OutboxDeliveryState::InFlight { .. } => {}
+                    OutboxDeliveryState::InFlight { .. }
+                    | OutboxDeliveryState::Forwarded { .. } => {}
                 }
             }
             if affected {
