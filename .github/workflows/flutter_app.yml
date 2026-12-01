@@ -40,6 +40,17 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
 
+      - name: Cache Cargo & native hooks
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/flutter/mesh_chat_app/.dart_tool/hooks_runner
+          key: ${{ runner.os }}-flutter-native-${{ hashFiles('examples/flutter/mesh_chat_app/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-flutter-native-
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -49,5 +60,21 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze --fatal-infos
 
-      - name: Run Flutter tests
+      - name: Run Flutter tests (Unix)
+        if: runner.os != 'Windows'
         run: flutter test
+
+      - name: Run Flutter tests (Windows short path)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $appDir = (Get-Location).Path
+          subst M: $appDir
+          try {
+            Push-Location M:\
+            flutter test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+            subst M: /D
+          }
