@@ -9,6 +9,7 @@ import 'package:mesh_chat_app/services/contacts_codec.dart';
 import 'package:mesh_chat_app/services/keystore_service.dart';
 import 'package:mesh_chat_app/services/p2p_transport.dart';
 import 'package:mesh_chat_app/services/vault_engine.dart';
+import 'package:mesh_chat_app/services/vault_protocol.dart';
 import 'package:mesh_chat_app/services/webdav_client.dart';
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
@@ -609,4 +610,457 @@ void main() {
       expect(csv, contains("'+SUM(A1)"));
     },
   );
+
+  test('multi-device receipt retention keeps retry ciphertext until offline D2 reconnects', () async {
+    final hub = InMemoryP2pHub();
+    final d1Dir = Directory('${tempDir.path}/rcpt_d1')..createSync();
+    final d2Dir = Directory('${tempDir.path}/rcpt_d2')..createSync();
+    final bobDir = Directory('${tempDir.path}/rcpt_bob')..createSync();
+    final d2Keystore = InMemoryKeystoreService();
+    final d2DbPath = '${d2Dir.path}/mesh_chat.redb';
+    final d2MasterKey = _fill32(0x62);
+    final d2P2pSeed = _fill32(0x72);
+
+    final d1 = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rcpt-d1',
+      ),
+    );
+    var d2 = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rcpt-d2',
+      ),
+    );
+    final bob = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rcpt-bob',
+      ),
+    );
+
+    Future<void> waitUntil(Future<bool> Function() cond) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline)) {
+        if (await cond()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      fail('Timed out waiting for condition');
+    }
+
+    try {
+      final d1PersonaSeed = _fill32(0x51);
+      await d1.openOrCreate(
+        dbPath: '${d1Dir.path}/mesh_chat.redb',
+        anchorPath: '${d1Dir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x61),
+        personaSeed: d1PersonaSeed,
+        p2pSeed: _fill32(0x71),
+        displayName: 'Alice D1',
+      );
+      await bob.openOrCreate(
+        dbPath: '${bobDir.path}/mesh_chat.redb',
+        anchorPath: '${bobDir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x63),
+        personaSeed: _fill32(0x53),
+        p2pSeed: _fill32(0x73),
+        displayName: 'Bob',
+      );
+      final enrollReq = await d2.prepareDelegatedEnrollment(
+        dbPath: d2DbPath,
+        anchorPath: '$d2DbPath.anchor',
+        masterKey: d2MasterKey,
+      );
+      final authBundle = await d1.authorizeSecondaryDevice(
+        personaSeed: d1PersonaSeed,
+        deviceMlsPk: enrollReq.deviceMlsPk,
+        deviceNonce: enrollReq.deviceNonce,
+      );
+      await d2.openWithAuthorization(
+        dbPath: d2DbPath,
+        anchorPath: '$d2DbPath.anchor',
+        masterKey: d2MasterKey,
+        p2pSeed: d2P2pSeed,
+        authorizationCbor: authBundle.authorizationCbor,
+        displayName: 'Alice D2',
+      );
+
+      final bobId = await bob.identityInfo();
+      final d2Id = await d2.identityInfo();
+      final bobInvite = await bob.generateInviteUri(personaSeed: _fill32(0x53));
+      final bobContact = await d1.importInviteUri(bobInvite);
+      final gid = await d1.connectAndBootstrapContact(
+        contactPersonaPk: bobContact.profile.personaPk,
+        groupTitle: bobContact.profile.displayName,
+        addr: bobId.p2pLocalAddr,
+      );
+      await waitUntil(
+        () async => (await bob.listGroups()).any((g) => g.groupIdHex == gid),
+      );
+
+      final d2Kp = await d2.createKeyPackage();
+      final d1Id = await d1.identityInfo();
+      await d2.expectWelcomeFromPeer(
+        peerId: d1Id.p2pPeerId,
+        addr: d1Id.p2pLocalAddr,
+      );
+      await d1.linkSecondaryDeviceToGroup(
+        groupIdHex: gid,
+        d2KeyPackage: d2Kp,
+        d2PeerId: d2Id.p2pPeerId,
+        d2Addr: d2Id.p2pLocalAddr,
+      );
+      await waitUntil(
+        () async => (await d2.listGroups()).any((g) => g.groupIdHex == gid),
+      );
+      await waitUntil(() async {
+        final bobGroup = (await bob.listGroups()).firstWhere(
+          (g) => g.groupIdHex == gid,
+        );
+        return bobGroup.peerDevicePks.length == 2;
+      });
+
+      // Take D2 offline before Bob sends.
+      await d2.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final sent = await bob.sendMessage(
+        groupIdHex: gid,
+        text: 'for both devices',
+      );
+      await waitUntil(
+        () async =>
+            (await d1.loadMessages(gid))
+                .any((m) => m.msgIdHex == sent.msgIdHex),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+
+      // D1's receipt alone must NOT mark the message acknowledged while D2 is offline.
+      final afterD1Ack = (await bob.loadMessages(gid))
+          .firstWhere((m) => m.msgIdHex == sent.msgIdHex);
+      expect(afterD1Ack.deliveryState, DeliveryState.waitingForPeer);
+
+      // Reconnect D2; it must receive the pending message and then Bob reaches acknowledged.
+      late LoopbackAppP2pTransport d2Transport;
+      d2 = VaultEngine.inProcess(
+        transportFactory: (seed) {
+          d2Transport = LoopbackAppP2pTransport(
+            hub: hub,
+            peerId: seed,
+            localAddr: 'loop://rcpt-d2',
+          );
+          return d2Transport;
+        },
+      );
+      await d2.openExisting(
+        dbPath: d2DbPath,
+        anchorPath: '$d2DbPath.anchor',
+        masterKey: d2MasterKey,
+        p2pSeed: d2P2pSeed,
+      );
+      await d2Transport.connect(
+        bobId.p2pLocalAddr,
+        expectedPeerId: bobId.p2pPeerId,
+      );
+
+      await waitUntil(
+        () async =>
+            (await d2.loadMessages(gid))
+                .any((m) => m.msgIdHex == sent.msgIdHex),
+      );
+      await waitUntil(() async {
+        final msg = (await bob.loadMessages(gid))
+            .firstWhere((m) => m.msgIdHex == sent.msgIdHex);
+        return msg.deliveryState == DeliveryState.recipientAcknowledged;
+      });
+      expect(d2Keystore, isNotNull);
+    } finally {
+      await d1.dispose();
+      await d2.dispose();
+      await bob.dispose();
+    }
+  });
+
+  test('backup pruning retains newest message across outgoing and incoming history', () async {
+    final hub = InMemoryP2pHub();
+    final aliceDir = Directory('${tempDir.path}/order_alice')..createSync();
+    final bobDir = Directory('${tempDir.path}/order_bob')..createSync();
+    final dstPrunedDir = Directory('${tempDir.path}/order_dst_pruned')
+      ..createSync();
+    final dstFullDir = Directory('${tempDir.path}/order_dst_full')
+      ..createSync();
+
+    final aliceCtrl = createController(
+      dir: aliceDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'order-alice',
+    );
+    final bobCtrl = createController(
+      dir: bobDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'order-bob',
+    );
+    final dstPrunedCtrl = createController(
+      dir: dstPrunedDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'order-dst-pruned',
+    );
+    final dstFullCtrl = createController(
+      dir: dstFullDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'order-dst-full',
+    );
+
+    try {
+      await aliceCtrl.createIdentity(displayName: 'Alice');
+      await bobCtrl.createIdentity(displayName: 'Bob');
+      final bobInvite = await bobCtrl.generateInviteUri();
+      final bobContact = await aliceCtrl.importInviteUri(bobInvite);
+      final gid = await aliceCtrl.connectAndBootstrapContact(
+        contact: bobContact,
+        addr: bobCtrl.identity!.p2pLocalAddr,
+      );
+      while (!bobCtrl.groups.any((g) => g.groupIdHex == gid)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+
+      // Alice sends older outgoing M1, then Bob replies with newer M2.
+      await aliceCtrl.sendMessage(groupIdHex: gid, text: 'M1 outgoing older');
+      while (!bobCtrl
+          .messagesFor(gid)
+          .any((m) => m.text == 'M1 outgoing older')) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await bobCtrl.sendMessage(groupIdHex: gid, text: 'M2 incoming newer');
+      while (!aliceCtrl
+          .messagesFor(gid)
+          .any((m) => m.text == 'M2 incoming newer')) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+
+      final prunedExport = await aliceCtrl.exportMeshBackup(
+        includePersonaSeed: true,
+        maxMessagesPerGroup: 1,
+      );
+      await dstPrunedCtrl.restoreFromMeshBackup(
+        meshbakBytes: prunedExport.meshbakBytes,
+        recoveryKeyBase32: prunedExport.recoveryKeyBase32,
+        displayName: 'Alice Pruned',
+      );
+      dstPrunedCtrl.selectGroup(gid);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final prunedMsgs = dstPrunedCtrl.messagesFor(gid);
+      expect(prunedMsgs.length, 1);
+      expect(prunedMsgs.first.text, 'M2 incoming newer');
+
+      final fullExport = await aliceCtrl.exportMeshBackup(
+        includePersonaSeed: true,
+      );
+      await dstFullCtrl.restoreFromMeshBackup(
+        meshbakBytes: fullExport.meshbakBytes,
+        recoveryKeyBase32: fullExport.recoveryKeyBase32,
+        displayName: 'Alice Full',
+      );
+      dstFullCtrl.selectGroup(gid);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final fullMsgs = dstFullCtrl.messagesFor(gid);
+      expect(fullMsgs.map((m) => m.text).toList(), [
+        'M1 outgoing older',
+        'M2 incoming newer',
+      ]);
+    } finally {
+      aliceCtrl.dispose();
+      bobCtrl.dispose();
+      dstPrunedCtrl.dispose();
+      dstFullCtrl.dispose();
+    }
+  });
+
+  test('removing a persona revokes all linked secondary device routes and stops typing presence', () async {
+    final hub = InMemoryP2pHub();
+    final d1Dir = Directory('${tempDir.path}/rm_d1')..createSync();
+    final d2Dir = Directory('${tempDir.path}/rm_d2')..createSync();
+    final bobDir = Directory('${tempDir.path}/rm_bob')..createSync();
+
+    final d1 = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rm-d1',
+      ),
+    );
+    final d2 = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rm-d2',
+      ),
+    );
+    final bob = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://rm-bob',
+      ),
+    );
+
+    Future<void> waitUntil(Future<bool> Function() cond) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline)) {
+        if (await cond()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      fail('Timed out waiting for condition');
+    }
+
+    try {
+      final d1PersonaSeed = _fill32(0x81);
+      await d1.openOrCreate(
+        dbPath: '${d1Dir.path}/mesh_chat.redb',
+        anchorPath: '${d1Dir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x91),
+        personaSeed: d1PersonaSeed,
+        p2pSeed: _fill32(0xA1),
+        displayName: 'Alice D1',
+      );
+      await bob.openOrCreate(
+        dbPath: '${bobDir.path}/mesh_chat.redb',
+        anchorPath: '${bobDir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x93),
+        personaSeed: _fill32(0x83),
+        p2pSeed: _fill32(0xA3),
+        displayName: 'Bob',
+      );
+      final enrollReq = await d2.prepareDelegatedEnrollment(
+        dbPath: '${d2Dir.path}/mesh_chat.redb',
+        anchorPath: '${d2Dir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x92),
+      );
+      final authBundle = await d1.authorizeSecondaryDevice(
+        personaSeed: d1PersonaSeed,
+        deviceMlsPk: enrollReq.deviceMlsPk,
+        deviceNonce: enrollReq.deviceNonce,
+      );
+      await d2.openWithAuthorization(
+        dbPath: '${d2Dir.path}/mesh_chat.redb',
+        anchorPath: '${d2Dir.path}/mesh_chat.redb.anchor',
+        masterKey: _fill32(0x92),
+        p2pSeed: _fill32(0xA2),
+        authorizationCbor: authBundle.authorizationCbor,
+        displayName: 'Alice D2',
+      );
+
+      final d1Id = await d1.identityInfo();
+      final d2Id = await d2.identityInfo();
+      final bobId = await bob.identityInfo();
+      final bobInvite = await bob.generateInviteUri(personaSeed: _fill32(0x83));
+      final bobContact = await d1.importInviteUri(bobInvite);
+      final gid = await d1.connectAndBootstrapContact(
+        contactPersonaPk: bobContact.profile.personaPk,
+        groupTitle: bobContact.profile.displayName,
+        addr: bobId.p2pLocalAddr,
+      );
+      await waitUntil(
+        () async => (await bob.listGroups()).any((g) => g.groupIdHex == gid),
+      );
+
+      final d2Kp = await d2.createKeyPackage();
+      await d2.expectWelcomeFromPeer(
+        peerId: d1Id.p2pPeerId,
+        addr: d1Id.p2pLocalAddr,
+      );
+      await d1.linkSecondaryDeviceToGroup(
+        groupIdHex: gid,
+        d2KeyPackage: d2Kp,
+        d2PeerId: d2Id.p2pPeerId,
+        d2Addr: d2Id.p2pLocalAddr,
+      );
+      await waitUntil(() async {
+        final bobGroup = (await bob.listGroups()).firstWhere(
+          (g) => g.groupIdHex == gid,
+        );
+        return bobGroup.peerDevicePks.length == 2;
+      });
+
+      await bob.removePersonaFromGroup(
+        groupIdHex: gid,
+        targetPersonaPk: d1Id.personaPk,
+      );
+      final bobGroupAfter = (await bob.listGroups()).firstWhere(
+        (g) => g.groupIdHex == gid,
+      );
+      expect(bobGroupAfter.peerDevicePks, isEmpty);
+
+      var d2SawTyping = false;
+      final sub = d2.events.listen((ev) {
+        if (ev is TypingUpdatedEvent) d2SawTyping = true;
+      });
+      await bob.sendTyping(groupIdHex: gid, active: true);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await sub.cancel();
+      expect(d2SawTyping, isFalse);
+    } finally {
+      await d1.dispose();
+      await d2.dispose();
+      await bob.dispose();
+    }
+  });
+
+  test('restored vault initializes nextDeviceIssuedSeq above 1 for secondary device authorization', () async {
+    final hub = InMemoryP2pHub();
+    final srcDir = Directory('${tempDir.path}/seq_src')..createSync();
+    final dstDir = Directory('${tempDir.path}/seq_dst')..createSync();
+    final d2Dir = Directory('${tempDir.path}/seq_d2')..createSync();
+
+    final srcCtrl = createController(
+      dir: srcDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'seq-src',
+    );
+    final dstCtrl = createController(
+      dir: dstDir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'seq-dst',
+    );
+    final d2Ctrl = createController(
+      dir: d2Dir,
+      keystore: InMemoryKeystoreService(),
+      hub: hub,
+      label: 'seq-d2',
+    );
+
+    try {
+      await srcCtrl.createIdentity(displayName: 'Alice');
+      final exported = await srcCtrl.exportMeshBackup(includePersonaSeed: true);
+      await dstCtrl.restoreFromMeshBackup(
+        meshbakBytes: exported.meshbakBytes,
+        recoveryKeyBase32: exported.recoveryKeyBase32,
+        displayName: 'Alice Restored',
+      );
+
+      final enrollReq = await d2Ctrl.prepareSecondaryDeviceLink();
+      final authBundle = await dstCtrl.authorizeSecondaryDevice(
+        enrollmentToken: enrollReq.encodeToken(),
+      );
+      final decoded = DeviceAuthorizationBundle.decodeToken(
+        authBundle.encodeToken(),
+      );
+      expect(decoded.issuedSeq, greaterThan(1));
+    } finally {
+      srcCtrl.dispose();
+      dstCtrl.dispose();
+      d2Ctrl.dispose();
+    }
+  });
 }

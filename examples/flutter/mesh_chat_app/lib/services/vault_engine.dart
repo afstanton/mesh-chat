@@ -45,6 +45,7 @@ class _StoredGroupMeta {
     required List<String> peerDevicePksHex,
     required this.pendingMsgIdsHex,
     Map<String, String>? peerIdByPersonaHex,
+    Map<String, List<String>>? peerIdsByPersonaHex,
     this.outgoingPageCount = 0,
     this.lastMsgIdHex,
     this.lastActivityMs,
@@ -52,7 +53,8 @@ class _StoredGroupMeta {
     this.backfillHistoryFromEpoch = 0,
     this.joinEpoch = 0,
   }) : peerDevicePksHex = List<String>.of(peerDevicePksHex),
-       peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{};
+       peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{},
+       peerIdsByPersonaHex = peerIdsByPersonaHex ?? <String, List<String>>{};
 
   final String groupIdHex;
   String title;
@@ -61,6 +63,7 @@ class _StoredGroupMeta {
   final List<String> peerDevicePksHex;
   final List<String> pendingMsgIdsHex;
   final Map<String, String> peerIdByPersonaHex;
+  final Map<String, List<String>> peerIdsByPersonaHex;
   int outgoingPageCount;
   String? lastMsgIdHex;
   int? lastActivityMs;
@@ -77,6 +80,8 @@ class _StoredGroupMeta {
     'pending_msg_ids_hex': pendingMsgIdsHex,
     if (peerIdByPersonaHex.isNotEmpty)
       'peer_id_by_persona_hex': peerIdByPersonaHex,
+    if (peerIdsByPersonaHex.isNotEmpty)
+      'peer_ids_by_persona_hex': peerIdsByPersonaHex,
     'outgoing_page_count': outgoingPageCount,
     if (lastMsgIdHex != null) 'last_msg_id_hex': lastMsgIdHex,
     'last_activity_ms': lastActivityMs,
@@ -100,6 +105,23 @@ class _StoredGroupMeta {
         }
       }
     }
+    final peersMapRaw = json['peer_ids_by_persona_hex'];
+    final peersMap = <String, List<String>>{};
+    if (peersMapRaw is Map<String, Object?>) {
+      for (final e in peersMapRaw.entries) {
+        if (e.value is List<Object?>) {
+          peersMap[e.key] = (e.value! as List<Object?>)
+              .whereType<String>()
+              .toList();
+        }
+      }
+    }
+    for (final e in peerMap.entries) {
+      final list = peersMap.putIfAbsent(e.key, () => <String>[]);
+      if (!list.contains(e.value)) {
+        list.add(e.value);
+      }
+    }
     return _StoredGroupMeta(
       groupIdHex: json['group_id_hex'] as String,
       title: json['title'] as String,
@@ -111,6 +133,7 @@ class _StoredGroupMeta {
               .cast<String>(),
       pendingMsgIdsHex: pendingRaw.cast<String>().toList(),
       peerIdByPersonaHex: peerMap,
+      peerIdsByPersonaHex: peersMap,
       outgoingPageCount: (json['outgoing_page_count'] as num?)?.toInt() ?? 0,
       lastMsgIdHex: json['last_msg_id_hex'] as String?,
       lastActivityMs: (json['last_activity_ms'] as num?)?.toInt(),
@@ -135,7 +158,8 @@ class _DeliveryRecord {
     this.textChunks = 0,
     this.envelopeChunks = 0,
     this.isContentJson = false,
-  });
+    List<String> pendingPeersHex = const [],
+  }) : pendingPeersHex = List<String>.of(pendingPeersHex);
 
   DeliveryState state;
   int timestampMs;
@@ -148,6 +172,7 @@ class _DeliveryRecord {
   int textChunks;
   int envelopeChunks;
   bool isContentJson;
+  final List<String> pendingPeersHex;
 
   Map<String, Object?> toJson() => {
     'state': state.name,
@@ -161,6 +186,7 @@ class _DeliveryRecord {
     if (textChunks > 0) 'text_chunks': textChunks,
     if (envelopeChunks > 0) 'envelope_chunks': envelopeChunks,
     if (isContentJson) 'is_content_json': true,
+    if (pendingPeersHex.isNotEmpty) 'pending_peers_hex': pendingPeersHex,
   };
 
   factory _DeliveryRecord.fromJson(Map<String, Object?> json) {
@@ -181,6 +207,8 @@ class _DeliveryRecord {
       textChunks: (json['text_chunks'] as num?)?.toInt() ?? 0,
       envelopeChunks: (json['envelope_chunks'] as num?)?.toInt() ?? 0,
       isContentJson: json['is_content_json'] as bool? ?? false,
+      pendingPeersHex: (json['pending_peers_hex'] as List<Object?>? ?? const [])
+          .cast<String>(),
     );
   }
 }
@@ -1044,7 +1072,7 @@ class VaultEngineCore {
           case WelcomeWire():
             await _handleWelcome(event.from, msg);
           case GroupFrameWire():
-            await _handleGroupFrame(msg);
+            await _handleGroupFrame(event.from, msg);
           case PresenceWire():
             _handlePresence(event.from, msg);
           case BlobRangeRequestWire():
@@ -1245,6 +1273,9 @@ class VaultEngineCore {
         peerDevicePksHex: [peerHex],
         pendingMsgIdsHex: <String>[],
         peerIdByPersonaHex: {encodeHex(pending.contactPersonaPk): peerHex},
+        peerIdsByPersonaHex: {
+          encodeHex(pending.contactPersonaPk): [peerHex],
+        },
         lastActivityMs: DateTime.now().millisecondsSinceEpoch,
       );
       _groups[groupIdHex] = createdHandle!;
@@ -1328,6 +1359,9 @@ class VaultEngineCore {
       peerDevicePksHex: peerDevicePks,
       pendingMsgIdsHex: <String>[],
       peerIdByPersonaHex: peerMap,
+      peerIdsByPersonaHex: {
+        for (final e in peerMap.entries) e.key: [e.value],
+      },
       lastActivityMs: nowMs,
       joinEpoch: handle.epoch,
     );
@@ -1363,10 +1397,14 @@ class VaultEngineCore {
     return 'Direct Chat';
   }
 
-  Future<void> _handleGroupFrame(GroupFrameWire msg) async {
+  Future<void> _handleGroupFrame(
+    Uint8List fromPeerId,
+    GroupFrameWire msg,
+  ) async {
     final groupIdHex = encodeHex(msg.groupId);
     final meta = _groupMeta[groupIdHex];
     if (meta == null) return;
+    final fromPeerHex = encodeHex(fromPeerId);
     final roster = meta.memberPersonaPksHex.map(decodeHex).toList();
     final outcome = _guardGroup(groupIdHex, (group) {
       return group.receiveP2pFrame(
@@ -1400,6 +1438,7 @@ class VaultEngineCore {
               groupIdHex: groupIdHex,
               meta: meta,
               envelope: event.envelope,
+              fromPeerHex: fromPeerHex,
             )) {
               messagesDirty = true;
             }
@@ -1435,6 +1474,7 @@ class VaultEngineCore {
     required String groupIdHex,
     required _StoredGroupMeta meta,
     required ChatEnvelope envelope,
+    required String fromPeerHex,
   }) {
     final VerifiedDeliveryReceipt verified;
     try {
@@ -1449,11 +1489,26 @@ class VaultEngineCore {
       if (rec.groupIdHex == groupIdHex &&
           rec.deliveryIdHex == targetDeliveryHex &&
           rec.state != DeliveryState.recipientAcknowledged) {
-        rec.state = DeliveryState.recipientAcknowledged;
-        rec.errorDetail = null;
-        _removePendingMsgId(device, meta, entry.key);
-        _saveDeliveryRecord(device, entry.key, rec);
-        updated = true;
+        if (rec.pendingPeersHex.isNotEmpty) {
+          final removed = rec.pendingPeersHex.remove(fromPeerHex);
+          if (rec.pendingPeersHex.isEmpty) {
+            rec.state = DeliveryState.recipientAcknowledged;
+            rec.errorDetail = null;
+            _removePendingMsgId(device, meta, entry.key);
+            _saveDeliveryRecord(device, entry.key, rec);
+            updated = true;
+          } else if (removed) {
+            rec.state = DeliveryState.waitingForPeer;
+            _saveDeliveryRecord(device, entry.key, rec);
+            updated = true;
+          }
+        } else {
+          rec.state = DeliveryState.recipientAcknowledged;
+          rec.errorDetail = null;
+          _removePendingMsgId(device, meta, entry.key);
+          _saveDeliveryRecord(device, entry.key, rec);
+          updated = true;
+        }
       }
     }
     return updated;
@@ -1523,6 +1578,10 @@ class VaultEngineCore {
             rec.state != DeliveryState.failed) {
           continue;
         }
+        if (rec.pendingPeersHex.isNotEmpty &&
+            !rec.pendingPeersHex.contains(peerHex)) {
+          continue;
+        }
         final wireFrame = _loadWireFrameChunks(
           device,
           msgIdHex,
@@ -1533,6 +1592,7 @@ class VaultEngineCore {
           groupIdHex: meta.groupIdHex,
           msgIdHex: msgIdHex,
           wireFrame: wireFrame,
+          onlyPeerHex: peerHex,
         );
       }
     }
@@ -2166,6 +2226,9 @@ class VaultEngineCore {
         groupIdHex: groupIdHex,
         authorPersonaHex: authorHex,
         deliveryIdHex: deliveryIdHex,
+        pendingPeersHex: hasPeers
+            ? List<String>.of(meta.peerDevicePksHex)
+            : const [],
       );
       _deliveryByMsgId[msgIdHex] = rec;
 
@@ -2252,6 +2315,9 @@ class VaultEngineCore {
         authorPersonaHex: authorHex,
         deliveryIdHex: deliveryIdHex,
         isContentJson: true,
+        pendingPeersHex: hasPeers
+            ? List<String>.of(meta.peerDevicePksHex)
+            : const [],
       );
       _deliveryByMsgId[msgIdHex] = rec;
 
@@ -2883,15 +2949,42 @@ class VaultEngineCore {
           } catch (_) {}
         }
       }
-      final removedPeerHex = meta.peerIdByPersonaHex.remove(targetHex);
-      if (removedPeerHex != null) {
+      final removedPeers = <String>{
+        ...?meta.peerIdsByPersonaHex.remove(targetHex),
+      };
+      final singlePeer = meta.peerIdByPersonaHex.remove(targetHex);
+      if (singlePeer != null) {
+        removedPeers.add(singlePeer);
+      }
+      for (final removedPeerHex in removedPeers) {
         meta.peerDevicePksHex.remove(removedPeerHex);
         _carrierCache?.purgePeerInGroup(
           groupId: gid,
           peer: decodeHex(removedPeerHex),
         );
       }
-      _guardDevice((d) => _saveGroupMeta(d, meta));
+      _guardDevice((d) {
+        if (removedPeers.isNotEmpty) {
+          for (final msgIdHex in meta.pendingMsgIdsHex.toList()) {
+            final rec = _loadDeliveryRecord(d, msgIdHex);
+            if (rec == null || rec.pendingPeersHex.isEmpty) continue;
+            final before = rec.pendingPeersHex.length;
+            rec.pendingPeersHex.removeWhere(removedPeers.contains);
+            if (rec.pendingPeersHex.length != before) {
+              if (rec.pendingPeersHex.isEmpty &&
+                  rec.state != DeliveryState.recipientAcknowledged) {
+                rec.state = meta.peerDevicePksHex.isEmpty
+                    ? DeliveryState.sentToPeer
+                    : DeliveryState.recipientAcknowledged;
+                rec.errorDetail = null;
+                _removePendingMsgId(d, meta, msgIdHex);
+              }
+              _saveDeliveryRecord(d, msgIdHex, rec);
+            }
+          }
+        }
+        _saveGroupMeta(d, meta);
+      });
       _syncGroupCommitPeers(groupIdHex);
       _emit(const GroupsUpdatedEvent());
     });
@@ -2948,6 +3041,7 @@ class VaultEngineCore {
     required String groupIdHex,
     required String msgIdHex,
     required Uint8List wireFrame,
+    String? onlyPeerHex,
   }) async {
     final device = _device;
     if (device == null) return;
@@ -2973,19 +3067,32 @@ class VaultEngineCore {
       return;
     }
 
+    final targetPeers = onlyPeerHex != null
+        ? <String>[onlyPeerHex]
+        : (rec.pendingPeersHex.isNotEmpty
+              ? rec.pendingPeersHex
+                    .where(meta.peerDevicePksHex.contains)
+                    .toList()
+              : meta.peerDevicePksHex);
+    if (targetPeers.isEmpty) {
+      targetPeers.addAll(meta.peerDevicePksHex);
+    }
+
     final frame = GroupFrameWire(
       groupId: decodeHex(groupIdHex),
       wireFrame: wireFrame,
     ).encode();
     final errors = <String>[];
-    for (final peerHex in meta.peerDevicePksHex) {
+    var sentAny = false;
+    for (final peerHex in targetPeers) {
       try {
         await transport.sendFrame(peerId: decodeHex(peerHex), frame: frame);
+        sentAny = true;
       } catch (e) {
         errors.add(e.toString());
       }
     }
-    if (errors.isNotEmpty) {
+    if (errors.isNotEmpty && !sentAny) {
       rec.state = DeliveryState.failed;
       rec.errorDetail = errors.join('; ');
     } else if (rec.state != DeliveryState.recipientAcknowledged) {
@@ -3233,7 +3340,10 @@ class VaultEngineCore {
         meta.peerDevicePksHex.add(d2PeerHex);
       }
       meta.lastActivityMs = DateTime.now().millisecondsSinceEpoch;
-      _guardDevice((device) => _saveGroupMeta(device, meta));
+      _guardDevice((device) {
+        _recordPeerForPersona(meta, encodeHex(device.personaPk), d2PeerHex);
+        _saveGroupMeta(device, meta);
+      });
       _syncGroupCommitPeers(groupIdHex);
       return (
         welcomeWire: WelcomeWire(
@@ -3334,6 +3444,21 @@ class VaultEngineCore {
     }
   }
 
+  bool _recordPeerForPersona(
+    _StoredGroupMeta meta,
+    String personaHex,
+    String peerHex,
+  ) {
+    meta.peerIdByPersonaHex.putIfAbsent(personaHex, () => peerHex);
+    final list = meta.peerIdsByPersonaHex.putIfAbsent(
+      personaHex,
+      () => <String>[],
+    );
+    if (list.contains(peerHex)) return false;
+    list.add(peerHex);
+    return true;
+  }
+
   void _handleDeviceRoute(Uint8List fromPeerId, DeviceRouteWire msg) {
     final gidHex = encodeHex(msg.groupId);
     final meta = _groupMeta[gidHex];
@@ -3356,10 +3481,11 @@ class VaultEngineCore {
       return;
     }
 
-    final isMemberLeaf = group.activeLeaves().any(
-      (leaf) => constantTimeEquals(leaf.deviceMlsPk, proof.devicePk),
-    );
-    if (!isMemberLeaf) {
+    final matchingLeaves = group
+        .activeLeaves()
+        .where((leaf) => constantTimeEquals(leaf.deviceMlsPk, proof.devicePk))
+        .toList();
+    if (matchingLeaves.isEmpty) {
       final buf = _pendingDeviceRoutes.putIfAbsent(
         gidHex,
         () => <DeviceRouteWire>[],
@@ -3369,6 +3495,7 @@ class VaultEngineCore {
       }
       return;
     }
+    final matchedLeaf = matchingLeaves.first;
 
     final peerHex = encodeHex(msg.peerId);
     final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
@@ -3378,6 +3505,13 @@ class VaultEngineCore {
     if (!meta.peerDevicePksHex.contains(peerHex) &&
         meta.peerDevicePksHex.length < maxWireRosterEntries) {
       meta.peerDevicePksHex.add(peerHex);
+      changed = true;
+    }
+    if (_recordPeerForPersona(
+      meta,
+      encodeHex(matchedLeaf.personaPk),
+      peerHex,
+    )) {
       changed = true;
     }
     if (msg.addr.isNotEmpty) {
@@ -3769,6 +3903,86 @@ class VaultEngineCore {
     }
   }
 
+  List<ChatEnvelope> _orderEnvelopesForBackup(
+    ChatDevice device,
+    List<ChatEnvelope> envelopes,
+  ) {
+    if (envelopes.length <= 1) return envelopes;
+    final ids = <String>[];
+    final byId = <String, ChatEnvelope>{};
+    final indexById = <String, int>{};
+    final tsById = <String, int>{};
+    for (var i = 0; i < envelopes.length; i++) {
+      final env = envelopes[i];
+      final idHex = encodeHex(env.msgId);
+      if (byId.containsKey(idHex)) continue;
+      ids.add(idHex);
+      byId[idHex] = env;
+      indexById[idHex] = i;
+      tsById[idHex] = _loadDeliveryRecord(device, idHex)?.timestampMs ?? 0;
+    }
+
+    final children = <String, List<String>>{};
+    final inDegree = <String, int>{for (final id in ids) id: 0};
+    for (final id in ids) {
+      final env = byId[id]!;
+      final seenParents = <String>{};
+      for (final parent in env.parents) {
+        final parentHex = encodeHex(parent);
+        if (parentHex == id ||
+            !byId.containsKey(parentHex) ||
+            !seenParents.add(parentHex)) {
+          continue;
+        }
+        children.putIfAbsent(parentHex, () => <String>[]).add(id);
+        inDegree[id] = (inDegree[id] ?? 0) + 1;
+      }
+    }
+
+    int compareNodes(String a, String b) {
+      final tsA = tsById[a] ?? 0;
+      final tsB = tsById[b] ?? 0;
+      if (tsA > 0 && tsB > 0 && tsA != tsB) {
+        return tsA.compareTo(tsB);
+      }
+      return (indexById[a] ?? 0).compareTo(indexById[b] ?? 0);
+    }
+
+    final ready = <String>[
+      for (final id in ids)
+        if ((inDegree[id] ?? 0) == 0) id,
+    ]..sort(compareNodes);
+    final ordered = <ChatEnvelope>[];
+    final visited = <String>{};
+
+    while (ready.isNotEmpty) {
+      final current = ready.removeAt(0);
+      if (!visited.add(current)) continue;
+      ordered.add(byId[current]!);
+      for (final child in children[current] ?? const <String>[]) {
+        final nextDeg = (inDegree[child] ?? 0) - 1;
+        inDegree[child] = nextDeg;
+        if (nextDeg == 0) {
+          ready.add(child);
+        }
+      }
+      if (ready.length > 1) {
+        ready.sort(compareNodes);
+      }
+    }
+
+    if (ordered.length < ids.length) {
+      final remaining = [
+        for (final id in ids)
+          if (!visited.contains(id)) id,
+      ]..sort(compareNodes);
+      for (final id in remaining) {
+        ordered.add(byId[id]!);
+      }
+    }
+    return ordered;
+  }
+
   Future<BackupExportResult> exportMeshBackup({
     String? recoveryKeyBase32,
     Uint8List? personaSeed,
@@ -3831,7 +4045,7 @@ class VaultEngineCore {
                 }
               }
 
-              var groupMessages = merged;
+              var groupMessages = _orderEnvelopesForBackup(device, merged);
               if (maxMessagesPerGroup != null &&
                   maxMessagesPerGroup >= 0 &&
                   groupMessages.length > maxMessagesPerGroup) {
@@ -3959,6 +4173,10 @@ class VaultEngineCore {
           );
           _groupMeta[gidHex] = stored;
           _saveGroupMeta(device, stored);
+        }
+        final safeSeqFloor = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        if (_nextDeviceIssuedSeq < safeSeqFloor) {
+          _nextDeviceIssuedSeq = safeSeqFloor;
         }
         _saveAppIndex(device);
         await _startTransport(p2pCopy);
