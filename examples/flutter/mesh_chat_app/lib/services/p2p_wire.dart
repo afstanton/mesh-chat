@@ -99,6 +99,9 @@ sealed class P2pWireMessage {
       WelcomeWire.wireTag => WelcomeWire.fromJson(decoded),
       GroupFrameWire.wireTag => GroupFrameWire.fromJson(decoded),
       AuthRejectWire.wireTag => AuthRejectWire.fromJson(decoded),
+      PresenceWire.wireTag => PresenceWire.fromJson(decoded),
+      BlobRangeRequestWire.wireTag => BlobRangeRequestWire.fromJson(decoded),
+      BlobRangeResponseWire.wireTag => BlobRangeResponseWire.fromJson(decoded),
       _ => throw FormatException('Unknown P2P wire tag: $tag'),
     };
   }
@@ -316,6 +319,162 @@ final class AuthRejectWire extends P2pWireMessage {
   factory AuthRejectWire.fromJson(Map<String, Object?> json) {
     return AuthRejectWire(
       reason: _reqString(json, 'reason', maxLen: maxWireReasonLength),
+    );
+  }
+}
+
+/// Bounded typing / read-receipt presence frame (<= 256 B CBOR).
+final class PresenceWire extends P2pWireMessage {
+  const PresenceWire({required this.groupId, required this.presenceCbor});
+
+  static const int wireTag = 0x06;
+  static const int maxPresenceBytes = 256;
+
+  final Uint8List groupId;
+  final Uint8List presenceCbor;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'group_id_hex': encodeHex(groupId),
+    'presence_cbor_b64': base64Encode(presenceCbor),
+  };
+
+  factory PresenceWire.fromJson(Map<String, Object?> json) {
+    final groupId = decodeHex(
+      _reqString(json, 'group_id_hex', allowEmpty: false),
+    );
+    if (groupId.isEmpty || groupId.length > 64) {
+      throw const FormatException('PresenceWire groupId must be 1..=64 bytes');
+    }
+    final cbor = _reqBase64(json, 'presence_cbor_b64');
+    if (cbor.length > maxPresenceBytes) {
+      throw const FormatException(
+        'PresenceWire presenceCbor exceeds 256-byte ceiling',
+      );
+    }
+    return PresenceWire(groupId: groupId, presenceCbor: cbor);
+  }
+}
+
+/// Request for a bounded Bao-verified encrypted blob chunk range.
+final class BlobRangeRequestWire extends P2pWireMessage {
+  const BlobRangeRequestWire({
+    required this.requestId,
+    required this.groupId,
+    required this.blobHashHex,
+    required this.startChunk,
+    required this.chunkCount,
+  });
+
+  static const int wireTag = 0x07;
+  static const int maxRangeChunks = 64;
+
+  final int requestId;
+  final Uint8List groupId;
+  final String blobHashHex;
+  final int startChunk;
+  final int chunkCount;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    'group_id_hex': encodeHex(groupId),
+    'blob_hash_hex': blobHashHex,
+    'start_chunk': startChunk,
+    'chunk_count': chunkCount,
+  };
+
+  factory BlobRangeRequestWire.fromJson(Map<String, Object?> json) {
+    final reqId = json['request_id'];
+    final start = json['start_chunk'];
+    final count = json['chunk_count'];
+    if (reqId is! int || reqId < 0) {
+      throw const FormatException('Invalid BlobRangeRequestWire request_id');
+    }
+    if (start is! int || start < 0) {
+      throw const FormatException('Invalid BlobRangeRequestWire start_chunk');
+    }
+    if (count is! int || count < 1 || count > maxRangeChunks) {
+      throw const FormatException('Invalid BlobRangeRequestWire chunk_count');
+    }
+    final groupId = decodeHex(
+      _reqString(json, 'group_id_hex', allowEmpty: false),
+    );
+    if (groupId.isEmpty || groupId.length > 64) {
+      throw const FormatException('Invalid BlobRangeRequestWire group_id_hex');
+    }
+    final blobHashHex = _reqString(json, 'blob_hash_hex', allowEmpty: false);
+    if (blobHashHex.length != 64) {
+      throw const FormatException(
+        'BlobRangeRequestWire blob_hash_hex must be 64 hex chars',
+      );
+    }
+    decodeHex(blobHashHex);
+    return BlobRangeRequestWire(
+      requestId: reqId,
+      groupId: groupId,
+      blobHashHex: blobHashHex,
+      startChunk: start,
+      chunkCount: count,
+    );
+  }
+}
+
+/// Response to a [BlobRangeRequestWire] containing verified range bytes or error.
+final class BlobRangeResponseWire extends P2pWireMessage {
+  const BlobRangeResponseWire({
+    required this.requestId,
+    this.rangeBytes,
+    this.error,
+  });
+
+  static const int wireTag = 0x08;
+
+  final int requestId;
+  final Uint8List? rangeBytes;
+  final String? error;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    if (rangeBytes != null) 'range_b64': base64Encode(rangeBytes!),
+    if (error != null) 'error': error,
+  };
+
+  factory BlobRangeResponseWire.fromJson(Map<String, Object?> json) {
+    final reqId = json['request_id'];
+    if (reqId is! int || reqId < 0) {
+      throw const FormatException('Invalid BlobRangeResponseWire request_id');
+    }
+    Uint8List? rangeBytes;
+    final rawRange = json['range_b64'];
+    if (rawRange != null) {
+      if (rawRange is! String) {
+        throw const FormatException('Invalid BlobRangeResponseWire range_b64');
+      }
+      rangeBytes = Uint8List.fromList(base64Decode(rawRange));
+    }
+    String? error;
+    final rawErr = json['error'];
+    if (rawErr != null) {
+      if (rawErr is! String || rawErr.length > maxWireReasonLength) {
+        throw const FormatException('Invalid BlobRangeResponseWire error');
+      }
+      error = rawErr;
+    }
+    return BlobRangeResponseWire(
+      requestId: reqId,
+      rangeBytes: rangeBytes,
+      error: error,
     );
   }
 }

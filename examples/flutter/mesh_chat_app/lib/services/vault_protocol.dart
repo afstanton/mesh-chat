@@ -87,6 +87,27 @@ final class GroupSummary {
   final bool isArchived;
 }
 
+/// Attachment metadata attached to a [ChatMessageItem].
+final class AttachmentInfo {
+  const AttachmentInfo({
+    required this.blobHashHex,
+    required this.mimeType,
+    required this.sizeBytes,
+    required this.pointerCbor,
+    this.caption,
+    this.isDownloaded = false,
+    this.localPath,
+  });
+
+  final String blobHashHex;
+  final String mimeType;
+  final int sizeBytes;
+  final Uint8List pointerCbor;
+  final String? caption;
+  final bool isDownloaded;
+  final String? localPath;
+}
+
 /// Timeline message item rendered in `ConversationScreen`.
 final class ChatMessageItem {
   const ChatMessageItem({
@@ -98,6 +119,11 @@ final class ChatMessageItem {
     required this.isOutgoing,
     required this.deliveryState,
     this.errorDetail,
+    this.replyToMsgIdHex,
+    this.isEdited = false,
+    this.isDeleted = false,
+    this.reactions = const {},
+    this.attachment,
   });
 
   final String msgIdHex;
@@ -108,6 +134,24 @@ final class ChatMessageItem {
   final bool isOutgoing;
   final DeliveryState deliveryState;
   final String? errorDetail;
+  final String? replyToMsgIdHex;
+  final bool isEdited;
+  final bool isDeleted;
+  final Map<String, List<String>> reactions;
+  final AttachmentInfo? attachment;
+}
+
+/// Signed `ChatPersonaBinding` + `ContactCard` payload exchanged in Encounter.
+final class EncounterBindingPayload {
+  const EncounterBindingPayload({
+    required this.bindingCbor,
+    required this.contactCardCbor,
+    required this.encounterPk,
+  });
+
+  final Uint8List bindingCbor;
+  final Uint8List contactCardCbor;
+  final Uint8List encounterPk;
 }
 
 /// Discovered LAN peer entry.
@@ -219,4 +263,26 @@ final class GroupHandleReloadRequiredEvent extends VaultEvent {
 final class DeviceRestartRequiredEvent extends VaultEvent {
   const DeviceRestartRequiredEvent(this.message);
   final String message;
+}
+
+final class TypingUpdatedEvent extends VaultEvent {
+  const TypingUpdatedEvent({
+    required this.groupIdHex,
+    required this.peerIdHex,
+    required this.isTyping,
+  });
+  final String groupIdHex;
+  final String peerIdHex;
+  final bool isTyping;
+}
+
+final class ReadReceiptUpdatedEvent extends VaultEvent {
+  const ReadReceiptUpdatedEvent({
+    required this.groupIdHex,
+    required this.peerIdHex,
+    required this.upToMsgIdHex,
+  });
+  final String groupIdHex;
+  final String peerIdHex;
+  final String upToMsgIdHex;
 }

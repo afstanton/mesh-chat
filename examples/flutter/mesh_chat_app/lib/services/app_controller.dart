@@ -41,6 +41,9 @@ class AppController extends ChangeNotifier {
   List<ContactView> _contacts = const [];
   List<DiscoveredPeerInfo> _peers = const [];
   final Map<String, List<ChatMessageItem>> _messagesByGroup = {};
+  final Map<String, Set<String>> _typingPeersByGroup = {};
+  final Map<String, Timer> _typingTimers = {};
+  final Map<String, String> _lastReadByGroup = {};
   String? _selectedGroupIdHex;
   String? _selectedContactPersonaHex;
 
@@ -63,6 +66,11 @@ class AppController extends ChangeNotifier {
 
   List<ChatMessageItem> messagesFor(String groupIdHex) =>
       _messagesByGroup[groupIdHex] ?? const [];
+
+  Set<String> typingPeersFor(String groupIdHex) =>
+      Set<String>.unmodifiable(_typingPeersByGroup[groupIdHex] ?? const {});
+
+  String? lastReadMsgIdFor(String groupIdHex) => _lastReadByGroup[groupIdHex];
 
   GroupSummary? groupById(String groupIdHex) {
     for (final g in _groups) {
@@ -230,6 +238,27 @@ class AppController extends ChangeNotifier {
         _needsDeviceRestart = true;
         _errorMessage = event.message;
         notifyListeners();
+      case TypingUpdatedEvent():
+        final set = _typingPeersByGroup.putIfAbsent(
+          event.groupIdHex,
+          () => <String>{},
+        );
+        final timerKey = '${event.groupIdHex}:${event.peerIdHex}';
+        _typingTimers.remove(timerKey)?.cancel();
+        if (event.isTyping) {
+          set.add(event.peerIdHex);
+          _typingTimers[timerKey] = Timer(const Duration(seconds: 6), () {
+            _typingTimers.remove(timerKey);
+            _typingPeersByGroup[event.groupIdHex]?.remove(event.peerIdHex);
+            notifyListeners();
+          });
+        } else {
+          set.remove(event.peerIdHex);
+        }
+        notifyListeners();
+      case ReadReceiptUpdatedEvent():
+        _lastReadByGroup[event.groupIdHex] = event.upToMsgIdHex;
+        notifyListeners();
     }
   }
 
@@ -374,6 +403,156 @@ class AppController extends ChangeNotifier {
     await _refreshMessages(groupIdHex);
   }
 
+  Future<void> sendReply({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String text,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendReply(
+      groupIdHex: groupIdHex,
+      targetMsgIdHex: targetMsgIdHex,
+      text: text,
+    );
+    await _refreshMessages(groupIdHex);
+    await _refreshGroups();
+  }
+
+  Future<void> sendReaction({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String emoji,
+    bool add = true,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendReaction(
+      groupIdHex: groupIdHex,
+      targetMsgIdHex: targetMsgIdHex,
+      emoji: emoji,
+      add: add,
+    );
+    await _refreshMessages(groupIdHex);
+  }
+
+  Future<void> editMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String newText,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.editMessage(
+      groupIdHex: groupIdHex,
+      targetMsgIdHex: targetMsgIdHex,
+      newText: newText,
+    );
+    await _refreshMessages(groupIdHex);
+  }
+
+  Future<void> deleteMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.deleteMessage(
+      groupIdHex: groupIdHex,
+      targetMsgIdHex: targetMsgIdHex,
+    );
+    await _refreshMessages(groupIdHex);
+  }
+
+  Future<void> sendAttachment({
+    required String groupIdHex,
+    required Uint8List plaintext,
+    required String mimeType,
+    String? caption,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendAttachment(
+      groupIdHex: groupIdHex,
+      plaintext: plaintext,
+      mimeType: mimeType,
+      caption: caption,
+    );
+    await _refreshMessages(groupIdHex);
+    await _refreshGroups();
+  }
+
+  Future<Uint8List> downloadAttachment({
+    required String groupIdHex,
+    required Uint8List pointerCbor,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final bytes = await engine.downloadAttachment(
+      groupIdHex: groupIdHex,
+      pointerCbor: pointerCbor,
+    );
+    await _refreshMessages(groupIdHex);
+    return bytes;
+  }
+
+  Future<void> sendTyping({
+    required String groupIdHex,
+    required bool active,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendTyping(groupIdHex: groupIdHex, active: active);
+  }
+
+  Future<void> sendReadReceipt({
+    required String groupIdHex,
+    required String upToMsgIdHex,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.sendReadReceipt(
+      groupIdHex: groupIdHex,
+      upToMsgIdHex: upToMsgIdHex,
+    );
+  }
+
+  Future<void> removePersonaFromGroup({
+    required String groupIdHex,
+    required Uint8List targetPersonaPk,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.removePersonaFromGroup(
+      groupIdHex: groupIdHex,
+      targetPersonaPk: targetPersonaPk,
+    );
+    await _refreshGroups();
+  }
+
+  Future<void> leaveGroup({required String groupIdHex}) async {
+    final engine = _engine;
+    if (engine == null) return;
+    await engine.leaveGroup(groupIdHex: groupIdHex);
+    await _refreshGroups();
+  }
+
+  Future<int> syncGroupCommits({
+    required String groupIdHex,
+    required Uint8List peerId,
+  }) async {
+    final engine = _engine;
+    if (engine == null) return 0;
+    final count = await engine.syncGroupCommits(
+      groupIdHex: groupIdHex,
+      peerId: peerId,
+    );
+    if (count > 0) {
+      await _refreshAll();
+    }
+    return count;
+  }
+
   Future<void> saveDraft({
     required String groupIdHex,
     required String text,
@@ -458,6 +637,10 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    for (final t in _typingTimers.values) {
+      t.cancel();
+    }
+    _typingTimers.clear();
     unawaited(_eventSub?.cancel());
     unawaited(_engine?.dispose());
     super.dispose();

@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
+import 'package:path/path.dart' as p;
 
 import '../core/formatters.dart';
 import 'p2p_transport.dart';
@@ -41,10 +43,11 @@ class _StoredGroupMeta {
     required this.memberPersonaPksHex,
     required this.peerDevicePksHex,
     required this.pendingMsgIdsHex,
+    Map<String, String>? peerIdByPersonaHex,
     this.outgoingPageCount = 0,
     this.lastMsgIdHex,
     this.lastActivityMs,
-  });
+  }) : peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{};
 
   final String groupIdHex;
   String title;
@@ -52,6 +55,7 @@ class _StoredGroupMeta {
   final List<String> memberPersonaPksHex;
   final List<String> peerDevicePksHex;
   final List<String> pendingMsgIdsHex;
+  final Map<String, String> peerIdByPersonaHex;
   int outgoingPageCount;
   String? lastMsgIdHex;
   int? lastActivityMs;
@@ -63,6 +67,8 @@ class _StoredGroupMeta {
     'member_persona_pks_hex': memberPersonaPksHex,
     'peer_device_pks_hex': peerDevicePksHex,
     'pending_msg_ids_hex': pendingMsgIdsHex,
+    if (peerIdByPersonaHex.isNotEmpty)
+      'peer_id_by_persona_hex': peerIdByPersonaHex,
     'outgoing_page_count': outgoingPageCount,
     if (lastMsgIdHex != null) 'last_msg_id_hex': lastMsgIdHex,
     'last_activity_ms': lastActivityMs,
@@ -73,6 +79,15 @@ class _StoredGroupMeta {
         (json['pending_msg_ids_hex'] ?? json['msg_ids_hex'])
             as List<Object?>? ??
         const [];
+    final peerMapRaw = json['peer_id_by_persona_hex'];
+    final peerMap = <String, String>{};
+    if (peerMapRaw is Map<String, Object?>) {
+      for (final e in peerMapRaw.entries) {
+        if (e.value is String) {
+          peerMap[e.key] = e.value! as String;
+        }
+      }
+    }
     return _StoredGroupMeta(
       groupIdHex: json['group_id_hex'] as String,
       title: json['title'] as String,
@@ -83,6 +98,7 @@ class _StoredGroupMeta {
           (json['peer_device_pks_hex'] as List<Object?>? ?? const [])
               .cast<String>(),
       pendingMsgIdsHex: pendingRaw.cast<String>().toList(),
+      peerIdByPersonaHex: peerMap,
       outgoingPageCount: (json['outgoing_page_count'] as num?)?.toInt() ?? 0,
       lastMsgIdHex: json['last_msg_id_hex'] as String?,
       lastActivityMs: (json['last_activity_ms'] as num?)?.toInt(),
@@ -101,6 +117,7 @@ class _DeliveryRecord {
     this.forwardedAtSecs,
     this.wireFrameChunks = 0,
     this.textChunks = 0,
+    this.isContentJson = false,
   });
 
   DeliveryState state;
@@ -112,6 +129,7 @@ class _DeliveryRecord {
   int? forwardedAtSecs;
   int wireFrameChunks;
   int textChunks;
+  bool isContentJson;
 
   Map<String, Object?> toJson() => {
     'state': state.name,
@@ -123,6 +141,7 @@ class _DeliveryRecord {
     if (forwardedAtSecs != null) 'forwarded_at_secs': forwardedAtSecs,
     if (wireFrameChunks > 0) 'wire_frame_chunks': wireFrameChunks,
     if (textChunks > 0) 'text_chunks': textChunks,
+    if (isContentJson) 'is_content_json': true,
   };
 
   factory _DeliveryRecord.fromJson(Map<String, Object?> json) {
@@ -141,6 +160,7 @@ class _DeliveryRecord {
       forwardedAtSecs: (json['forwarded_at_secs'] as num?)?.toInt(),
       wireFrameChunks: (json['wire_frame_chunks'] as num?)?.toInt() ?? 0,
       textChunks: (json['text_chunks'] as num?)?.toInt() ?? 0,
+      isContentJson: json['is_content_json'] as bool? ?? false,
     );
   }
 }
@@ -170,11 +190,16 @@ class VaultEngineCore {
   static const int _maxIssuedKnockTokens = 64;
   static const int _maxPendingMsgIds = 64;
   static const int _wireChunkB64Len = 10000;
+  static const int _maxBlobStoreBytes = 512 * 1024 * 1024;
+  static const int _maxBlobRangeChunksPerRequest = 32;
+  static const int _blobRateWindowMs = 10 * 1000;
+  static const int _maxBlobRequestsPerWindow = 64;
 
   final AppP2pTransport Function(Uint8List p2pSeed)? _transportFactory;
   final AppTransportRegistry _transportRegistry;
   AppTransportMode _transportMode;
   Uint8List? _p2pSeed;
+  String? _vaultDirPath;
   P2pCarrierCache? _carrierCache;
   final StreamController<VaultEvent> _eventsController =
       StreamController<VaultEvent>.broadcast();
@@ -189,6 +214,11 @@ class VaultEngineCore {
   final Map<String, String> _contactCardB64ByPersona = {};
   final Map<String, _DeliveryRecord> _deliveryByMsgId = {};
   final Map<String, int> _issuedKnockTokens = {};
+  final Map<String, ({String groupIdHex, int totalPlaintextBytes})>
+  _blobMetaByHash = {};
+  final Map<String, List<int>> _blobRequestTimestampsByPeer = {};
+  final Map<int, Completer<Uint8List>> _pendingBlobRequests = {};
+  int _nextBlobReqId = 1;
   final Map<String, List<String>> _discoveredAddrsByPeer = {};
   final Set<String> _connectedPeers = {};
   final Map<String, _PendingBootstrap> _pendingBootstraps = {};
@@ -570,6 +600,7 @@ class VaultEngineCore {
       final p2pCopy = Uint8List.fromList(p2pSeed);
       try {
         _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
+        _vaultDirPath = p.dirname(dbPath);
         final device = ChatDevice.openOrCreate(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -601,6 +632,7 @@ class VaultEngineCore {
       final masterCopy = Uint8List.fromList(masterKey);
       final p2pCopy = Uint8List.fromList(p2pSeed);
       try {
+        _vaultDirPath = p.dirname(dbPath);
         final device = ChatDevice.openExisting(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -777,6 +809,10 @@ class VaultEngineCore {
   Future<void> _processIncomingFrame(FrameReceivedEvent event) async {
     try {
       final msg = P2pWireMessage.decode(event.frame);
+      if (msg is BlobRangeRequestWire) {
+        await _handleBlobRangeRequest(event.from, msg);
+        return;
+      }
       await _serialized(() async {
         switch (msg) {
           case AuthChallengeWire():
@@ -795,6 +831,23 @@ class VaultEngineCore {
             await _handleWelcome(event.from, msg);
           case GroupFrameWire():
             await _handleGroupFrame(msg);
+          case PresenceWire():
+            _handlePresence(event.from, msg);
+          case BlobRangeRequestWire():
+            break;
+          case BlobRangeResponseWire():
+            final completer = _pendingBlobRequests.remove(msg.requestId);
+            if (completer != null && !completer.isCompleted) {
+              if (msg.error != null) {
+                completer.completeError(ProtocolP2pException(msg.error!));
+              } else if (msg.rangeBytes != null) {
+                completer.complete(msg.rangeBytes!);
+              } else {
+                completer.completeError(
+                  const ProtocolP2pException('Empty blob range response'),
+                );
+              }
+            }
         }
       });
     } catch (_) {
@@ -966,6 +1019,7 @@ class VaultEngineCore {
         memberPersonaPksHex: roster.map(encodeHex).toList(),
         peerDevicePksHex: [peerHex],
         pendingMsgIdsHex: <String>[],
+        peerIdByPersonaHex: {encodeHex(pending.contactPersonaPk): peerHex},
         lastActivityMs: DateTime.now().millisecondsSinceEpoch,
       );
       _groups[groupIdHex] = createdHandle!;
@@ -1020,6 +1074,14 @@ class VaultEngineCore {
     final title = msg.isOneToOne
         ? _resolvePeerTitle(msg.rosterPersonaPks)
         : msg.title;
+    final selfHex = _guardDevice((d) => encodeHex(d.personaPk));
+    final peerMap = <String, String>{};
+    for (final pk in msg.rosterPersonaPks) {
+      final pHex = encodeHex(pk);
+      if (pHex != selfHex) {
+        peerMap[pHex] = peerHex;
+      }
+    }
     final meta = _StoredGroupMeta(
       groupIdHex: groupIdHex,
       title: title,
@@ -1027,6 +1089,7 @@ class VaultEngineCore {
       memberPersonaPksHex: msg.rosterPersonaPks.map(encodeHex).toList(),
       peerDevicePksHex: [peerHex],
       pendingMsgIdsHex: <String>[],
+      peerIdByPersonaHex: peerMap,
       lastActivityMs: nowMs,
     );
     _groups[groupIdHex] = handle;
@@ -1586,49 +1649,207 @@ class VaultEngineCore {
     return _guardGroup(groupIdHex, (group) {
       final archive = group.chatArchive();
       final seenIds = <String>{};
-      final items = <ChatMessageItem>[];
+      final rawEntries =
+          <
+            ({
+              String msgIdHex,
+              String authorHex,
+              int timestampMs,
+              bool isOutgoing,
+              DeliveryState deliveryState,
+              String? errorDetail,
+              String? text,
+              ChatContent? content,
+            })
+          >[];
+
       for (final env in archive) {
         final msgIdHex = encodeHex(env.msgId);
         seenIds.add(msgIdHex);
         final authorHex = encodeHex(env.authorPersona);
         final isOutgoing = authorHex == selfHex;
         final rec = _loadDeliveryRecord(device, msgIdHex);
-        items.add(
-          ChatMessageItem(
-            msgIdHex: msgIdHex,
-            groupIdHex: groupIdHex,
-            authorPersonaHex: authorHex,
-            text: env.text ?? '',
-            timestampMs: rec?.timestampMs ?? 0,
-            isOutgoing: isOutgoing,
-            deliveryState: rec?.state ?? DeliveryState.sentToPeer,
-            errorDetail: rec?.errorDetail,
-          ),
-        );
+        rawEntries.add((
+          msgIdHex: msgIdHex,
+          authorHex: authorHex,
+          timestampMs: rec?.timestampMs ?? 0,
+          isOutgoing: isOutgoing,
+          deliveryState: rec?.state ?? DeliveryState.sentToPeer,
+          errorDetail: rec?.errorDetail,
+          text: env.text,
+          content: env.content,
+        ));
       }
+
       if (meta != null) {
         for (final msgIdHex in _loadOutgoingMsgIds(device, meta)) {
           if (seenIds.contains(msgIdHex)) continue;
           final rec = _loadDeliveryRecord(device, msgIdHex);
           if (rec == null || rec.groupIdHex != groupIdHex) continue;
-          final text = _loadTextChunks(device, msgIdHex, rec.textChunks);
-          if (text == null) continue;
-          items.add(
-            ChatMessageItem(
-              msgIdHex: msgIdHex,
-              groupIdHex: groupIdHex,
-              authorPersonaHex: rec.authorPersonaHex ?? selfHex,
-              text: text,
-              timestampMs: rec.timestampMs,
-              isOutgoing: true,
-              deliveryState: rec.state,
-              errorDetail: rec.errorDetail,
-            ),
-          );
+          final rawStr = _loadTextChunks(device, msgIdHex, rec.textChunks);
+          if (rawStr == null) continue;
+          ChatContent? content;
+          String? text;
+          if (rec.isContentJson) {
+            try {
+              content = ChatContent.fromJson(
+                jsonDecode(rawStr) as Map<String, Object?>,
+              );
+            } catch (_) {
+              text = rawStr;
+            }
+          } else {
+            text = rawStr;
+          }
+          rawEntries.add((
+            msgIdHex: msgIdHex,
+            authorHex: rec.authorPersonaHex ?? selfHex,
+            timestampMs: rec.timestampMs,
+            isOutgoing: true,
+            deliveryState: rec.state,
+            errorDetail: rec.errorDetail,
+            text: text,
+            content: content,
+          ));
         }
       }
-      items.sort((a, b) => a.timestampMs.compareTo(b.timestampMs));
-      return items;
+
+      rawEntries.sort((a, b) => a.timestampMs.compareTo(b.timestampMs));
+      final orderedIds = <String>[];
+      final byId = <String, _MutableMessageState>{};
+
+      for (final entry in rawEntries) {
+        final content = entry.content;
+        switch (content) {
+          case null:
+          case TextContent():
+            final body = content is TextContent
+                ? content.body
+                : (entry.text ?? '');
+            orderedIds.add(entry.msgIdHex);
+            byId[entry.msgIdHex] = _MutableMessageState(
+              msgIdHex: entry.msgIdHex,
+              groupIdHex: groupIdHex,
+              authorPersonaHex: entry.authorHex,
+              text: body,
+              timestampMs: entry.timestampMs,
+              isOutgoing: entry.isOutgoing,
+              deliveryState: entry.deliveryState,
+              errorDetail: entry.errorDetail,
+            );
+          case ReplyContent():
+            orderedIds.add(entry.msgIdHex);
+            byId[entry.msgIdHex] = _MutableMessageState(
+              msgIdHex: entry.msgIdHex,
+              groupIdHex: groupIdHex,
+              authorPersonaHex: entry.authorHex,
+              text: content.body,
+              timestampMs: entry.timestampMs,
+              isOutgoing: entry.isOutgoing,
+              deliveryState: entry.deliveryState,
+              errorDetail: entry.errorDetail,
+              replyToMsgIdHex: encodeHex(content.targetMsgId),
+            );
+          case BlobContent():
+            final ptrMeta = BlobEncoder.inspectPointer(content.pointerCbor);
+            final blobHashHex = encodeHex(ptrMeta.blobHash);
+            if (!_blobMetaByHash.containsKey(blobHashHex)) {
+              _saveBlobMeta(
+                device,
+                blobHashHex,
+                groupIdHex,
+                ptrMeta.totalPlaintextBytes,
+              );
+            }
+            final downloadPath = _downloadFilePath(blobHashHex);
+            final blobPath = _blobFilePath(blobHashHex);
+            final isDownloaded =
+                (downloadPath != null && File(downloadPath).existsSync()) ||
+                (entry.isOutgoing &&
+                    blobPath != null &&
+                    File(blobPath).existsSync());
+            final resolvedLocalPath =
+                (downloadPath != null && File(downloadPath).existsSync())
+                ? downloadPath
+                : (entry.isOutgoing &&
+                          blobPath != null &&
+                          File(blobPath).existsSync()
+                      ? blobPath
+                      : null);
+            orderedIds.add(entry.msgIdHex);
+            byId[entry.msgIdHex] = _MutableMessageState(
+              msgIdHex: entry.msgIdHex,
+              groupIdHex: groupIdHex,
+              authorPersonaHex: entry.authorHex,
+              text: content.caption ?? '',
+              timestampMs: entry.timestampMs,
+              isOutgoing: entry.isOutgoing,
+              deliveryState: entry.deliveryState,
+              errorDetail: entry.errorDetail,
+              attachment: AttachmentInfo(
+                blobHashHex: blobHashHex,
+                mimeType: ptrMeta.mimeType,
+                sizeBytes: ptrMeta.totalPlaintextBytes,
+                pointerCbor: content.pointerCbor,
+                caption: content.caption,
+                isDownloaded: isDownloaded,
+                localPath: resolvedLocalPath,
+              ),
+            );
+          case EditContent():
+          case DeleteContent():
+          case ReactionContent():
+            break;
+        }
+      }
+
+      // Pass 2: apply edits, deletes, and reactions so out-of-order arrivals
+      // are never dropped and edits/deletes enforce author equality.
+      for (final entry in rawEntries) {
+        final content = entry.content;
+        switch (content) {
+          case EditContent():
+            final target = byId[encodeHex(content.targetMsgId)];
+            if (target != null &&
+                !target.isDeleted &&
+                entry.authorHex == target.authorPersonaHex) {
+              target.text = content.newBody;
+              target.isEdited = true;
+            }
+          case DeleteContent():
+            final target = byId[encodeHex(content.targetMsgId)];
+            if (target != null && entry.authorHex == target.authorPersonaHex) {
+              target.text = 'Message deleted';
+              target.isDeleted = true;
+              target.attachment = null;
+            }
+          case ReactionContent():
+            final target = byId[encodeHex(content.targetMsgId)];
+            if (target != null) {
+              final list = target.reactions.putIfAbsent(
+                content.emoji,
+                () => <String>[],
+              );
+              if (content.add) {
+                if (!list.contains(entry.authorHex)) {
+                  list.add(entry.authorHex);
+                }
+              } else {
+                list.remove(entry.authorHex);
+                if (list.isEmpty) {
+                  target.reactions.remove(content.emoji);
+                }
+              }
+            }
+          case null:
+          case TextContent():
+          case ReplyContent():
+          case BlobContent():
+            break;
+        }
+      }
+
+      return [for (final id in orderedIds) byId[id]!.toItem()];
     });
   }
 
@@ -1713,6 +1934,705 @@ class VaultEngineCore {
         deliveryState: rec.state,
         errorDetail: rec.errorDetail,
       );
+    });
+  }
+
+  Future<ChatMessageItem> _sendContentInternal({
+    required String groupIdHex,
+    required ChatContent content,
+  }) {
+    return _serialized(() async {
+      final groupId = decodeHex(groupIdHex);
+      final meta = _groupMeta[groupIdHex];
+      final result = _guardGroup(groupIdHex, (group) {
+        final List<Uint8List> parents;
+        if (meta?.lastMsgIdHex != null) {
+          parents = [decodeHex(meta!.lastMsgIdHex!)];
+        } else {
+          final archive = group.chatArchive();
+          parents = archive.isEmpty
+              ? const <Uint8List>[]
+              : [archive.last.msgId];
+        }
+        return group.sendContent(content: content, parents: parents);
+      });
+      final msgIdHex = encodeHex(result.envelope.msgId);
+      final authorHex = encodeHex(result.envelope.authorPersona);
+      final deliveryIdHex = encodeHex(
+        ChatGroupHandle.computeP2pDeliveryId(
+          groupId: groupId,
+          frameBytes: result.wireFrame,
+        ),
+      );
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final hasPeers = meta != null && meta.peerDevicePksHex.isNotEmpty;
+      final rec = _DeliveryRecord(
+        state: DeliveryState.queuedLocally,
+        timestampMs: nowMs,
+        groupIdHex: groupIdHex,
+        authorPersonaHex: authorHex,
+        deliveryIdHex: deliveryIdHex,
+        isContentJson: true,
+      );
+      _deliveryByMsgId[msgIdHex] = rec;
+
+      _guardDevice((device) {
+        rec.textChunks = _saveTextChunks(
+          device,
+          msgIdHex,
+          jsonEncode(content.toJson()),
+        );
+        if (hasPeers) {
+          rec.wireFrameChunks = _saveWireFrameChunks(
+            device,
+            msgIdHex,
+            result.wireFrame,
+          );
+          _addPendingMsgId(meta, msgIdHex);
+        }
+        if (meta != null) {
+          meta.lastActivityMs = nowMs;
+          meta.lastMsgIdHex = msgIdHex;
+          _appendOutgoingMsgId(device, meta, msgIdHex);
+          _saveGroupMeta(device, meta);
+        }
+        _saveDeliveryRecord(device, msgIdHex, rec);
+      });
+
+      _emit(MessagesUpdatedEvent(groupIdHex));
+      _emit(const GroupsUpdatedEvent());
+
+      await _dispatchWireFrame(
+        groupIdHex: groupIdHex,
+        msgIdHex: msgIdHex,
+        wireFrame: result.wireFrame,
+      );
+
+      return ChatMessageItem(
+        msgIdHex: msgIdHex,
+        groupIdHex: groupIdHex,
+        authorPersonaHex: authorHex,
+        text: switch (content) {
+          ReplyContent() => content.body,
+          BlobContent() => content.caption ?? '',
+          EditContent() => content.newBody,
+          DeleteContent() => 'Message deleted',
+          TextContent() => content.body,
+          ReactionContent() => '',
+        },
+        timestampMs: nowMs,
+        isOutgoing: true,
+        deliveryState: rec.state,
+        errorDetail: rec.errorDetail,
+        replyToMsgIdHex: content is ReplyContent
+            ? encodeHex(content.targetMsgId)
+            : null,
+      );
+    });
+  }
+
+  Future<ChatMessageItem> sendReply({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String text,
+  }) => _sendContentInternal(
+    groupIdHex: groupIdHex,
+    content: ReplyContent(targetMsgId: decodeHex(targetMsgIdHex), body: text),
+  );
+
+  Future<void> sendReaction({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String emoji,
+    bool add = true,
+  }) async {
+    await _sendContentInternal(
+      groupIdHex: groupIdHex,
+      content: ReactionContent(
+        targetMsgId: decodeHex(targetMsgIdHex),
+        emoji: emoji,
+        add: add,
+      ),
+    );
+  }
+
+  Future<void> editMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String newText,
+  }) async {
+    await _sendContentInternal(
+      groupIdHex: groupIdHex,
+      content: EditContent(
+        targetMsgId: decodeHex(targetMsgIdHex),
+        newBody: newText,
+      ),
+    );
+  }
+
+  Future<void> deleteMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+  }) async {
+    await _sendContentInternal(
+      groupIdHex: groupIdHex,
+      content: DeleteContent(targetMsgId: decodeHex(targetMsgIdHex)),
+    );
+  }
+
+  String? _blobFilePath(String blobHashHex) {
+    final dir = _vaultDirPath;
+    if (dir == null) return null;
+    return p.join(dir, 'blobs', '$blobHashHex.blob');
+  }
+
+  String? _downloadFilePath(String blobHashHex) {
+    final dir = _vaultDirPath;
+    if (dir == null) return null;
+    return p.join(dir, 'downloads', blobHashHex);
+  }
+
+  void _saveBlobMeta(
+    ChatDevice device,
+    String blobHashHex,
+    String groupIdHex,
+    int totalPlaintextBytes,
+  ) {
+    _blobMetaByHash[blobHashHex] = (
+      groupIdHex: groupIdHex,
+      totalPlaintextBytes: totalPlaintextBytes,
+    );
+    device.saveDraft(
+      groupId: _prefixedKey('mc0:blb:', decodeHex(blobHashHex)),
+      text: jsonEncode({
+        'group_id_hex': groupIdHex,
+        'total_plaintext_bytes': totalPlaintextBytes,
+      }),
+    );
+  }
+
+  ({String groupIdHex, int totalPlaintextBytes})? _resolveBlobMeta(
+    ChatDevice device,
+    String blobHashHex,
+  ) {
+    final cached = _blobMetaByHash[blobHashHex];
+    if (cached != null) return cached;
+    final raw = device.loadDraft(
+      groupId: _prefixedKey('mc0:blb:', decodeHex(blobHashHex)),
+    );
+    if (raw == null) return null;
+    final json = jsonDecode(raw);
+    if (json is! Map<String, Object?>) return null;
+    final gid = json['group_id_hex'];
+    final size = json['total_plaintext_bytes'];
+    if (gid is! String || size is! num) return null;
+    final meta = (groupIdHex: gid, totalPlaintextBytes: size.toInt());
+    _blobMetaByHash[blobHashHex] = meta;
+    return meta;
+  }
+
+  Future<void> _pruneBlobStoreIfNeeded() async {
+    final dirPath = _vaultDirPath;
+    if (dirPath == null) return;
+    final dir = Directory(p.join(dirPath, 'blobs'));
+    if (!await dir.exists()) return;
+    final files = <({File file, int size, DateTime modified})>[];
+    var total = 0;
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final stat = await entity.stat();
+      total += stat.size;
+      files.add((file: entity, size: stat.size, modified: stat.modified));
+    }
+    if (total <= _maxBlobStoreBytes) return;
+    files.sort((a, b) => a.modified.compareTo(b.modified));
+    for (final entry in files) {
+      if (total <= _maxBlobStoreBytes) break;
+      await entry.file.delete();
+      total -= entry.size;
+    }
+  }
+
+  Future<ChatMessageItem> sendAttachment({
+    required String groupIdHex,
+    required Uint8List plaintext,
+    required String mimeType,
+    String? caption,
+  }) async {
+    final encoded = BlobEncoder.encodeBytes(
+      plaintext: plaintext,
+      mimeType: mimeType,
+    );
+    final ptrMeta = BlobEncoder.inspectPointer(encoded.pointerCbor);
+    final blobHashHex = encodeHex(ptrMeta.blobHash);
+    final blobPath = _blobFilePath(blobHashHex);
+    if (blobPath != null) {
+      final file = File(blobPath);
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(encoded.ciphertext, flush: true);
+      await _pruneBlobStoreIfNeeded();
+    }
+    _guardDevice((device) {
+      _saveBlobMeta(
+        device,
+        blobHashHex,
+        groupIdHex,
+        ptrMeta.totalPlaintextBytes,
+      );
+    });
+    return _sendContentInternal(
+      groupIdHex: groupIdHex,
+      content: BlobContent(pointerCbor: encoded.pointerCbor, caption: caption),
+    );
+  }
+
+  Future<Uint8List> downloadAttachment({
+    required String groupIdHex,
+    required Uint8List pointerCbor,
+  }) async {
+    final ptrMeta = BlobEncoder.inspectPointer(pointerCbor);
+    if (ptrMeta.totalPlaintextBytes > BlobEncoder.maxBlobBytes) {
+      throw const TooLargeException('Attachment exceeds maxBlobBytes (64 MiB)');
+    }
+    final blobHashHex = encodeHex(ptrMeta.blobHash);
+
+    final (transport, peerIds, chunkDir, device) = await _serialized(() async {
+      final t = _transport;
+      if (t == null) {
+        throw const ProtocolP2pException('P2P transport is not started');
+      }
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null || meta.peerDevicePksHex.isEmpty) {
+        throw const ProtocolP2pException('No peers available for blob fetch');
+      }
+      final dev = _device;
+      if (dev == null) {
+        throw const DisposedException('Vault is not open');
+      }
+      final dir = _vaultDirPath == null
+          ? null
+          : p.join(_vaultDirPath!, 'blob_chunks');
+      if (dir != null) {
+        await Directory(dir).create(recursive: true);
+      }
+      return (t, meta.peerDevicePksHex.toList(), dir, dev);
+    });
+
+    final orderedPeers = <String>[
+      ...peerIds.where((id) => _connectedPeers.contains(id)),
+      ...peerIds.where((id) => !_connectedPeers.contains(id)),
+    ];
+
+    final puller = BlobPuller.start(
+      pointerCbor: pointerCbor,
+      device: chunkDir == null ? null : device,
+      chunkDir: chunkDir,
+    );
+    try {
+      while (!puller.isComplete) {
+        final requests = puller.nextRequests(
+          maxBatch: 4,
+          maxChunksPerRange: _maxBlobRangeChunksPerRequest,
+        );
+        if (requests.isEmpty) break;
+        for (final req in requests) {
+          Uint8List? fetchedRange;
+          Object? lastError;
+          for (final peerHex in orderedPeers) {
+            final reqId = _nextBlobReqId++;
+            final completer = Completer<Uint8List>();
+            _pendingBlobRequests[reqId] = completer;
+            try {
+              await transport.sendFrame(
+                peerId: decodeHex(peerHex),
+                frame: BlobRangeRequestWire(
+                  requestId: reqId,
+                  groupId: decodeHex(groupIdHex),
+                  blobHashHex: blobHashHex,
+                  startChunk: req.startChunk,
+                  chunkCount: req.chunkCount,
+                ).encode(),
+              );
+              fetchedRange = await completer.future.timeout(
+                const Duration(seconds: 15),
+              );
+              break;
+            } catch (e) {
+              lastError = e;
+            } finally {
+              _pendingBlobRequests.remove(reqId);
+            }
+          }
+          if (fetchedRange == null) {
+            throw lastError ??
+                const ProtocolP2pException('Failed to fetch blob range');
+          }
+          puller.ingestRange(
+            startChunk: req.startChunk,
+            chunkCount: req.chunkCount,
+            baoBytes: fetchedRange,
+          );
+        }
+      }
+      final plaintext = puller.finish();
+      final downloadPath = _downloadFilePath(blobHashHex);
+      if (downloadPath != null) {
+        final file = File(downloadPath);
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(plaintext, flush: true);
+        if (!Platform.isWindows) {
+          try {
+            Process.runSync('chmod', ['600', file.path]);
+          } catch (_) {}
+        }
+      }
+      _emit(MessagesUpdatedEvent(groupIdHex));
+      return plaintext;
+    } finally {
+      puller.dispose();
+    }
+  }
+
+  Future<void> _handleBlobRangeRequest(
+    Uint8List fromPeerId,
+    BlobRangeRequestWire req,
+  ) async {
+    final transport = _transport;
+    if (transport == null) return;
+    final fromHex = encodeHex(fromPeerId);
+    final gidHex = encodeHex(req.groupId);
+
+    Future<void> sendError(String err) async {
+      try {
+        await transport.sendFrame(
+          peerId: fromPeerId,
+          frame: BlobRangeResponseWire(
+            requestId: req.requestId,
+            error: err,
+          ).encode(),
+        );
+      } catch (_) {}
+    }
+
+    final auth = await _serialized(() async {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final history = _blobRequestTimestampsByPeer.putIfAbsent(
+        fromHex,
+        () => <int>[],
+      );
+      history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
+      if (history.length >= _maxBlobRequestsPerWindow) {
+        return (
+          allowed: false,
+          error: 'Blob range rate limit exceeded',
+          totalPlaintextBytes: 0,
+          blobPath: null as String?,
+        );
+      }
+      history.add(nowMs);
+
+      final meta = _groupMeta[gidHex];
+      final device = _device;
+      final blobMeta = device == null
+          ? null
+          : _resolveBlobMeta(device, req.blobHashHex);
+      if (meta == null ||
+          !meta.peerDevicePksHex.contains(fromHex) ||
+          blobMeta == null ||
+          blobMeta.groupIdHex != gidHex) {
+        return (
+          allowed: false,
+          error: 'Unauthorized blob range request',
+          totalPlaintextBytes: 0,
+          blobPath: null as String?,
+        );
+      }
+      return (
+        allowed: true,
+        error: null as String?,
+        totalPlaintextBytes: blobMeta.totalPlaintextBytes,
+        blobPath: _blobFilePath(req.blobHashHex),
+      );
+    });
+
+    if (!auth.allowed) {
+      await sendError(auth.error ?? 'Unauthorized blob range request');
+      return;
+    }
+    if (auth.blobPath == null) {
+      await sendError('Blob store unavailable');
+      return;
+    }
+    final file = File(auth.blobPath!);
+    if (!await file.exists()) {
+      await sendError('Blob not found');
+      return;
+    }
+    try {
+      final ciphertext = await file.readAsBytes();
+      final rangeBytes = BlobEncoder.serveRange(
+        ciphertext: ciphertext,
+        blobHash: decodeHex(req.blobHashHex),
+        totalPlaintextBytes: auth.totalPlaintextBytes,
+        startChunk: req.startChunk,
+        chunkCount: req.chunkCount,
+      );
+      await transport.sendFrame(
+        peerId: fromPeerId,
+        frame: BlobRangeResponseWire(
+          requestId: req.requestId,
+          rangeBytes: rangeBytes,
+        ).encode(),
+      );
+    } catch (e) {
+      await sendError(e.toString());
+    }
+  }
+
+  NotificationPrefs loadNotificationPrefs() {
+    return _guardDevice((d) => d.loadNotificationPrefs());
+  }
+
+  Future<void> saveNotificationPrefs(NotificationPrefs prefs) {
+    return _serialized(() async {
+      _guardDevice((d) => d.saveNotificationPrefs(prefs));
+    });
+  }
+
+  Future<void> sendTyping({required String groupIdHex, required bool active}) =>
+      _sendPresence(
+        groupIdHex: groupIdHex,
+        presence: TypingPresence(active: active),
+      );
+
+  Future<void> sendReadReceipt({
+    required String groupIdHex,
+    required String upToMsgIdHex,
+  }) => _sendPresence(
+    groupIdHex: groupIdHex,
+    presence: ReadReceiptPresence(upToMsgId: decodeHex(upToMsgIdHex)),
+  );
+
+  Future<void> _sendPresence({
+    required String groupIdHex,
+    required PresenceControl presence,
+  }) async {
+    final transport = _transport;
+    final meta = _groupMeta[groupIdHex];
+    if (transport == null || meta == null || meta.peerDevicePksHex.isEmpty) {
+      return;
+    }
+    final allowed = _guardDevice(
+      (d) => presence.shouldSend(d.loadNotificationPrefs()),
+    );
+    if (!allowed) return;
+    final cbor = PresenceCodec.encode(presence);
+    final frame = PresenceWire(
+      groupId: decodeHex(groupIdHex),
+      presenceCbor: cbor,
+    ).encode();
+    for (final peerHex in meta.peerDevicePksHex) {
+      try {
+        await transport.sendFrame(peerId: decodeHex(peerHex), frame: frame);
+      } catch (_) {}
+    }
+  }
+
+  void _handlePresence(Uint8List fromPeerId, PresenceWire msg) {
+    final groupIdHex = encodeHex(msg.groupId);
+    final meta = _groupMeta[groupIdHex];
+    final fromHex = encodeHex(fromPeerId);
+    if (meta == null || !meta.peerDevicePksHex.contains(fromHex)) return;
+    final presence = PresenceCodec.decode(msg.presenceCbor);
+    switch (presence) {
+      case TypingPresence():
+        _emit(
+          TypingUpdatedEvent(
+            groupIdHex: groupIdHex,
+            peerIdHex: fromHex,
+            isTyping: presence.active,
+          ),
+        );
+      case ReadReceiptPresence():
+        _emit(
+          ReadReceiptUpdatedEvent(
+            groupIdHex: groupIdHex,
+            peerIdHex: fromHex,
+            upToMsgIdHex: encodeHex(presence.upToMsgId),
+          ),
+        );
+    }
+  }
+
+  EncounterBindingPayload createEncounterBinding({
+    required Uint8List encounterSeed,
+    required Uint8List personaSeed,
+    Uint8List? encounterPk,
+    int ttlSeconds = 300,
+  }) {
+    final encCopy = Uint8List.fromList(encounterSeed);
+    final perCopy = Uint8List.fromList(personaSeed);
+    try {
+      final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final knockToken = generateRandomBytes(16);
+      final expiresAt = nowSecs + ttlSeconds;
+      final cardCbor = _guardDevice((device) {
+        final card = TransportProtocol.signContactCard(
+          personaSeed: perCopy,
+          devicePk: device.deviceMlsPk,
+          displayHint: _displayName,
+          relayHints: const ['https://local.mesh'],
+          knockToken: knockToken,
+          expiresAt: expiresAt,
+        );
+        _pruneIssuedKnockTokens(nowSecs);
+        _issuedKnockTokens[encodeHex(knockToken)] = expiresAt;
+        _saveAppIndex(device);
+        return card;
+      });
+      final bindingCbor = ChatPersonaBinding.sign(
+        encounterSeed: encCopy,
+        personaSeed: perCopy,
+        contactCardCbor: cardCbor,
+        expiresAt: expiresAt,
+      );
+      return EncounterBindingPayload(
+        bindingCbor: bindingCbor,
+        contactCardCbor: cardCbor,
+        encounterPk: encounterPk == null
+            ? Uint8List(32)
+            : Uint8List.fromList(encounterPk),
+      );
+    } finally {
+      zeroizeBytes(encCopy);
+      zeroizeBytes(perCopy);
+    }
+  }
+
+  Future<ContactView> verifyAndImportEncounterBinding({
+    required Uint8List bindingCbor,
+    required Uint8List expectedEncounterPk,
+    required Uint8List contactCardCbor,
+  }) {
+    return _serialized(() async {
+      final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final verified = ChatPersonaBinding.verifyWithContactCard(
+        bindingCbor: bindingCbor,
+        expectedEncounterPk: expectedEncounterPk,
+        contactCardCbor: contactCardCbor,
+        now: nowSecs,
+      );
+      final card = TransportProtocol.contactCardFromBytes(
+        contactCardCbor,
+        now: nowSecs,
+      );
+      if (!constantTimeEquals(card.personaPk, verified.chatPersonaPk)) {
+        throw const AuthProofRejectedException(
+          'ContactCard persona does not match Encounter binding',
+        );
+      }
+
+      final personaHex = encodeHex(card.personaPk);
+      final cardB64 = base64Encode(card.cborBytes);
+      _guardDevice((device) {
+        device.upsertContact(
+          ContactProfile(
+            personaPk: card.personaPk,
+            displayName: card.displayHint.isEmpty
+                ? 'Peer ${shortHex(card.personaPk)}'
+                : card.displayHint,
+            trustLevel: TrustLevel.verifiedInPersonQr,
+            relayHints: card.relayHints,
+            knockToken: card.knockToken,
+          ),
+        );
+        _contactCardB64ByPersona[personaHex] = cardB64;
+        _saveContactCard(device, personaHex, cardB64);
+        _saveAppIndex(device);
+      });
+      _emit(const ContactsUpdatedEvent());
+      return loadContacts().firstWhere((c) => c.personaPkHex == personaHex);
+    });
+  }
+
+  Future<void> removePersonaFromGroup({
+    required String groupIdHex,
+    required Uint8List targetPersonaPk,
+  }) {
+    return _serialized(() async {
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null) {
+        throw InvalidArgumentsException('Unknown group: $groupIdHex');
+      }
+      final targetHex = encodeHex(targetPersonaPk);
+      final updatedRosterHex = meta.memberPersonaPksHex
+          .where((p) => p != targetHex)
+          .toList();
+      final updatedRoster = updatedRosterHex.map(decodeHex).toList();
+      final gid = decodeHex(groupIdHex);
+      final (commitFrame, newEpoch) = _guardGroup(groupIdHex, (group) {
+        final frame = group.removePersona(
+          targetPersonaPk: targetPersonaPk,
+          rosterPersonaPks: updatedRoster,
+        );
+        return (frame, group.epoch);
+      });
+
+      meta.memberPersonaPksHex
+        ..clear()
+        ..addAll(updatedRosterHex);
+      final transport = _transport;
+      if (transport != null) {
+        transport.cacheCommit(
+          groupId: gid,
+          epoch: newEpoch,
+          commitBytes: commitFrame,
+        );
+        final wire = GroupFrameWire(
+          groupId: gid,
+          wireFrame: commitFrame,
+        ).encode();
+        for (final peerHex in meta.peerDevicePksHex) {
+          try {
+            await transport.sendFrame(peerId: decodeHex(peerHex), frame: wire);
+          } catch (_) {}
+        }
+      }
+      final removedPeerHex = meta.peerIdByPersonaHex.remove(targetHex);
+      if (removedPeerHex != null) {
+        meta.peerDevicePksHex.remove(removedPeerHex);
+        _carrierCache?.purgePeerInGroup(
+          groupId: gid,
+          peer: decodeHex(removedPeerHex),
+        );
+      }
+      _guardDevice((d) => _saveGroupMeta(d, meta));
+      _syncGroupCommitPeers(groupIdHex);
+      _emit(const GroupsUpdatedEvent());
+    });
+  }
+
+  Future<void> leaveGroup({required String groupIdHex}) {
+    return _serialized(() async {
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null) {
+        throw InvalidArgumentsException('Unknown group: $groupIdHex');
+      }
+      final gid = decodeHex(groupIdHex);
+      final leaveFrame = _guardGroup(groupIdHex, (g) => g.leaveGroup());
+      final transport = _transport;
+      if (transport != null) {
+        final wire = GroupFrameWire(
+          groupId: gid,
+          wireFrame: leaveFrame,
+        ).encode();
+        for (final peerHex in meta.peerDevicePksHex) {
+          try {
+            await transport.sendFrame(peerId: decodeHex(peerHex), frame: wire);
+          } catch (_) {}
+        }
+      }
+      _emit(const GroupsUpdatedEvent());
     });
   }
 
@@ -1869,6 +2789,12 @@ class VaultEngineCore {
       }
     }
     _pendingBootstraps.clear();
+    for (final pending in _pendingBlobRequests.values) {
+      if (!pending.isCompleted) {
+        pending.completeError(const DisposedException('VaultEngine disposed'));
+      }
+    }
+    _pendingBlobRequests.clear();
     await _p2pSub?.cancel();
     _p2pSub = null;
     await _transport?.dispose();
@@ -2306,6 +3232,223 @@ class VaultEngine {
     });
   }
 
+  Future<ChatMessageItem> sendReply({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String text,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.sendReply(
+        groupIdHex: groupIdHex,
+        targetMsgIdHex: targetMsgIdHex,
+        text: text,
+      );
+    }
+    return _call<ChatMessageItem>('sendReply', {
+      'groupIdHex': groupIdHex,
+      'targetMsgIdHex': targetMsgIdHex,
+      'text': text,
+    });
+  }
+
+  Future<void> sendReaction({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String emoji,
+    bool add = true,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.sendReaction(
+        groupIdHex: groupIdHex,
+        targetMsgIdHex: targetMsgIdHex,
+        emoji: emoji,
+        add: add,
+      );
+    }
+    await _call<Object?>('sendReaction', {
+      'groupIdHex': groupIdHex,
+      'targetMsgIdHex': targetMsgIdHex,
+      'emoji': emoji,
+      'add': add,
+    });
+  }
+
+  Future<void> editMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+    required String newText,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.editMessage(
+        groupIdHex: groupIdHex,
+        targetMsgIdHex: targetMsgIdHex,
+        newText: newText,
+      );
+    }
+    await _call<Object?>('editMessage', {
+      'groupIdHex': groupIdHex,
+      'targetMsgIdHex': targetMsgIdHex,
+      'newText': newText,
+    });
+  }
+
+  Future<void> deleteMessage({
+    required String groupIdHex,
+    required String targetMsgIdHex,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.deleteMessage(
+        groupIdHex: groupIdHex,
+        targetMsgIdHex: targetMsgIdHex,
+      );
+    }
+    await _call<Object?>('deleteMessage', {
+      'groupIdHex': groupIdHex,
+      'targetMsgIdHex': targetMsgIdHex,
+    });
+  }
+
+  Future<ChatMessageItem> sendAttachment({
+    required String groupIdHex,
+    required Uint8List plaintext,
+    required String mimeType,
+    String? caption,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.sendAttachment(
+        groupIdHex: groupIdHex,
+        plaintext: plaintext,
+        mimeType: mimeType,
+        caption: caption,
+      );
+    }
+    return _call<ChatMessageItem>('sendAttachment', {
+      'groupIdHex': groupIdHex,
+      'plaintext': plaintext,
+      'mimeType': mimeType,
+      'caption': caption,
+    });
+  }
+
+  Future<Uint8List> downloadAttachment({
+    required String groupIdHex,
+    required Uint8List pointerCbor,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.downloadAttachment(
+        groupIdHex: groupIdHex,
+        pointerCbor: pointerCbor,
+      );
+    }
+    return _call<Uint8List>('downloadAttachment', {
+      'groupIdHex': groupIdHex,
+      'pointerCbor': pointerCbor,
+    });
+  }
+
+  Future<NotificationPrefs> loadNotificationPrefs() async {
+    if (!_isIsolate) return _core!.loadNotificationPrefs();
+    return _call<NotificationPrefs>('loadNotificationPrefs', const {});
+  }
+
+  Future<void> saveNotificationPrefs(NotificationPrefs prefs) async {
+    if (!_isIsolate) return _core!.saveNotificationPrefs(prefs);
+    await _call<Object?>('saveNotificationPrefs', {'prefs': prefs.toJson()});
+  }
+
+  Future<void> sendTyping({
+    required String groupIdHex,
+    required bool active,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.sendTyping(groupIdHex: groupIdHex, active: active);
+    }
+    await _call<Object?>('sendTyping', {
+      'groupIdHex': groupIdHex,
+      'active': active,
+    });
+  }
+
+  Future<void> sendReadReceipt({
+    required String groupIdHex,
+    required String upToMsgIdHex,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.sendReadReceipt(
+        groupIdHex: groupIdHex,
+        upToMsgIdHex: upToMsgIdHex,
+      );
+    }
+    await _call<Object?>('sendReadReceipt', {
+      'groupIdHex': groupIdHex,
+      'upToMsgIdHex': upToMsgIdHex,
+    });
+  }
+
+  Future<EncounterBindingPayload> createEncounterBinding({
+    required Uint8List encounterSeed,
+    required Uint8List personaSeed,
+    Uint8List? encounterPk,
+    int ttlSeconds = 300,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.createEncounterBinding(
+        encounterSeed: encounterSeed,
+        personaSeed: personaSeed,
+        encounterPk: encounterPk,
+        ttlSeconds: ttlSeconds,
+      );
+    }
+    return _call<EncounterBindingPayload>('createEncounterBinding', {
+      'encounterSeed': encounterSeed,
+      'personaSeed': personaSeed,
+      'encounterPk': encounterPk,
+      'ttlSeconds': ttlSeconds,
+    });
+  }
+
+  Future<ContactView> verifyAndImportEncounterBinding({
+    required Uint8List bindingCbor,
+    required Uint8List expectedEncounterPk,
+    required Uint8List contactCardCbor,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.verifyAndImportEncounterBinding(
+        bindingCbor: bindingCbor,
+        expectedEncounterPk: expectedEncounterPk,
+        contactCardCbor: contactCardCbor,
+      );
+    }
+    return _call<ContactView>('verifyAndImportEncounterBinding', {
+      'bindingCbor': bindingCbor,
+      'expectedEncounterPk': expectedEncounterPk,
+      'contactCardCbor': contactCardCbor,
+    });
+  }
+
+  Future<void> removePersonaFromGroup({
+    required String groupIdHex,
+    required Uint8List targetPersonaPk,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.removePersonaFromGroup(
+        groupIdHex: groupIdHex,
+        targetPersonaPk: targetPersonaPk,
+      );
+    }
+    await _call<Object?>('removePersonaFromGroup', {
+      'groupIdHex': groupIdHex,
+      'targetPersonaPk': targetPersonaPk,
+    });
+  }
+
+  Future<void> leaveGroup({required String groupIdHex}) async {
+    if (!_isIsolate) {
+      return _core!.leaveGroup(groupIdHex: groupIdHex);
+    }
+    await _call<Object?>('leaveGroup', {'groupIdHex': groupIdHex});
+  }
+
   Future<void> dispose() async {
     if (_disposed || _disposing) return;
     _disposing = true;
@@ -2475,10 +3618,149 @@ Future<Object?> _dispatchIsolateMethod(
       groupIdHex: args['groupIdHex']! as String,
       peerId: args['peerId']! as Uint8List,
     ),
+    'sendReply' => await core.sendReply(
+      groupIdHex: args['groupIdHex']! as String,
+      targetMsgIdHex: args['targetMsgIdHex']! as String,
+      text: args['text']! as String,
+    ),
+    'sendReaction' => () async {
+      await core.sendReaction(
+        groupIdHex: args['groupIdHex']! as String,
+        targetMsgIdHex: args['targetMsgIdHex']! as String,
+        emoji: args['emoji']! as String,
+        add: args['add']! as bool,
+      );
+      return null;
+    }(),
+    'editMessage' => () async {
+      await core.editMessage(
+        groupIdHex: args['groupIdHex']! as String,
+        targetMsgIdHex: args['targetMsgIdHex']! as String,
+        newText: args['newText']! as String,
+      );
+      return null;
+    }(),
+    'deleteMessage' => () async {
+      await core.deleteMessage(
+        groupIdHex: args['groupIdHex']! as String,
+        targetMsgIdHex: args['targetMsgIdHex']! as String,
+      );
+      return null;
+    }(),
+    'sendAttachment' => await core.sendAttachment(
+      groupIdHex: args['groupIdHex']! as String,
+      plaintext: args['plaintext']! as Uint8List,
+      mimeType: args['mimeType']! as String,
+      caption: args['caption'] as String?,
+    ),
+    'downloadAttachment' => await core.downloadAttachment(
+      groupIdHex: args['groupIdHex']! as String,
+      pointerCbor: args['pointerCbor']! as Uint8List,
+    ),
+    'loadNotificationPrefs' => core.loadNotificationPrefs(),
+    'saveNotificationPrefs' => () async {
+      await core.saveNotificationPrefs(
+        NotificationPrefs.fromJson(args['prefs']! as Map<String, Object?>),
+      );
+      return null;
+    }(),
+    'sendTyping' => () async {
+      await core.sendTyping(
+        groupIdHex: args['groupIdHex']! as String,
+        active: args['active']! as bool,
+      );
+      return null;
+    }(),
+    'sendReadReceipt' => () async {
+      await core.sendReadReceipt(
+        groupIdHex: args['groupIdHex']! as String,
+        upToMsgIdHex: args['upToMsgIdHex']! as String,
+      );
+      return null;
+    }(),
+    'createEncounterBinding' => () {
+      final encSeed = args['encounterSeed']! as Uint8List;
+      final perSeed = args['personaSeed']! as Uint8List;
+      try {
+        return core.createEncounterBinding(
+          encounterSeed: encSeed,
+          personaSeed: perSeed,
+          encounterPk: args['encounterPk'] as Uint8List?,
+          ttlSeconds: args['ttlSeconds']! as int,
+        );
+      } finally {
+        zeroizeBytes(encSeed);
+        zeroizeBytes(perSeed);
+      }
+    }(),
+    'verifyAndImportEncounterBinding' =>
+      await core.verifyAndImportEncounterBinding(
+        bindingCbor: args['bindingCbor']! as Uint8List,
+        expectedEncounterPk: args['expectedEncounterPk']! as Uint8List,
+        contactCardCbor: args['contactCardCbor']! as Uint8List,
+      ),
+    'removePersonaFromGroup' => () async {
+      await core.removePersonaFromGroup(
+        groupIdHex: args['groupIdHex']! as String,
+        targetPersonaPk: args['targetPersonaPk']! as Uint8List,
+      );
+      return null;
+    }(),
+    'leaveGroup' => () async {
+      await core.leaveGroup(groupIdHex: args['groupIdHex']! as String);
+      return null;
+    }(),
     'dispose' => () async {
       await core.dispose();
       return null;
     }(),
     _ => throw UnsupportedError('Unknown VaultEngine method: $method'),
   };
+}
+
+class _MutableMessageState {
+  _MutableMessageState({
+    required this.msgIdHex,
+    required this.groupIdHex,
+    required this.authorPersonaHex,
+    required this.text,
+    required this.timestampMs,
+    required this.isOutgoing,
+    required this.deliveryState,
+    this.errorDetail,
+    this.replyToMsgIdHex,
+    this.attachment,
+  });
+
+  final String msgIdHex;
+  final String groupIdHex;
+  final String authorPersonaHex;
+  String text;
+  final int timestampMs;
+  final bool isOutgoing;
+  final DeliveryState deliveryState;
+  final String? errorDetail;
+  final String? replyToMsgIdHex;
+  bool isEdited = false;
+  bool isDeleted = false;
+  final Map<String, List<String>> reactions = {};
+  AttachmentInfo? attachment;
+
+  ChatMessageItem toItem() => ChatMessageItem(
+    msgIdHex: msgIdHex,
+    groupIdHex: groupIdHex,
+    authorPersonaHex: authorPersonaHex,
+    text: text,
+    timestampMs: timestampMs,
+    isOutgoing: isOutgoing,
+    deliveryState: deliveryState,
+    errorDetail: errorDetail,
+    replyToMsgIdHex: replyToMsgIdHex,
+    isEdited: isEdited,
+    isDeleted: isDeleted,
+    reactions: reactions.map(
+      (k, v) => MapEntry(k, List<String>.unmodifiable(v)),
+    ),
+    attachment: attachment,
+  );
 }

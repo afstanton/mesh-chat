@@ -96,6 +96,15 @@ String formatLocalTimestamp(DateTime dt, {DateTime? now}) {
   return '$mon ${local.day}, $hh:$mm';
 }
 
+/// Formats a byte count into a human-readable label (B, KiB, MiB).
+String formatByteSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) {
+    return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+  }
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+}
+
 /// Overwrites [bytes] with zeros in place.
 void zeroizeBytes(Uint8List bytes) {
   bytes.fillRange(0, bytes.length, 0);
