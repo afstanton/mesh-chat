@@ -102,6 +102,16 @@ sealed class P2pWireMessage {
       PresenceWire.wireTag => PresenceWire.fromJson(decoded),
       BlobRangeRequestWire.wireTag => BlobRangeRequestWire.fromJson(decoded),
       BlobRangeResponseWire.wireTag => BlobRangeResponseWire.fromJson(decoded),
+      BackfillRequestWire.wireTag => BackfillRequestWire.fromJson(decoded),
+      BackfillOfferWire.wireTag => BackfillOfferWire.fromJson(decoded),
+      BackfillRangeRequestWire.wireTag => BackfillRangeRequestWire.fromJson(
+        decoded,
+      ),
+      BackfillRangeResponseWire.wireTag => BackfillRangeResponseWire.fromJson(
+        decoded,
+      ),
+      BackfillCompleteWire.wireTag => BackfillCompleteWire.fromJson(decoded),
+      DeviceRouteWire.wireTag => DeviceRouteWire.fromJson(decoded),
       _ => throw FormatException('Unknown P2P wire tag: $tag'),
     };
   }
@@ -202,6 +212,31 @@ final class AuthResponseWire extends P2pWireMessage {
   }
 }
 
+/// Transport route entry shared in [WelcomeWire] so newly linked devices can
+/// reach existing group participants directly.
+final class PeerRouteInfo {
+  const PeerRouteInfo({required this.peerId, required this.addr});
+
+  final Uint8List peerId;
+  final String addr;
+
+  Map<String, Object?> toJson() => {
+    'peer_id_hex': encodeHex(peerId),
+    'addr': addr,
+  };
+
+  factory PeerRouteInfo.fromJson(Map<String, Object?> json) {
+    final peerId = decodeHex(
+      _reqString(json, 'peer_id_hex', allowEmpty: false),
+    );
+    if (peerId.length != 32) {
+      throw const FormatException('PeerRouteInfo peer_id_hex must be 32 bytes');
+    }
+    final addr = _reqString(json, 'addr', maxLen: maxWireOriginLength);
+    return PeerRouteInfo(peerId: peerId, addr: addr);
+  }
+}
+
 /// Inviter's MLS `Welcome` + initial group metadata.
 final class WelcomeWire extends P2pWireMessage {
   const WelcomeWire({
@@ -210,6 +245,7 @@ final class WelcomeWire extends P2pWireMessage {
     required this.isOneToOne,
     required this.rosterPersonaPks,
     required this.welcomeFrame,
+    this.peerRoutes = const [],
   });
 
   static const int wireTag = 0x03;
@@ -219,6 +255,7 @@ final class WelcomeWire extends P2pWireMessage {
   final bool isOneToOne;
   final List<Uint8List> rosterPersonaPks;
   final Uint8List welcomeFrame;
+  final List<PeerRouteInfo> peerRoutes;
 
   @override
   int get tag => wireTag;
@@ -230,6 +267,8 @@ final class WelcomeWire extends P2pWireMessage {
     'is_one_to_one': isOneToOne,
     'roster_persona_pks_hex': rosterPersonaPks.map(encodeHex).toList(),
     'welcome_frame_b64': base64Encode(welcomeFrame),
+    if (peerRoutes.isNotEmpty)
+      'peer_routes': peerRoutes.map((r) => r.toJson()).toList(),
   };
 
   factory WelcomeWire.fromJson(Map<String, Object?> json) {
@@ -258,12 +297,27 @@ final class WelcomeWire extends P2pWireMessage {
       }
       roster.add(pk);
     }
+    final routesRaw = json['peer_routes'];
+    final peerRoutes = <PeerRouteInfo>[];
+    if (routesRaw != null) {
+      if (routesRaw is! List<Object?> ||
+          routesRaw.length > maxWireRosterEntries) {
+        throw const FormatException('Invalid WelcomeWire peer_routes');
+      }
+      for (final r in routesRaw) {
+        if (r is! Map<String, Object?>) {
+          throw const FormatException('Invalid PeerRouteInfo entry');
+        }
+        peerRoutes.add(PeerRouteInfo.fromJson(r));
+      }
+    }
     return WelcomeWire(
       groupId: groupId,
       title: title,
       isOneToOne: isOneToOne,
       rosterPersonaPks: roster,
       welcomeFrame: _reqBase64(json, 'welcome_frame_b64'),
+      peerRoutes: peerRoutes,
     );
   }
 }
@@ -475,6 +529,319 @@ final class BlobRangeResponseWire extends P2pWireMessage {
       requestId: reqId,
       rangeBytes: rangeBytes,
       error: error,
+    );
+  }
+}
+
+Uint8List _reqGroupId(Map<String, Object?> json, String context) {
+  final groupId = decodeHex(
+    _reqString(json, 'group_id_hex', allowEmpty: false),
+  );
+  if (groupId.isEmpty || groupId.length > 64) {
+    throw FormatException('Invalid $context group_id_hex');
+  }
+  return groupId;
+}
+
+String _reqBlobHashHex(Map<String, Object?> json, String context) {
+  final blobHashHex = _reqString(json, 'blob_hash_hex', allowEmpty: false);
+  if (blobHashHex.length != 64) {
+    throw FormatException('$context blob_hash_hex must be 64 hex chars');
+  }
+  decodeHex(blobHashHex);
+  return blobHashHex;
+}
+
+int _reqNonNegInt(Map<String, Object?> json, String key, String context) {
+  final val = json[key];
+  if (val is! int || val < 0) {
+    throw FormatException('Invalid $context $key');
+  }
+  return val;
+}
+
+String? _optError(Map<String, Object?> json, String context) {
+  final rawErr = json['error'];
+  if (rawErr == null) return null;
+  if (rawErr is! String || rawErr.length > maxWireReasonLength) {
+    throw FormatException('Invalid $context error');
+  }
+  return rawErr;
+}
+
+/// D2 -> D1 signed `BackfillRequest` for a group's history.
+final class BackfillRequestWire extends P2pWireMessage {
+  const BackfillRequestWire({
+    required this.requestId,
+    required this.groupId,
+    required this.requestBytes,
+  });
+
+  static const int wireTag = 0x09;
+  static const int maxRequestBytes = 2048;
+
+  final int requestId;
+  final Uint8List groupId;
+  final Uint8List requestBytes;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    'group_id_hex': encodeHex(groupId),
+    'request_b64': base64Encode(requestBytes),
+  };
+
+  factory BackfillRequestWire.fromJson(Map<String, Object?> json) {
+    final reqId = _reqNonNegInt(json, 'request_id', 'BackfillRequestWire');
+    final groupId = _reqGroupId(json, 'BackfillRequestWire');
+    final requestBytes = _reqBase64(json, 'request_b64');
+    if (requestBytes.length > maxRequestBytes) {
+      throw const FormatException(
+        'BackfillRequestWire request_b64 exceeds 2048 bytes',
+      );
+    }
+    return BackfillRequestWire(
+      requestId: reqId,
+      groupId: groupId,
+      requestBytes: requestBytes,
+    );
+  }
+}
+
+/// D1 -> D2 HPKE-sealed `HistoryOffer` or error response.
+final class BackfillOfferWire extends P2pWireMessage {
+  const BackfillOfferWire({
+    required this.requestId,
+    this.offerBytes,
+    this.error,
+  });
+
+  static const int wireTag = 0x0A;
+  static const int maxOfferBytes = 4096;
+
+  final int requestId;
+  final Uint8List? offerBytes;
+  final String? error;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    if (offerBytes != null) 'offer_b64': base64Encode(offerBytes!),
+    if (error != null) 'error': error,
+  };
+
+  factory BackfillOfferWire.fromJson(Map<String, Object?> json) {
+    final reqId = _reqNonNegInt(json, 'request_id', 'BackfillOfferWire');
+    Uint8List? offerBytes;
+    final rawOffer = json['offer_b64'];
+    if (rawOffer != null) {
+      if (rawOffer is! String) {
+        throw const FormatException('Invalid BackfillOfferWire offer_b64');
+      }
+      offerBytes = Uint8List.fromList(base64Decode(rawOffer));
+      if (offerBytes.isEmpty || offerBytes.length > maxOfferBytes) {
+        throw const FormatException(
+          'BackfillOfferWire offer_b64 must be 1..=4096 bytes',
+        );
+      }
+    }
+    return BackfillOfferWire(
+      requestId: reqId,
+      offerBytes: offerBytes,
+      error: _optError(json, 'BackfillOfferWire'),
+    );
+  }
+}
+
+/// D2 -> D1 request for a bounded Bao-verified backfill archive chunk range.
+final class BackfillRangeRequestWire extends P2pWireMessage {
+  const BackfillRangeRequestWire({
+    required this.requestId,
+    required this.groupId,
+    required this.blobHashHex,
+    required this.startChunk,
+    required this.chunkCount,
+  });
+
+  static const int wireTag = 0x0B;
+  static const int maxRangeChunks = 64;
+
+  final int requestId;
+  final Uint8List groupId;
+  final String blobHashHex;
+  final int startChunk;
+  final int chunkCount;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    'group_id_hex': encodeHex(groupId),
+    'blob_hash_hex': blobHashHex,
+    'start_chunk': startChunk,
+    'chunk_count': chunkCount,
+  };
+
+  factory BackfillRangeRequestWire.fromJson(Map<String, Object?> json) {
+    final reqId = _reqNonNegInt(json, 'request_id', 'BackfillRangeRequestWire');
+    final start = _reqNonNegInt(
+      json,
+      'start_chunk',
+      'BackfillRangeRequestWire',
+    );
+    final count = _reqNonNegInt(
+      json,
+      'chunk_count',
+      'BackfillRangeRequestWire',
+    );
+    if (count < 1 || count > maxRangeChunks) {
+      throw const FormatException(
+        'Invalid BackfillRangeRequestWire chunk_count',
+      );
+    }
+    return BackfillRangeRequestWire(
+      requestId: reqId,
+      groupId: _reqGroupId(json, 'BackfillRangeRequestWire'),
+      blobHashHex: _reqBlobHashHex(json, 'BackfillRangeRequestWire'),
+      startChunk: start,
+      chunkCount: count,
+    );
+  }
+}
+
+/// D1 -> D2 response to [BackfillRangeRequestWire].
+final class BackfillRangeResponseWire extends P2pWireMessage {
+  const BackfillRangeResponseWire({
+    required this.requestId,
+    this.rangeBytes,
+    this.error,
+  });
+
+  static const int wireTag = 0x0C;
+
+  final int requestId;
+  final Uint8List? rangeBytes;
+  final String? error;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'request_id': requestId,
+    if (rangeBytes != null) 'range_b64': base64Encode(rangeBytes!),
+    if (error != null) 'error': error,
+  };
+
+  factory BackfillRangeResponseWire.fromJson(Map<String, Object?> json) {
+    final reqId = _reqNonNegInt(
+      json,
+      'request_id',
+      'BackfillRangeResponseWire',
+    );
+    Uint8List? rangeBytes;
+    final rawRange = json['range_b64'];
+    if (rawRange != null) {
+      if (rawRange is! String) {
+        throw const FormatException(
+          'Invalid BackfillRangeResponseWire range_b64',
+        );
+      }
+      rangeBytes = Uint8List.fromList(base64Decode(rawRange));
+    }
+    return BackfillRangeResponseWire(
+      requestId: reqId,
+      rangeBytes: rangeBytes,
+      error: _optError(json, 'BackfillRangeResponseWire'),
+    );
+  }
+}
+
+/// D2 -> D1 completion notification so D1 can drop the staged backfill offer.
+final class BackfillCompleteWire extends P2pWireMessage {
+  const BackfillCompleteWire({
+    required this.groupId,
+    required this.blobHashHex,
+  });
+
+  static const int wireTag = 0x0D;
+
+  final Uint8List groupId;
+  final String blobHashHex;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'group_id_hex': encodeHex(groupId),
+    'blob_hash_hex': blobHashHex,
+  };
+
+  factory BackfillCompleteWire.fromJson(Map<String, Object?> json) {
+    return BackfillCompleteWire(
+      groupId: _reqGroupId(json, 'BackfillCompleteWire'),
+      blobHashHex: _reqBlobHashHex(json, 'BackfillCompleteWire'),
+    );
+  }
+}
+
+/// Authenticated device transport route announcement for a group member device.
+final class DeviceRouteWire extends P2pWireMessage {
+  const DeviceRouteWire({
+    required this.groupId,
+    required this.peerId,
+    required this.addr,
+    required this.authProofCbor,
+  });
+
+  static const int wireTag = 0x0E;
+  static const int maxAuthProofBytes = 1024;
+
+  final Uint8List groupId;
+  final Uint8List peerId;
+  final String addr;
+  final Uint8List authProofCbor;
+
+  @override
+  int get tag => wireTag;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'group_id_hex': encodeHex(groupId),
+    'peer_id_hex': encodeHex(peerId),
+    'addr': addr,
+    'auth_proof_b64': base64Encode(authProofCbor),
+  };
+
+  factory DeviceRouteWire.fromJson(Map<String, Object?> json) {
+    final peerId = decodeHex(
+      _reqString(json, 'peer_id_hex', allowEmpty: false),
+    );
+    if (peerId.length != 32) {
+      throw const FormatException(
+        'DeviceRouteWire peer_id_hex must be 32 bytes',
+      );
+    }
+    final authProofCbor = _reqBase64(json, 'auth_proof_b64');
+    if (authProofCbor.length > maxAuthProofBytes) {
+      throw const FormatException(
+        'DeviceRouteWire auth_proof_b64 exceeds 1024 bytes',
+      );
+    }
+    return DeviceRouteWire(
+      groupId: _reqGroupId(json, 'DeviceRouteWire'),
+      peerId: peerId,
+      addr: _reqString(json, 'addr', maxLen: maxWireOriginLength),
+      authProofCbor: authProofCbor,
     );
   }
 }

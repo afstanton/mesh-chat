@@ -41,13 +41,17 @@ class _StoredGroupMeta {
     required this.title,
     required this.isOneToOne,
     required this.memberPersonaPksHex,
-    required this.peerDevicePksHex,
+    required List<String> peerDevicePksHex,
     required this.pendingMsgIdsHex,
     Map<String, String>? peerIdByPersonaHex,
     this.outgoingPageCount = 0,
     this.lastMsgIdHex,
     this.lastActivityMs,
-  }) : peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{};
+    this.backfillOptIn = false,
+    this.backfillHistoryFromEpoch = 0,
+    this.joinEpoch = 0,
+  }) : peerDevicePksHex = List<String>.of(peerDevicePksHex),
+       peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{};
 
   final String groupIdHex;
   String title;
@@ -59,6 +63,9 @@ class _StoredGroupMeta {
   int outgoingPageCount;
   String? lastMsgIdHex;
   int? lastActivityMs;
+  bool backfillOptIn;
+  int backfillHistoryFromEpoch;
+  int joinEpoch;
 
   Map<String, Object?> toJson() => {
     'group_id_hex': groupIdHex,
@@ -72,6 +79,10 @@ class _StoredGroupMeta {
     'outgoing_page_count': outgoingPageCount,
     if (lastMsgIdHex != null) 'last_msg_id_hex': lastMsgIdHex,
     'last_activity_ms': lastActivityMs,
+    if (backfillOptIn) 'backfill_opt_in': true,
+    if (backfillHistoryFromEpoch != 0)
+      'backfill_history_from_epoch': backfillHistoryFromEpoch,
+    if (joinEpoch != 0) 'join_epoch': joinEpoch,
   };
 
   factory _StoredGroupMeta.fromJson(Map<String, Object?> json) {
@@ -102,6 +113,10 @@ class _StoredGroupMeta {
       outgoingPageCount: (json['outgoing_page_count'] as num?)?.toInt() ?? 0,
       lastMsgIdHex: json['last_msg_id_hex'] as String?,
       lastActivityMs: (json['last_activity_ms'] as num?)?.toInt(),
+      backfillOptIn: json['backfill_opt_in'] as bool? ?? false,
+      backfillHistoryFromEpoch:
+          (json['backfill_history_from_epoch'] as num?)?.toInt() ?? 0,
+      joinEpoch: (json['join_epoch'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -205,9 +220,11 @@ class VaultEngineCore {
       StreamController<VaultEvent>.broadcast();
 
   ChatDevice? _device;
+  BackfillExporter? _backfillExporter;
   AppP2pTransport? _transport;
   StreamSubscription<P2pEvent>? _p2pSub;
   String _displayName = 'Me';
+  int _nextDeviceIssuedSeq = 1;
 
   final Map<String, ChatGroupHandle> _groups = {};
   final Map<String, _StoredGroupMeta> _groupMeta = {};
@@ -219,6 +236,13 @@ class VaultEngineCore {
   final Map<String, List<int>> _blobRequestTimestampsByPeer = {};
   final Map<int, Completer<Uint8List>> _pendingBlobRequests = {};
   int _nextBlobReqId = 1;
+  final Map<int, ({String expectedPeerHex, Completer<Uint8List> completer})>
+  _pendingBackfillOffers = {};
+  final Map<int, ({String expectedPeerHex, Completer<Uint8List> completer})>
+  _pendingBackfillRanges = {};
+  int _nextBackfillReqId = 1;
+  final Map<String, String> _peerAddrByPeerId = {};
+  final Map<String, List<DeviceRouteWire>> _pendingDeviceRoutes = {};
   final Map<String, List<String>> _discoveredAddrsByPeer = {};
   final Set<String> _connectedPeers = {};
   final Map<String, _PendingBootstrap> _pendingBootstraps = {};
@@ -269,6 +293,7 @@ class VaultEngineCore {
     final payload = jsonEncode({
       'display_name': _displayName,
       'transport_mode': _transportMode.name,
+      'next_device_issued_seq': _nextDeviceIssuedSeq,
       'group_ids': _groupMeta.keys.toList(),
       'card_personas': _contactCardB64ByPersona.keys.toList(),
       'issued_knock_tokens': _issuedKnockTokens,
@@ -478,6 +503,10 @@ class VaultEngineCore {
     final decoded = jsonDecode(indexStr);
     if (decoded is! Map<String, Object?>) return;
     _displayName = decoded['display_name'] as String? ?? _displayName;
+    final storedSeq = decoded['next_device_issued_seq'];
+    if (storedSeq is num && storedSeq.toInt() >= 1) {
+      _nextDeviceIssuedSeq = storedSeq.toInt();
+    }
     final storedMode = decoded['transport_mode'] as String?;
     if (storedMode != null && _transportFactory == null) {
       final parsed = AppTransportMode.values
@@ -813,6 +842,44 @@ class VaultEngineCore {
         await _handleBlobRangeRequest(event.from, msg);
         return;
       }
+      if (msg is BackfillOfferWire) {
+        final fromHex = encodeHex(event.from);
+        final pending = _pendingBackfillOffers[msg.requestId];
+        if (pending != null &&
+            pending.expectedPeerHex == fromHex &&
+            !pending.completer.isCompleted) {
+          _pendingBackfillOffers.remove(msg.requestId);
+          if (msg.error != null) {
+            pending.completer.completeError(ProtocolP2pException(msg.error!));
+          } else if (msg.offerBytes != null) {
+            pending.completer.complete(msg.offerBytes!);
+          } else {
+            pending.completer.completeError(
+              const ProtocolP2pException('Empty backfill offer response'),
+            );
+          }
+        }
+        return;
+      }
+      if (msg is BackfillRangeResponseWire) {
+        final fromHex = encodeHex(event.from);
+        final pending = _pendingBackfillRanges[msg.requestId];
+        if (pending != null &&
+            pending.expectedPeerHex == fromHex &&
+            !pending.completer.isCompleted) {
+          _pendingBackfillRanges.remove(msg.requestId);
+          if (msg.error != null) {
+            pending.completer.completeError(ProtocolP2pException(msg.error!));
+          } else if (msg.rangeBytes != null) {
+            pending.completer.complete(msg.rangeBytes!);
+          } else {
+            pending.completer.completeError(
+              const ProtocolP2pException('Empty backfill range response'),
+            );
+          }
+        }
+        return;
+      }
       await _serialized(() async {
         switch (msg) {
           case AuthChallengeWire():
@@ -848,6 +915,17 @@ class VaultEngineCore {
                 );
               }
             }
+          case BackfillRequestWire():
+            await _handleBackfillRequest(event.from, msg);
+          case BackfillRangeRequestWire():
+            await _handleBackfillRangeRequest(event.from, msg);
+          case BackfillCompleteWire():
+            _handleBackfillComplete(event.from, msg);
+          case DeviceRouteWire():
+            _handleDeviceRoute(event.from, msg);
+          case BackfillOfferWire():
+          case BackfillRangeResponseWire():
+            break;
         }
       });
     } catch (_) {
@@ -1082,15 +1160,29 @@ class VaultEngineCore {
         peerMap[pHex] = peerHex;
       }
     }
+    final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
+    final peerDevicePks = <String>[peerHex];
+    for (final route in msg.peerRoutes) {
+      final rHex = encodeHex(route.peerId);
+      if (rHex != selfPeerHex &&
+          !peerDevicePks.contains(rHex) &&
+          peerDevicePks.length < maxWireRosterEntries) {
+        peerDevicePks.add(rHex);
+      }
+      if (route.addr.isNotEmpty) {
+        _peerAddrByPeerId[rHex] = route.addr;
+      }
+    }
     final meta = _StoredGroupMeta(
       groupIdHex: groupIdHex,
       title: title,
       isOneToOne: msg.isOneToOne,
       memberPersonaPksHex: msg.rosterPersonaPks.map(encodeHex).toList(),
-      peerDevicePksHex: [peerHex],
+      peerDevicePksHex: peerDevicePks,
       pendingMsgIdsHex: <String>[],
       peerIdByPersonaHex: peerMap,
       lastActivityMs: nowMs,
+      joinEpoch: handle.epoch,
     );
     _groups[groupIdHex] = handle;
     _groupMeta[groupIdHex] = meta;
@@ -1099,6 +1191,10 @@ class VaultEngineCore {
       _saveAppIndex(device);
     });
     _syncGroupCommitPeers(groupIdHex);
+
+    if (msg.peerRoutes.isNotEmpty) {
+      unawaited(_announceOwnRouteToGroup(groupIdHex, msg.peerRoutes));
+    }
 
     _emit(const GroupsUpdatedEvent());
     _emit(BootstrapCompletedEvent(groupIdHex));
@@ -1165,6 +1261,11 @@ class VaultEngineCore {
         meta.lastActivityMs = nowMs;
         if (outcome.events.isNotEmpty) {
           _saveGroupMeta(device, meta);
+        }
+        if (outcome.events.any(
+          (e) => e is CommitMergedEvent || e is MemberJoinedEvent,
+        )) {
+          _drainPendingDeviceRoutes(groupIdHex);
         }
       });
     }
@@ -1522,6 +1623,7 @@ class VaultEngineCore {
 
     final remotePeerId = await transport.connect(addr.trim());
     final remotePeerHex = encodeHex(remotePeerId);
+    _peerAddrByPeerId[remotePeerHex] = addr.trim();
     final nonce = generateRandomBytes(32);
     final origin = canonicalLanOrigin(transport.peerId, remotePeerId);
     final completer = Completer<String>();
@@ -1632,6 +1734,9 @@ class VaultEngineCore {
             lastActivityMs: meta.lastActivityMs,
             draftText: draft,
             isArchived: handle.isArchived,
+            backfillOptIn: meta.backfillOptIn,
+            backfillHistoryFromEpoch: meta.backfillHistoryFromEpoch,
+            joinEpoch: meta.joinEpoch,
           ),
         );
       }
@@ -2779,6 +2884,712 @@ class VaultEngineCore {
         .toList();
   }
 
+  BackfillExporter _ensureBackfillExporter(ChatDevice device) {
+    return _backfillExporter ??= BackfillExporter.fromDevice(device);
+  }
+
+  Future<DelegatedEnrollmentRequest> prepareDelegatedEnrollment({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+  }) {
+    return _serialized(() async {
+      final masterCopy = Uint8List.fromList(masterKey);
+      try {
+        final pending = ChatDevice.prepareDelegatedEnrollment(
+          dbPath: dbPath,
+          anchorPath: anchorPath,
+          masterKey: masterCopy,
+        );
+        return DelegatedEnrollmentRequest(
+          deviceMlsPk: pending.deviceMlsPk,
+          deviceNonce: pending.deviceNonce,
+        );
+      } finally {
+        zeroizeBytes(masterCopy);
+      }
+    });
+  }
+
+  Future<DeviceAuthorizationBundle> authorizeSecondaryDevice({
+    required Uint8List personaSeed,
+    required Uint8List deviceMlsPk,
+    required Uint8List deviceNonce,
+  }) {
+    return _serialized(() async {
+      final seedCopy = Uint8List.fromList(personaSeed);
+      try {
+        final transport = _transport;
+        if (transport == null) {
+          throw const DisposedException('P2P transport is not started');
+        }
+        return _guardDevice<DeviceAuthorizationBundle>((device) {
+          final seq = _nextDeviceIssuedSeq;
+          _nextDeviceIssuedSeq = seq + 1;
+          _saveAppIndex(device);
+          final authCbor = ChatDevice.signDeviceAuthorization(
+            personaSeed: seedCopy,
+            deviceMlsPk: deviceMlsPk,
+            deviceNonce: deviceNonce,
+            issuedSeq: seq,
+          );
+          return DeviceAuthorizationBundle(
+            authorizationCbor: authCbor,
+            issuedSeq: seq,
+            d1PeerId: transport.peerId,
+            d1Addr: transport.localAddr,
+          );
+        });
+      } finally {
+        zeroizeBytes(seedCopy);
+      }
+    });
+  }
+
+  Future<VaultIdentityInfo> openWithAuthorization({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+    required Uint8List p2pSeed,
+    required Uint8List authorizationCbor,
+    required String displayName,
+  }) {
+    return _serialized(() async {
+      final masterCopy = Uint8List.fromList(masterKey);
+      final p2pCopy = Uint8List.fromList(p2pSeed);
+      try {
+        _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
+        _vaultDirPath = p.dirname(dbPath);
+        final device = ChatDevice.openWithAuthorization(
+          dbPath: dbPath,
+          anchorPath: anchorPath,
+          masterKey: masterCopy,
+          authorizationCbor: authorizationCbor,
+        );
+        _device = device;
+        _carrierCache ??= P2pCarrierCache.create();
+        _saveAppIndex(device);
+        await _startTransport(p2pCopy);
+        final info = identityInfo();
+        _emit(VaultReadyEvent(info));
+        return info;
+      } finally {
+        zeroizeBytes(masterCopy);
+        zeroizeBytes(p2pCopy);
+      }
+    });
+  }
+
+  Uint8List createKeyPackage() => _guardDevice((d) => d.createKeyPackage());
+
+  Future<void> expectWelcomeFromPeer({
+    required Uint8List peerId,
+    String? addr,
+  }) async {
+    await _serialized(() async {
+      final peerHex = encodeHex(peerId);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      _solicitedWelcomePeers[peerHex] = nowMs + 5 * 60 * 1000;
+    });
+    if (addr != null && addr.isNotEmpty) {
+      try {
+        await _transport?.connect(addr, expectedPeerId: peerId);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> linkSecondaryDeviceToGroup({
+    required String groupIdHex,
+    required Uint8List d2KeyPackage,
+    required Uint8List d2PeerId,
+    String? d2Addr,
+  }) async {
+    if (d2Addr != null && d2Addr.isNotEmpty) {
+      try {
+        await _transport?.connect(d2Addr, expectedPeerId: d2PeerId);
+      } catch (_) {}
+    }
+
+    final prepared = await _serialized(() async {
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null) {
+        throw InvalidArgumentsException('Unknown group: $groupIdHex');
+      }
+      final groupId = decodeHex(groupIdHex);
+      final roster = meta.memberPersonaPksHex.map(decodeHex).toList();
+      final added = _guardGroup(groupIdHex, (group) {
+        final res = group.addLeaves(
+          keyPackages: [d2KeyPackage],
+          rosterPersonaPks: roster,
+        );
+        _transport?.cacheCommit(
+          groupId: groupId,
+          epoch: group.epoch,
+          commitBytes: res.commitFrame,
+        );
+        return res;
+      });
+      final d2PeerHex = encodeHex(d2PeerId);
+      if (d2Addr != null && d2Addr.isNotEmpty) {
+        _peerAddrByPeerId[d2PeerHex] = d2Addr;
+      }
+      final existingPeers = meta.peerDevicePksHex
+          .where((pHex) => pHex != d2PeerHex)
+          .toList();
+      final peerRoutes = <PeerRouteInfo>[];
+      final transport = _transport;
+      if (transport != null) {
+        peerRoutes.add(
+          PeerRouteInfo(peerId: transport.peerId, addr: transport.localAddr),
+        );
+      }
+      for (final pHex in existingPeers) {
+        final addr =
+            _peerAddrByPeerId[pHex] ??
+            _discoveredAddrsByPeer[pHex]?.firstOrNull ??
+            '';
+        peerRoutes.add(PeerRouteInfo(peerId: decodeHex(pHex), addr: addr));
+      }
+      if (!meta.peerDevicePksHex.contains(d2PeerHex)) {
+        meta.peerDevicePksHex.add(d2PeerHex);
+      }
+      meta.lastActivityMs = DateTime.now().millisecondsSinceEpoch;
+      _guardDevice((device) => _saveGroupMeta(device, meta));
+      _syncGroupCommitPeers(groupIdHex);
+      return (
+        welcomeWire: WelcomeWire(
+          groupId: groupId,
+          title: meta.title,
+          isOneToOne: meta.isOneToOne,
+          rosterPersonaPks: roster,
+          welcomeFrame: added.welcomeFrame,
+          peerRoutes: peerRoutes,
+        ).encode(),
+        commitWire: GroupFrameWire(
+          groupId: groupId,
+          wireFrame: added.commitFrame,
+        ).encode(),
+        existingPeers: existingPeers,
+      );
+    });
+
+    final transport = _transport;
+    if (transport != null) {
+      await transport.sendFrame(peerId: d2PeerId, frame: prepared.welcomeWire);
+      for (final peerHex in prepared.existingPeers) {
+        try {
+          await transport.sendFrame(
+            peerId: decodeHex(peerHex),
+            frame: prepared.commitWire,
+          );
+        } catch (_) {}
+      }
+    }
+    _emit(const GroupsUpdatedEvent());
+  }
+
+  Uint8List _routeProofNonce(Uint8List groupId, Uint8List peerId, String addr) {
+    return ChatGroupHandle.computeP2pDeliveryId(
+      groupId: groupId,
+      frameBytes: Uint8List.fromList(
+        utf8.encode('mc0:route:${encodeHex(peerId)}:$addr'),
+      ),
+    );
+  }
+
+  String _routeProofOrigin(Uint8List groupId, Uint8List peerId) =>
+      'mc0:route:${encodeHex(groupId)}:${encodeHex(peerId)}';
+
+  DeviceRouteWire _buildOwnDeviceRouteWire(
+    ChatDevice device,
+    Uint8List groupId,
+    AppP2pTransport transport,
+  ) {
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final proof = device.signAuthProof(
+      nonce: _routeProofNonce(groupId, transport.peerId, transport.localAddr),
+      relayOrigin: _routeProofOrigin(groupId, transport.peerId),
+      expiresAt: nowSecs + 300,
+    );
+    return DeviceRouteWire(
+      groupId: groupId,
+      peerId: transport.peerId,
+      addr: transport.localAddr,
+      authProofCbor: proof,
+    );
+  }
+
+  Future<void> _announceOwnRouteToGroup(
+    String groupIdHex,
+    List<PeerRouteInfo> routes,
+  ) async {
+    final transport = _transport;
+    if (transport == null) return;
+    for (final route in routes) {
+      final rHex = encodeHex(route.peerId);
+      if (rHex == encodeHex(transport.peerId)) continue;
+      if (route.addr.isNotEmpty && !_connectedPeers.contains(rHex)) {
+        try {
+          await transport.connect(route.addr, expectedPeerId: route.peerId);
+        } catch (_) {}
+      }
+    }
+    final prepared = await _serialized(() async {
+      final t = _transport;
+      final meta = _groupMeta[groupIdHex];
+      if (t == null || meta == null) return null;
+      final routeFrame = _guardDevice(
+        (device) =>
+            _buildOwnDeviceRouteWire(device, decodeHex(groupIdHex), t).encode(),
+      );
+      return (frame: routeFrame, peers: meta.peerDevicePksHex.toList(), t: t);
+    });
+    if (prepared == null) return;
+    for (final peerHex in prepared.peers) {
+      try {
+        await prepared.t.sendFrame(
+          peerId: decodeHex(peerHex),
+          frame: prepared.frame,
+        );
+      } catch (_) {}
+    }
+  }
+
+  void _handleDeviceRoute(Uint8List fromPeerId, DeviceRouteWire msg) {
+    final gidHex = encodeHex(msg.groupId);
+    final meta = _groupMeta[gidHex];
+    final group = _groups[gidHex];
+    if (meta == null || group == null) return;
+
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final AuthProofData proof;
+    try {
+      proof = TransportProtocol.verifyAuthProof(
+        authProofCbor: msg.authProofCbor,
+        expectedOrigin: _routeProofOrigin(msg.groupId, msg.peerId),
+      );
+    } catch (_) {
+      return;
+    }
+    final expectedNonce = _routeProofNonce(msg.groupId, msg.peerId, msg.addr);
+    if (!constantTimeEquals(proof.nonce, expectedNonce) ||
+        proof.expiresAt < nowSecs) {
+      return;
+    }
+
+    final isMemberLeaf = group.activeLeaves().any(
+      (leaf) => constantTimeEquals(leaf.deviceMlsPk, proof.devicePk),
+    );
+    if (!isMemberLeaf) {
+      final buf = _pendingDeviceRoutes.putIfAbsent(
+        gidHex,
+        () => <DeviceRouteWire>[],
+      );
+      if (buf.length < 16) {
+        buf.add(msg);
+      }
+      return;
+    }
+
+    final peerHex = encodeHex(msg.peerId);
+    final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
+    if (peerHex == selfPeerHex) return;
+
+    var changed = false;
+    if (!meta.peerDevicePksHex.contains(peerHex) &&
+        meta.peerDevicePksHex.length < maxWireRosterEntries) {
+      meta.peerDevicePksHex.add(peerHex);
+      changed = true;
+    }
+    if (msg.addr.isNotEmpty) {
+      _peerAddrByPeerId[peerHex] = msg.addr;
+    }
+    if (changed) {
+      _guardDevice((device) => _saveGroupMeta(device, meta));
+      _syncGroupCommitPeers(gidHex);
+      _emit(const GroupsUpdatedEvent());
+    }
+    final transport = _transport;
+    if (transport != null &&
+        msg.addr.isNotEmpty &&
+        !_connectedPeers.contains(peerHex)) {
+      unawaited(
+        transport
+            .connect(msg.addr, expectedPeerId: msg.peerId)
+            .catchError((_) => msg.peerId),
+      );
+    }
+  }
+
+  void _drainPendingDeviceRoutes(String groupIdHex) {
+    final pending = _pendingDeviceRoutes.remove(groupIdHex);
+    if (pending == null || pending.isEmpty) return;
+    for (final msg in pending) {
+      _handleDeviceRoute(msg.peerId, msg);
+    }
+  }
+
+  Future<void> setBackfillGroupOptIn({
+    required String groupIdHex,
+    required bool enabled,
+    int historyFromEpoch = 0,
+  }) {
+    return _serialized(() async {
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null) {
+        throw InvalidArgumentsException('Unknown group: $groupIdHex');
+      }
+      _guardDevice((device) {
+        final exporter = _ensureBackfillExporter(device);
+        exporter.setGroupOptIn(
+          groupId: decodeHex(groupIdHex),
+          enabled: enabled,
+          historyFromEpoch: historyFromEpoch,
+        );
+        meta.backfillOptIn = enabled;
+        meta.backfillHistoryFromEpoch = historyFromEpoch;
+        _saveGroupMeta(device, meta);
+      });
+      _emit(const GroupsUpdatedEvent());
+    });
+  }
+
+  Future<void> _handleBackfillRequest(
+    Uint8List fromPeerId,
+    BackfillRequestWire req,
+  ) async {
+    final transport = _transport;
+    if (transport == null) return;
+    final fromHex = encodeHex(fromPeerId);
+    final gidHex = encodeHex(req.groupId);
+
+    Future<void> sendError(String err) async {
+      final trimmed = err.length > maxWireReasonLength
+          ? err.substring(0, maxWireReasonLength)
+          : err;
+      try {
+        await transport.sendFrame(
+          peerId: fromPeerId,
+          frame: BackfillOfferWire(
+            requestId: req.requestId,
+            error: trimmed,
+          ).encode(),
+        );
+      } catch (_) {}
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final history = _blobRequestTimestampsByPeer.putIfAbsent(
+      fromHex,
+      () => <int>[],
+    );
+    history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
+    if (history.length >= _maxBlobRequestsPerWindow) {
+      await sendError('Backfill rate limit exceeded');
+      return;
+    }
+    history.add(nowMs);
+
+    final meta = _groupMeta[gidHex];
+    if (meta == null || !meta.peerDevicePksHex.contains(fromHex)) {
+      await sendError('Unauthorized backfill request');
+      return;
+    }
+    if (!meta.backfillOptIn) {
+      await sendError('Backfill is not enabled for this group');
+      return;
+    }
+
+    try {
+      final offerBytes = _guardDevice((device) {
+        final group = _groups[gidHex];
+        if (group == null) {
+          throw InvalidArgumentsException('Unknown group: $gidHex');
+        }
+        final exporter = _ensureBackfillExporter(device);
+        final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        exporter.pruneExpired(nowSecs);
+        exporter.pushGroupArchive(group);
+        final roster = meta.memberPersonaPksHex.map(decodeHex).toList();
+        return exporter.serveRequest(
+          group: group,
+          requestBytes: req.requestBytes,
+          rosterPersonaPks: roster,
+          now: nowSecs,
+          offerTtlSecs: 300,
+        );
+      });
+      await transport.sendFrame(
+        peerId: fromPeerId,
+        frame: BackfillOfferWire(
+          requestId: req.requestId,
+          offerBytes: offerBytes,
+        ).encode(),
+      );
+    } catch (e) {
+      await sendError(e.toString());
+    }
+  }
+
+  Future<void> _handleBackfillRangeRequest(
+    Uint8List fromPeerId,
+    BackfillRangeRequestWire req,
+  ) async {
+    final transport = _transport;
+    if (transport == null) return;
+    final fromHex = encodeHex(fromPeerId);
+    final gidHex = encodeHex(req.groupId);
+
+    Future<void> sendError(String err) async {
+      final trimmed = err.length > maxWireReasonLength
+          ? err.substring(0, maxWireReasonLength)
+          : err;
+      try {
+        await transport.sendFrame(
+          peerId: fromPeerId,
+          frame: BackfillRangeResponseWire(
+            requestId: req.requestId,
+            error: trimmed,
+          ).encode(),
+        );
+      } catch (_) {}
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final history = _blobRequestTimestampsByPeer.putIfAbsent(
+      fromHex,
+      () => <int>[],
+    );
+    history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
+    if (history.length >= _maxBlobRequestsPerWindow) {
+      await sendError('Backfill range rate limit exceeded');
+      return;
+    }
+    history.add(nowMs);
+
+    final meta = _groupMeta[gidHex];
+    final exporter = _backfillExporter;
+    if (meta == null ||
+        !meta.peerDevicePksHex.contains(fromHex) ||
+        exporter == null) {
+      await sendError('Unauthorized backfill range request');
+      return;
+    }
+
+    try {
+      final rangeBytes = exporter.serveRange(
+        blobHash: decodeHex(req.blobHashHex),
+        startChunk: req.startChunk,
+        chunkCount: req.chunkCount,
+      );
+      await transport.sendFrame(
+        peerId: fromPeerId,
+        frame: BackfillRangeResponseWire(
+          requestId: req.requestId,
+          rangeBytes: rangeBytes,
+        ).encode(),
+      );
+    } catch (e) {
+      await sendError(e.toString());
+    }
+  }
+
+  void _handleBackfillComplete(Uint8List fromPeerId, BackfillCompleteWire msg) {
+    final fromHex = encodeHex(fromPeerId);
+    final gidHex = encodeHex(msg.groupId);
+    final meta = _groupMeta[gidHex];
+    if (meta == null || !meta.peerDevicePksHex.contains(fromHex)) return;
+    try {
+      _backfillExporter?.completeOffer(decodeHex(msg.blobHashHex));
+    } catch (_) {}
+  }
+
+  Future<BackfillImportResult> requestGroupBackfill({
+    required String groupIdHex,
+    required Uint8List d1PeerId,
+    int personaJoinEpoch = 0,
+    Uint8List? cursor,
+  }) async {
+    final prep = await _serialized(() async {
+      final transport = _transport;
+      if (transport == null) {
+        throw const DisposedException('P2P transport is not started');
+      }
+      final meta = _groupMeta[groupIdHex];
+      if (meta == null) {
+        throw InvalidArgumentsException('Unknown group: $groupIdHex');
+      }
+      final groupId = decodeHex(groupIdHex);
+      final d2JoinEpoch = meta.joinEpoch > 0
+          ? meta.joinEpoch
+          : _guardGroup(groupIdHex, (g) => g.epoch);
+      final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final created = _guardDevice(
+        (device) => PendingBackfillRequest.createForDevice(
+          device: device,
+          groupId: groupId,
+          d2JoinEpoch: d2JoinEpoch,
+          expiresAt: nowSecs + 300,
+          cursor: cursor,
+        ),
+      );
+      final reqId = _nextBackfillReqId++;
+      final offerCompleter = Completer<Uint8List>();
+      _pendingBackfillOffers[reqId] = (
+        expectedPeerHex: encodeHex(d1PeerId),
+        completer: offerCompleter,
+      );
+      return (
+        transport: transport,
+        groupId: groupId,
+        created: created,
+        reqId: reqId,
+        offerCompleter: offerCompleter,
+      );
+    });
+
+    try {
+      await prep.transport.sendFrame(
+        peerId: d1PeerId,
+        frame: BackfillRequestWire(
+          requestId: prep.reqId,
+          groupId: prep.groupId,
+          requestBytes: prep.created.requestBytes,
+        ).encode(),
+      );
+      final offerBytes = await prep.offerCompleter.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () {
+          throw const TimeoutP2pException(
+            'Timed out waiting for backfill offer',
+          );
+        },
+      );
+
+      final pullInit = await _serialized(() async {
+        final pointerCbor = prep.created.pending.unsealOffer(
+          offerBytes: offerBytes,
+          now: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        );
+        try {
+          final ptrMeta = BlobEncoder.inspectPointer(pointerCbor);
+          final blobHashHex = encodeHex(ptrMeta.blobHash);
+          final chunkDir = _vaultDirPath == null
+              ? null
+              : p.join(_vaultDirPath!, 'blob_chunks');
+          if (chunkDir != null) {
+            await Directory(chunkDir).create(recursive: true);
+          }
+          final useDiskChunks = !Platform.isWindows && chunkDir != null;
+          final puller = _guardDevice(
+            (device) => BlobPuller.start(
+              pointerCbor: pointerCbor,
+              device: useDiskChunks ? device : null,
+              chunkDir: useDiskChunks ? chunkDir : null,
+            ),
+          );
+          return (puller: puller, blobHashHex: blobHashHex);
+        } finally {
+          zeroizeBytes(pointerCbor);
+        }
+      });
+
+      try {
+        while (!await _serialized(() async => pullInit.puller.isComplete)) {
+          final requests = await _serialized(
+            () async => pullInit.puller.nextRequests(
+              maxBatch: 4,
+              maxChunksPerRange: _maxBlobRangeChunksPerRequest,
+            ),
+          );
+          if (requests.isEmpty) break;
+          for (final r in requests) {
+            final rangeReqId = _nextBackfillReqId++;
+            final rangeCompleter = Completer<Uint8List>();
+            _pendingBackfillRanges[rangeReqId] = (
+              expectedPeerHex: encodeHex(d1PeerId),
+              completer: rangeCompleter,
+            );
+            try {
+              await prep.transport.sendFrame(
+                peerId: d1PeerId,
+                frame: BackfillRangeRequestWire(
+                  requestId: rangeReqId,
+                  groupId: prep.groupId,
+                  blobHashHex: pullInit.blobHashHex,
+                  startChunk: r.startChunk,
+                  chunkCount: r.chunkCount,
+                ).encode(),
+              );
+              final rangeBytes = await rangeCompleter.future.timeout(
+                const Duration(seconds: 20),
+                onTimeout: () {
+                  throw const TimeoutP2pException(
+                    'Timed out waiting for backfill range',
+                  );
+                },
+              );
+              await _serialized(() async {
+                pullInit.puller.ingestRange(
+                  startChunk: r.startChunk,
+                  chunkCount: r.chunkCount,
+                  baoBytes: rangeBytes,
+                );
+              });
+            } finally {
+              _pendingBackfillRanges.remove(rangeReqId);
+            }
+          }
+        }
+
+        final applied = await _serialized(() async {
+          final bundleBytes = pullInit.puller.finish();
+          try {
+            final res = _guardGroup(
+              groupIdHex,
+              (group) => group.importHistoryBundle(
+                personaJoinEpoch: personaJoinEpoch,
+                bundleBytes: bundleBytes,
+              ),
+            );
+            final meta = _groupMeta[groupIdHex];
+            if (meta != null) {
+              meta.lastActivityMs = DateTime.now().millisecondsSinceEpoch;
+              _guardDevice((device) => _saveGroupMeta(device, meta));
+            }
+            return res;
+          } finally {
+            zeroizeBytes(bundleBytes);
+          }
+        });
+
+        try {
+          await prep.transport.sendFrame(
+            peerId: d1PeerId,
+            frame: BackfillCompleteWire(
+              groupId: prep.groupId,
+              blobHashHex: pullInit.blobHashHex,
+            ).encode(),
+          );
+        } catch (_) {}
+
+        _emit(MessagesUpdatedEvent(groupIdHex));
+        _emit(const GroupsUpdatedEvent());
+
+        return BackfillImportResult(
+          importedCount: applied.importedCount,
+          deduplicatedCount: applied.deduplicatedCount,
+          nextCursor: applied.nextCursor,
+        );
+      } finally {
+        pullInit.puller.dispose();
+      }
+    } finally {
+      _pendingBackfillOffers.remove(prep.reqId);
+      prep.created.pending.dispose();
+    }
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -2796,6 +3607,22 @@ class VaultEngineCore {
       }
     }
     _pendingBlobRequests.clear();
+    for (final pending in _pendingBackfillOffers.values) {
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(
+          const DisposedException('VaultEngine disposed'),
+        );
+      }
+    }
+    _pendingBackfillOffers.clear();
+    for (final pending in _pendingBackfillRanges.values) {
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(
+          const DisposedException('VaultEngine disposed'),
+        );
+      }
+    }
+    _pendingBackfillRanges.clear();
     await _p2pSub?.cancel();
     _p2pSub = null;
     await _transport?.dispose();
@@ -2806,6 +3633,8 @@ class VaultEngineCore {
       zeroizeBytes(_p2pSeed!);
       _p2pSeed = null;
     }
+    _backfillExporter?.dispose();
+    _backfillExporter = null;
     for (final group in _groups.values) {
       group.dispose();
     }
@@ -3450,6 +4279,153 @@ class VaultEngine {
     await _call<Object?>('leaveGroup', {'groupIdHex': groupIdHex});
   }
 
+  Future<DelegatedEnrollmentRequest> prepareDelegatedEnrollment({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.prepareDelegatedEnrollment(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: masterKey,
+      );
+    }
+    return _call<DelegatedEnrollmentRequest>('prepareDelegatedEnrollment', {
+      'dbPath': dbPath,
+      'anchorPath': anchorPath,
+      'masterKey': masterKey,
+    });
+  }
+
+  Future<DeviceAuthorizationBundle> authorizeSecondaryDevice({
+    required Uint8List personaSeed,
+    required Uint8List deviceMlsPk,
+    required Uint8List deviceNonce,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.authorizeSecondaryDevice(
+        personaSeed: personaSeed,
+        deviceMlsPk: deviceMlsPk,
+        deviceNonce: deviceNonce,
+      );
+    }
+    return _call<DeviceAuthorizationBundle>('authorizeSecondaryDevice', {
+      'personaSeed': personaSeed,
+      'deviceMlsPk': deviceMlsPk,
+      'deviceNonce': deviceNonce,
+    });
+  }
+
+  Future<VaultIdentityInfo> openWithAuthorization({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+    required Uint8List p2pSeed,
+    required Uint8List authorizationCbor,
+    required String displayName,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.openWithAuthorization(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: masterKey,
+        p2pSeed: p2pSeed,
+        authorizationCbor: authorizationCbor,
+        displayName: displayName,
+      );
+    }
+    return _call<VaultIdentityInfo>('openWithAuthorization', {
+      'dbPath': dbPath,
+      'anchorPath': anchorPath,
+      'masterKey': masterKey,
+      'p2pSeed': p2pSeed,
+      'authorizationCbor': authorizationCbor,
+      'displayName': displayName,
+    });
+  }
+
+  Future<Uint8List> createKeyPackage() async {
+    if (!_isIsolate) return _core!.createKeyPackage();
+    return _call<Uint8List>('createKeyPackage', const {});
+  }
+
+  Future<void> expectWelcomeFromPeer({
+    required Uint8List peerId,
+    String? addr,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.expectWelcomeFromPeer(peerId: peerId, addr: addr);
+    }
+    await _call<Object?>('expectWelcomeFromPeer', {
+      'peerId': peerId,
+      'addr': addr,
+    });
+  }
+
+  Future<void> linkSecondaryDeviceToGroup({
+    required String groupIdHex,
+    required Uint8List d2KeyPackage,
+    required Uint8List d2PeerId,
+    String? d2Addr,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.linkSecondaryDeviceToGroup(
+        groupIdHex: groupIdHex,
+        d2KeyPackage: d2KeyPackage,
+        d2PeerId: d2PeerId,
+        d2Addr: d2Addr,
+      );
+    }
+    await _call<Object?>('linkSecondaryDeviceToGroup', {
+      'groupIdHex': groupIdHex,
+      'd2KeyPackage': d2KeyPackage,
+      'd2PeerId': d2PeerId,
+      'd2Addr': d2Addr,
+    });
+  }
+
+  Future<void> setBackfillGroupOptIn({
+    required String groupIdHex,
+    required bool enabled,
+    int historyFromEpoch = 0,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.setBackfillGroupOptIn(
+        groupIdHex: groupIdHex,
+        enabled: enabled,
+        historyFromEpoch: historyFromEpoch,
+      );
+    }
+    await _call<Object?>('setBackfillGroupOptIn', {
+      'groupIdHex': groupIdHex,
+      'enabled': enabled,
+      'historyFromEpoch': historyFromEpoch,
+    });
+  }
+
+  Future<BackfillImportResult> requestGroupBackfill({
+    required String groupIdHex,
+    required Uint8List d1PeerId,
+    int personaJoinEpoch = 0,
+    Uint8List? cursor,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.requestGroupBackfill(
+        groupIdHex: groupIdHex,
+        d1PeerId: d1PeerId,
+        personaJoinEpoch: personaJoinEpoch,
+        cursor: cursor,
+      );
+    }
+    return _call<BackfillImportResult>('requestGroupBackfill', {
+      'groupIdHex': groupIdHex,
+      'd1PeerId': d1PeerId,
+      'personaJoinEpoch': personaJoinEpoch,
+      'cursor': cursor,
+    });
+  }
+
   Future<void> dispose() async {
     if (_disposed || _disposing) return;
     _disposing = true;
@@ -3711,6 +4687,78 @@ Future<Object?> _dispatchIsolateMethod(
       await core.leaveGroup(groupIdHex: args['groupIdHex']! as String);
       return null;
     }(),
+    'prepareDelegatedEnrollment' => () async {
+      final masterKey = args['masterKey']! as Uint8List;
+      try {
+        return await core.prepareDelegatedEnrollment(
+          dbPath: args['dbPath']! as String,
+          anchorPath: args['anchorPath'] as String?,
+          masterKey: masterKey,
+        );
+      } finally {
+        zeroizeBytes(masterKey);
+      }
+    }(),
+    'authorizeSecondaryDevice' => () async {
+      final personaSeed = args['personaSeed']! as Uint8List;
+      try {
+        return await core.authorizeSecondaryDevice(
+          personaSeed: personaSeed,
+          deviceMlsPk: args['deviceMlsPk']! as Uint8List,
+          deviceNonce: args['deviceNonce']! as Uint8List,
+        );
+      } finally {
+        zeroizeBytes(personaSeed);
+      }
+    }(),
+    'openWithAuthorization' => () async {
+      final masterKey = args['masterKey']! as Uint8List;
+      final p2pSeed = args['p2pSeed']! as Uint8List;
+      try {
+        return await core.openWithAuthorization(
+          dbPath: args['dbPath']! as String,
+          anchorPath: args['anchorPath'] as String?,
+          masterKey: masterKey,
+          p2pSeed: p2pSeed,
+          authorizationCbor: args['authorizationCbor']! as Uint8List,
+          displayName: args['displayName']! as String,
+        );
+      } finally {
+        zeroizeBytes(masterKey);
+        zeroizeBytes(p2pSeed);
+      }
+    }(),
+    'createKeyPackage' => core.createKeyPackage(),
+    'expectWelcomeFromPeer' => () async {
+      await core.expectWelcomeFromPeer(
+        peerId: args['peerId']! as Uint8List,
+        addr: args['addr'] as String?,
+      );
+      return null;
+    }(),
+    'linkSecondaryDeviceToGroup' => () async {
+      await core.linkSecondaryDeviceToGroup(
+        groupIdHex: args['groupIdHex']! as String,
+        d2KeyPackage: args['d2KeyPackage']! as Uint8List,
+        d2PeerId: args['d2PeerId']! as Uint8List,
+        d2Addr: args['d2Addr'] as String?,
+      );
+      return null;
+    }(),
+    'setBackfillGroupOptIn' => () async {
+      await core.setBackfillGroupOptIn(
+        groupIdHex: args['groupIdHex']! as String,
+        enabled: args['enabled']! as bool,
+        historyFromEpoch: args['historyFromEpoch']! as int,
+      );
+      return null;
+    }(),
+    'requestGroupBackfill' => await core.requestGroupBackfill(
+      groupIdHex: args['groupIdHex']! as String,
+      d1PeerId: args['d1PeerId']! as Uint8List,
+      personaJoinEpoch: args['personaJoinEpoch']! as int,
+      cursor: args['cursor'] as Uint8List?,
+    ),
     'dispose' => () async {
       await core.dispose();
       return null;

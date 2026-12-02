@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
 import '../../services/p2p_transport.dart';
+import '../../services/vault_protocol.dart';
 
 /// Settings and local node diagnostics screen.
 class SettingsScreen extends StatelessWidget {
@@ -99,6 +100,150 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
     textController.dispose();
+  }
+
+  Future<void> _showAuthorizeDeviceDialog(BuildContext context) async {
+    final enrollController = TextEditingController();
+    String? authToken;
+    String? errorText;
+    String? parsedFingerprint;
+    var confirmedFingerprint = false;
+    var signing = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: const Text('Authorize Secondary Device (D2)'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Paste the enrollment token shown on your secondary device:',
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: enrollController,
+                    maxLines: 3,
+                    onChanged: (value) {
+                      String? fp;
+                      try {
+                        final req = DelegatedEnrollmentRequest.decodeToken(
+                          value,
+                        );
+                        fp = shortHex(req.deviceMlsPk);
+                      } catch (_) {
+                        fp = null;
+                      }
+                      setState(() {
+                        parsedFingerprint = fp;
+                        confirmedFingerprint = false;
+                        errorText = null;
+                      });
+                    },
+                    decoration: InputDecoration(
+                      labelText: 'Enrollment token',
+                      hintText: 'meshchat://device-enroll?...',
+                      errorText: errorText,
+                    ),
+                  ),
+                  if (parsedFingerprint != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Target device fingerprint: $parsedFingerprint',
+                      style: Theme.of(ctx).textTheme.titleSmall,
+                    ),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      value: confirmedFingerprint,
+                      onChanged: signing
+                          ? null
+                          : (val) => setState(
+                              () => confirmedFingerprint = val ?? false,
+                            ),
+                      title: const Text(
+                        'I verified this fingerprint matches my second device',
+                      ),
+                    ),
+                  ],
+                  if (authToken != null) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Signed authorization token (paste into secondary device):',
+                    ),
+                    const SizedBox(height: 6),
+                    SelectableText(
+                      authToken!,
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: authToken!));
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            const SnackBar(
+                              content: Text('Authorization token copied'),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: const Text('Copy authorization token'),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Close'),
+            ),
+            FilledButton(
+              onPressed:
+                  signing || parsedFingerprint == null || !confirmedFingerprint
+                  ? null
+                  : () async {
+                      setState(() {
+                        signing = true;
+                        errorText = null;
+                      });
+                      try {
+                        final bundle = await controller
+                            .authorizeSecondaryDevice(
+                              enrollmentToken: enrollController.text,
+                            );
+                        setState(() {
+                          signing = false;
+                          authToken = bundle.encodeToken();
+                        });
+                      } catch (e) {
+                        setState(() {
+                          signing = false;
+                          errorText = e.toString();
+                        });
+                      }
+                    },
+              child: signing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Sign Authorization'),
+            ),
+          ],
+        ),
+      ),
+    );
+    enrollController.dispose();
   }
 
   @override
@@ -210,6 +355,40 @@ class SettingsScreen extends StatelessWidget {
                   controller.hasPassphraseRecovery ? 'Update' : 'Configure',
                 ),
               ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.devices_outlined),
+                  title: const Text('Linked Devices & History Backfill'),
+                  subtitle: const Text(
+                    'Authorize secondary devices and control group backfill',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => _showAuthorizeDeviceDialog(context),
+                    child: const Text('Authorize D2'),
+                  ),
+                ),
+                for (final g in controller.groups)
+                  SwitchListTile(
+                    dense: true,
+                    title: Text('Backfill: ${g.title}'),
+                    subtitle: Text(
+                      g.backfillOptIn
+                          ? 'Opted in (from epoch ${g.backfillHistoryFromEpoch})'
+                          : 'Opted out',
+                    ),
+                    value: g.backfillOptIn,
+                    onChanged: (val) => controller.setBackfillGroupOptIn(
+                      groupIdHex: g.groupIdHex,
+                      enabled: val,
+                    ),
+                  ),
+              ],
             ),
           ),
           const SizedBox(height: 12),

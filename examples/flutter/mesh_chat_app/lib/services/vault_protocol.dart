@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
+import '../core/formatters.dart';
 import 'p2p_transport.dart';
 
 /// Outgoing message delivery state for Milestone A/B direct P2P.
@@ -72,6 +74,9 @@ final class GroupSummary {
     this.lastActivityMs,
     this.draftText,
     this.isArchived = false,
+    this.backfillOptIn = false,
+    this.backfillHistoryFromEpoch = 0,
+    this.joinEpoch = 0,
   });
 
   final Uint8List groupId;
@@ -85,6 +90,9 @@ final class GroupSummary {
   final int? lastActivityMs;
   final String? draftText;
   final bool isArchived;
+  final bool backfillOptIn;
+  final int backfillHistoryFromEpoch;
+  final int joinEpoch;
 }
 
 /// Attachment metadata attached to a [ChatMessageItem].
@@ -285,4 +293,120 @@ final class ReadReceiptUpdatedEvent extends VaultEvent {
   final String groupIdHex;
   final String peerIdHex;
   final String upToMsgIdHex;
+}
+
+/// Secondary device (D2) enrollment request sent to D1 for authorization.
+final class DelegatedEnrollmentRequest {
+  const DelegatedEnrollmentRequest({
+    required this.deviceMlsPk,
+    required this.deviceNonce,
+  });
+
+  final Uint8List deviceMlsPk;
+  final Uint8List deviceNonce;
+
+  String encodeToken() => Uri(
+    scheme: 'meshchat',
+    host: 'device-enroll',
+    queryParameters: {
+      'v': '1',
+      'pk': encodeHex(deviceMlsPk),
+      'nonce': encodeHex(deviceNonce),
+    },
+  ).toString();
+
+  static DelegatedEnrollmentRequest decodeToken(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null ||
+        uri.scheme != 'meshchat' ||
+        uri.host != 'device-enroll' ||
+        uri.queryParameters['v'] != '1') {
+      throw const FormatException('Invalid delegated enrollment token');
+    }
+    final pkHex = uri.queryParameters['pk'] ?? '';
+    final nonceHex = uri.queryParameters['nonce'] ?? '';
+    final pk = decodeHex(pkHex);
+    final nonce = decodeHex(nonceHex);
+    if (pk.length != 32 || nonce.length != 16) {
+      throw const FormatException(
+        'Delegated enrollment token has invalid key or nonce length',
+      );
+    }
+    return DelegatedEnrollmentRequest(deviceMlsPk: pk, deviceNonce: nonce);
+  }
+}
+
+/// Primary device (D1) signed authorization bundle returned to D2.
+final class DeviceAuthorizationBundle {
+  const DeviceAuthorizationBundle({
+    required this.authorizationCbor,
+    required this.issuedSeq,
+    required this.d1PeerId,
+    required this.d1Addr,
+  });
+
+  static const int maxAuthorizationBytes = 64 * 1024;
+
+  final Uint8List authorizationCbor;
+  final int issuedSeq;
+  final Uint8List d1PeerId;
+  final String d1Addr;
+
+  String encodeToken() => Uri(
+    scheme: 'meshchat',
+    host: 'device-auth',
+    queryParameters: {
+      'v': '1',
+      'seq': issuedSeq.toString(),
+      'peer': encodeHex(d1PeerId),
+      'addr': d1Addr,
+      'auth': base64UrlEncode(authorizationCbor),
+    },
+  ).toString();
+
+  static DeviceAuthorizationBundle decodeToken(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null ||
+        uri.scheme != 'meshchat' ||
+        uri.host != 'device-auth' ||
+        uri.queryParameters['v'] != '1') {
+      throw const FormatException('Invalid device authorization token');
+    }
+    final seq = int.tryParse(uri.queryParameters['seq'] ?? '');
+    if (seq == null || seq < 0) {
+      throw const FormatException('Invalid issuedSeq in device authorization');
+    }
+    final peer = decodeHex(uri.queryParameters['peer'] ?? '');
+    if (peer.length != 32) {
+      throw const FormatException('Invalid D1 peer ID in device authorization');
+    }
+    final addr = uri.queryParameters['addr'] ?? '';
+    final authRaw = uri.queryParameters['auth'] ?? '';
+    if (authRaw.isEmpty) {
+      throw const FormatException('Missing authorization payload');
+    }
+    final authBytes = Uint8List.fromList(base64Url.decode(authRaw));
+    if (authBytes.isEmpty || authBytes.length > maxAuthorizationBytes) {
+      throw const FormatException('Invalid authorization payload size');
+    }
+    return DeviceAuthorizationBundle(
+      authorizationCbor: authBytes,
+      issuedSeq: seq,
+      d1PeerId: peer,
+      d1Addr: addr,
+    );
+  }
+}
+
+/// Summary of an imported HPKE history backfill bundle on D2.
+final class BackfillImportResult {
+  const BackfillImportResult({
+    required this.importedCount,
+    required this.deduplicatedCount,
+    this.nextCursor,
+  });
+
+  final int importedCount;
+  final int deduplicatedCount;
+  final Uint8List? nextCursor;
 }

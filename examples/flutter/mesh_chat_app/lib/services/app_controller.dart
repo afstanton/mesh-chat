@@ -36,6 +36,7 @@ class AppController extends ChangeNotifier {
   String? _errorMessage;
   bool _needsDeviceRestart = false;
   bool _hasPassphraseRecovery = false;
+  DelegatedEnrollmentRequest? _pendingEnrollment;
   VaultIdentityInfo? _identity;
   List<GroupSummary> _groups = const [];
   List<ContactView> _contacts = const [];
@@ -51,6 +52,7 @@ class AppController extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
   bool get needsDeviceRestart => _needsDeviceRestart;
   bool get hasPassphraseRecovery => _hasPassphraseRecovery;
+  DelegatedEnrollmentRequest? get pendingEnrollment => _pendingEnrollment;
   AppTransportMode get transportMode =>
       _identity?.transportMode ?? AppTransportMode.lan;
   Set<AppTransportMode> get availableTransportModes =>
@@ -105,6 +107,31 @@ class AppController extends ChangeNotifier {
       final masterKey = await keystore.readMasterKey();
       _hasPassphraseRecovery = await keystore.readWrappedMasterKey() != null;
       final dbExists = await File(dbPath).exists();
+      final markerFile = _enrollmentMarkerFile(dbPath);
+
+      if (await markerFile.exists()) {
+        try {
+          final rawToken = await markerFile.readAsString();
+          final pendingReq = DelegatedEnrollmentRequest.decodeToken(rawToken);
+          final p2pSeed = await keystore.readP2pSeed();
+          if (dbExists && masterKey != null && p2pSeed != null) {
+            zeroizeBytes(masterKey);
+            zeroizeBytes(p2pSeed);
+            _pendingEnrollment = pendingReq;
+            _phase = AppLifecyclePhase.onboarding;
+            notifyListeners();
+            return;
+          }
+          if (p2pSeed != null) zeroizeBytes(p2pSeed);
+        } catch (e) {
+          debugPrint('Pending enrollment marker invalid, cleaning up: $e');
+        }
+        if (masterKey != null) zeroizeBytes(masterKey);
+        await _cleanupPartialVault(dbPath);
+        _phase = AppLifecyclePhase.onboarding;
+        notifyListeners();
+        return;
+      }
 
       if (!dbExists) {
         _phase = AppLifecyclePhase.onboarding;
@@ -626,6 +653,198 @@ class AppController extends ChangeNotifier {
       zeroizeBytes(recovered);
     }
     await initialize();
+  }
+
+  File _enrollmentMarkerFile(String dbPath) => File('$dbPath.enrolling');
+
+  Future<DelegatedEnrollmentRequest> prepareSecondaryDeviceLink() async {
+    if (_pendingEnrollment != null) {
+      return _pendingEnrollment!;
+    }
+    final dbPath = await _vaultDbPath();
+    final markerFile = _enrollmentMarkerFile(dbPath);
+    if (await markerFile.exists()) {
+      try {
+        final req = DelegatedEnrollmentRequest.decodeToken(
+          await markerFile.readAsString(),
+        );
+        _pendingEnrollment = req;
+        notifyListeners();
+        return req;
+      } catch (e) {
+        debugPrint('Corrupt enrollment marker, resetting: $e');
+        await _cleanupPartialVault(dbPath);
+      }
+    }
+    if (await File(dbPath).exists()) {
+      throw StateError(
+        'Cannot link secondary device: an encrypted vault already exists.',
+      );
+    }
+    final masterKey = generateRandomBytes(32);
+    final p2pSeed = generateRandomBytes(32);
+    try {
+      await keystore.writeMasterKey(masterKey);
+      await keystore.writeP2pSeed(p2pSeed);
+      await _startEngine();
+      final req = await _engine!.prepareDelegatedEnrollment(
+        dbPath: dbPath,
+        anchorPath: '$dbPath.anchor',
+        masterKey: masterKey,
+      );
+      await markerFile.writeAsString(req.encodeToken(), flush: true);
+      _pendingEnrollment = req;
+      notifyListeners();
+      return req;
+    } catch (_) {
+      await _cleanupPartialVault(dbPath);
+      rethrow;
+    } finally {
+      zeroizeBytes(masterKey);
+      zeroizeBytes(p2pSeed);
+    }
+  }
+
+  Future<void> cancelSecondaryDeviceLink() async {
+    final dbPath = await _vaultDbPath();
+    await _cleanupPartialVault(dbPath);
+    _phase = AppLifecyclePhase.onboarding;
+    notifyListeners();
+  }
+
+  Future<void> _cleanupPartialVault(String dbPath) async {
+    _pendingEnrollment = null;
+    try {
+      await _eventSub?.cancel();
+      await _engine?.dispose();
+      _engine = null;
+    } catch (e) {
+      debugPrint('Cleanup warning (engine dispose): $e');
+    }
+    try {
+      await keystore.clearAll();
+    } catch (e) {
+      debugPrint('Cleanup warning (keystore clear): $e');
+    }
+    try {
+      final dbFile = File(dbPath);
+      if (await dbFile.exists()) await dbFile.delete();
+      final anchorFile = File('$dbPath.anchor');
+      if (await anchorFile.exists()) await anchorFile.delete();
+      final markerFile = _enrollmentMarkerFile(dbPath);
+      if (await markerFile.exists()) await markerFile.delete();
+    } catch (e) {
+      debugPrint('Cleanup warning (vault files): $e');
+    }
+  }
+
+  Future<void> completeSecondaryDeviceLink({
+    required String authorizationToken,
+    required String displayName,
+  }) async {
+    // Validate and decode token before changing lifecycle phase or touching
+    // the pending vault so typos/invalid tokens never destroy enrollment.
+    final bundle = DeviceAuthorizationBundle.decodeToken(authorizationToken);
+
+    final dbPath = await _vaultDbPath();
+    final masterKey = await keystore.readMasterKey();
+    final p2pSeed = await keystore.readP2pSeed();
+    if (masterKey == null || p2pSeed == null) {
+      throw StateError(
+        'Secondary device enrollment keys are missing; cancel and restart device linking.',
+      );
+    }
+
+    _phase = AppLifecyclePhase.loading;
+    _errorMessage = null;
+    notifyListeners();
+
+    try {
+      if (_engine == null) {
+        await _startEngine();
+      }
+      _identity = await _engine!.openWithAuthorization(
+        dbPath: dbPath,
+        anchorPath: '$dbPath.anchor',
+        masterKey: masterKey,
+        p2pSeed: p2pSeed,
+        authorizationCbor: bundle.authorizationCbor,
+        displayName: displayName,
+      );
+      final markerFile = _enrollmentMarkerFile(dbPath);
+      if (await markerFile.exists()) {
+        await markerFile.delete();
+      }
+      _pendingEnrollment = null;
+      await _refreshAll();
+      _phase = AppLifecyclePhase.ready;
+      notifyListeners();
+    } catch (e) {
+      // Preserve pending enrollment so the user can retry with the right token
+      // or explicitly cancel via cancelSecondaryDeviceLink().
+      _errorMessage = null;
+      _phase = AppLifecyclePhase.onboarding;
+      notifyListeners();
+      rethrow;
+    } finally {
+      zeroizeBytes(masterKey);
+      zeroizeBytes(p2pSeed);
+    }
+  }
+
+  Future<DeviceAuthorizationBundle> authorizeSecondaryDevice({
+    required String enrollmentToken,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final req = DelegatedEnrollmentRequest.decodeToken(enrollmentToken);
+    final personaSeed = await keystore.readPersonaSeed();
+    if (personaSeed == null) {
+      throw StateError(
+        'Persona seed is not present on this device (only primary devices can authorize new devices).',
+      );
+    }
+    try {
+      return await engine.authorizeSecondaryDevice(
+        personaSeed: personaSeed,
+        deviceMlsPk: req.deviceMlsPk,
+        deviceNonce: req.deviceNonce,
+      );
+    } finally {
+      zeroizeBytes(personaSeed);
+    }
+  }
+
+  Future<void> setBackfillGroupOptIn({
+    required String groupIdHex,
+    required bool enabled,
+    int historyFromEpoch = 0,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    await engine.setBackfillGroupOptIn(
+      groupIdHex: groupIdHex,
+      enabled: enabled,
+      historyFromEpoch: historyFromEpoch,
+    );
+    await _refreshGroups();
+  }
+
+  Future<BackfillImportResult> requestGroupBackfill({
+    required String groupIdHex,
+    required Uint8List d1PeerId,
+    int personaJoinEpoch = 0,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final result = await engine.requestGroupBackfill(
+      groupIdHex: groupIdHex,
+      d1PeerId: d1PeerId,
+      personaJoinEpoch: personaJoinEpoch,
+    );
+    await _refreshMessages(groupIdHex);
+    await _refreshGroups();
+    return result;
   }
 
   Future<void> restartVault() async {

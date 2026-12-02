@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/app_config.dart';
+import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
 
 /// First-run onboarding screen creating a local encrypted vault and identity.
@@ -34,6 +35,137 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         setState(() => _submitting = false);
       }
     }
+  }
+
+  Future<void> _linkSecondaryDevice() async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    String enrollToken;
+    String fingerprint;
+    try {
+      final req = await widget.controller.prepareSecondaryDeviceLink();
+      enrollToken = req.encodeToken();
+      fingerprint = shortHex(req.deviceMlsPk);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _submitting = false);
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Failed to prepare link: $e')));
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _submitting = false);
+
+    final authController = TextEditingController();
+    String? errorText;
+    var completing = false;
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Link Existing Device (D2)'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Device fingerprint: $fingerprint',
+                    style: Theme.of(ctx).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '1. Copy this enrollment request and paste it into '
+                    'Settings -> Authorize Secondary Device on your primary device:',
+                  ),
+                  const SizedBox(height: 8),
+                  SelectableText(
+                    enrollToken,
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: enrollToken));
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(
+                            content: Text('Enrollment token copied'),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text('Copy enrollment token'),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    '2. Paste the authorization token signed by your primary device:',
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: authController,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      labelText: 'Authorization token',
+                      hintText: 'meshchat://device-auth?...',
+                      errorText: errorText,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: completing
+                  ? null
+                  : () async {
+                      await widget.controller.cancelSecondaryDeviceLink();
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    },
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: completing
+                  ? null
+                  : () async {
+                      setDialogState(() {
+                        completing = true;
+                        errorText = null;
+                      });
+                      try {
+                        await widget.controller.completeSecondaryDeviceLink(
+                          authorizationToken: authController.text,
+                          displayName: _nameController.text,
+                        );
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      } catch (e) {
+                        setDialogState(() {
+                          completing = false;
+                          errorText = e.toString();
+                        });
+                      }
+                    },
+              child: completing
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Complete Link'),
+            ),
+          ],
+        ),
+      ),
+    );
+    authController.dispose();
   }
 
   @override
@@ -89,6 +221,25 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                           )
                         : const Text('Create Identity'),
                   ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed: _submitting ? null : _linkSecondaryDevice,
+                    icon: const Icon(Icons.devices_outlined),
+                    label: Text(
+                      widget.controller.pendingEnrollment != null
+                          ? 'Resume Device Link (D2)'
+                          : 'Link Existing Device (D2)',
+                    ),
+                  ),
+                  if (widget.controller.pendingEnrollment != null) ...[
+                    const SizedBox(height: 6),
+                    TextButton(
+                      onPressed: _submitting
+                          ? null
+                          : () => widget.controller.cancelSecondaryDeviceLink(),
+                      child: const Text('Cancel Pending Device Link'),
+                    ),
+                  ],
                   if (widget.controller.isUsingDevKeystoreFallback) ...[
                     const SizedBox(height: 20),
                     _DevFallbackCard(
