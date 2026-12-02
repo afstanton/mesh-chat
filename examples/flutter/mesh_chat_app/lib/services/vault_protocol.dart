@@ -410,3 +410,54 @@ final class BackfillImportResult {
   final int deduplicatedCount;
   final Uint8List? nextCursor;
 }
+
+/// Output of exporting an encrypted `.meshbak` archive.
+final class BackupExportResult {
+  const BackupExportResult({
+    required this.meshbakBytes,
+    required this.recoveryKeyBase32,
+    required this.includedPersonaSeed,
+    required this.contactsCount,
+    required this.groupsCount,
+    required this.messagesCount,
+  });
+
+  final Uint8List meshbakBytes;
+  final String recoveryKeyBase32;
+  final bool includedPersonaSeed;
+  final int contactsCount;
+  final int groupsCount;
+  final int messagesCount;
+}
+
+/// Summary of restoring from a `.meshbak` archive.
+final class BackupRestoreResult {
+  const BackupRestoreResult({
+    required this.restoredPersonaSeed,
+    required this.contactsRestored,
+    required this.groupsRestored,
+    required this.messagesRestored,
+  });
+
+  final bool restoredPersonaSeed;
+  final int contactsRestored;
+  final int groupsRestored;
+  final int messagesRestored;
+}
+
+/// Non-secret WebDAV configuration summary exposed to the UI.
+final class WebDavStatus {
+  const WebDavStatus({
+    required this.isConnected,
+    this.baseUrl,
+    this.username,
+    this.remoteFileName,
+  });
+
+  static const WebDavStatus disconnected = WebDavStatus(isConnected: false);
+
+  final bool isConnected;
+  final String? baseUrl;
+  final String? username;
+  final String? remoteFileName;
+}

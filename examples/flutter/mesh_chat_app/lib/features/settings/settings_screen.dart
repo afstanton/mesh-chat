@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -5,6 +7,7 @@ import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
 import '../../services/p2p_transport.dart';
 import '../../services/vault_protocol.dart';
+import '../../services/webdav_client.dart';
 
 /// Settings and local node diagnostics screen.
 class SettingsScreen extends StatelessWidget {
@@ -246,6 +249,378 @@ class SettingsScreen extends StatelessWidget {
     enrollController.dispose();
   }
 
+  Future<void> _showExportBackupDialog(BuildContext context) async {
+    final pathController = TextEditingController();
+    final keyController = TextEditingController();
+    BackupExportResult? exported;
+    String? errorText;
+    var includePersonaSeed = true;
+    var exporting = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: const Text('Export Encrypted Backup (.meshbak)'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: pathController,
+                    decoration: InputDecoration(
+                      labelText: 'Destination .meshbak file path',
+                      hintText: '/path/to/mesh_chat.meshbak',
+                      errorText: errorText,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: keyController,
+                    decoration: const InputDecoration(
+                      labelText: 'Recovery Key (Base32, optional to reuse)',
+                      hintText: 'Leave blank to generate a new key',
+                    ),
+                  ),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: includePersonaSeed,
+                    onChanged: exporting
+                        ? null
+                        : (v) => setState(() => includePersonaSeed = v ?? true),
+                    title: const Text('Include persona identity key'),
+                    subtitle: const Text(
+                      'Required to restore your exact persona; keep backup & key strictly private.',
+                    ),
+                  ),
+                  if (exported != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Exported ${exported!.contactsCount} contacts, '
+                      '${exported!.groupsCount} groups, '
+                      '${exported!.messagesCount} messages.',
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Save this Recovery Key safely (required to restore):',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    SelectableText(
+                      exported!.recoveryKeyBase32,
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: () {
+                          Clipboard.setData(
+                            ClipboardData(text: exported!.recoveryKeyBase32),
+                          );
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            const SnackBar(
+                              content: Text('Recovery key copied'),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.copy, size: 16),
+                        label: const Text('Copy recovery key'),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Close'),
+            ),
+            FilledButton(
+              onPressed: exporting
+                  ? null
+                  : () async {
+                      final dest = pathController.text.trim();
+                      if (dest.isEmpty) {
+                        setState(() => errorText = 'Enter a file path');
+                        return;
+                      }
+                      setState(() {
+                        exporting = true;
+                        errorText = null;
+                      });
+                      try {
+                        final res = await controller.exportMeshBackup(
+                          recoveryKeyBase32: keyController.text.trim().isEmpty
+                              ? null
+                              : keyController.text.trim(),
+                          includePersonaSeed: includePersonaSeed,
+                        );
+                        await File(dest)
+                            .writeAsBytes(res.meshbakBytes, flush: true);
+                        setState(() {
+                          exporting = false;
+                          exported = res;
+                        });
+                      } catch (e) {
+                        setState(() {
+                          exporting = false;
+                          errorText = e.toString();
+                        });
+                      }
+                    },
+              child: exporting
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Export'),
+            ),
+          ],
+        ),
+      ),
+    );
+    pathController.dispose();
+    keyController.dispose();
+  }
+
+  Future<void> _showWebDavConfigDialog(BuildContext context) async {
+    final current = controller.webDavStatus;
+    final urlController = TextEditingController(text: current.baseUrl ?? '');
+    final userController = TextEditingController(text: current.username ?? '');
+    final passController = TextEditingController();
+    final fileController = TextEditingController(
+      text: current.remoteFileName ?? 'mesh_chat.meshbak',
+    );
+    String? errorText;
+    var saving = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: const Text('Configure WebDAV Backup'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: urlController,
+                    decoration: const InputDecoration(
+                      labelText: 'WebDAV folder URL (https://)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: userController,
+                    decoration: const InputDecoration(labelText: 'Username'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: passController,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'Password'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: fileController,
+                    decoration: InputDecoration(
+                      labelText: 'Remote file name',
+                      errorText: errorText,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      setState(() {
+                        saving = true;
+                        errorText = null;
+                      });
+                      try {
+                        await controller.configureWebDav(
+                          WebDavConfig(
+                            baseUrl: urlController.text,
+                            username: userController.text,
+                            password: passController.text,
+                            remoteFileName: fileController.text,
+                          ),
+                        );
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      } catch (e) {
+                        setState(() {
+                          saving = false;
+                          errorText = e.toString();
+                        });
+                      }
+                    },
+              child: saving
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    urlController.dispose();
+    userController.dispose();
+    passController.dispose();
+    fileController.dispose();
+  }
+
+  Future<void> _uploadWebDavBackup(BuildContext context) async {
+    final keyController = TextEditingController();
+    var includePersonaSeed = false;
+    var uploading = false;
+    BackupExportResult? uploaded;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: Text(
+            uploaded == null
+                ? 'Upload Backup to WebDAV'
+                : 'WebDAV Backup Uploaded',
+          ),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: uploaded == null
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: keyController,
+                          decoration: InputDecoration(
+                            labelText:
+                                'Recovery Key (Base32, optional to reuse)',
+                            hintText: 'Leave blank to generate a new key',
+                            errorText: errorText,
+                          ),
+                        ),
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: includePersonaSeed,
+                          onChanged: uploading
+                              ? null
+                              : (v) => setState(
+                                  () => includePersonaSeed = v ?? false,
+                                ),
+                          title: const Text('Include persona identity key'),
+                          subtitle: const Text(
+                            'Disabled by default for cloud uploads.',
+                          ),
+                        ),
+                      ],
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Save this Recovery Key safely (required to restore):',
+                        ),
+                        const SizedBox(height: 8),
+                        SelectableText(
+                          uploaded!.recoveryKeyBase32,
+                          style: Theme.of(ctx).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+          actions: uploaded == null
+              ? [
+                  TextButton(
+                    onPressed: uploading ? null : () => Navigator.of(ctx).pop(),
+                    child: const Text('Cancel'),
+                  ),
+                  FilledButton(
+                    onPressed: uploading
+                        ? null
+                        : () async {
+                            setState(() {
+                              uploading = true;
+                              errorText = null;
+                            });
+                            try {
+                              final res = await controller.uploadBackupToWebDav(
+                                recoveryKeyBase32:
+                                    keyController.text.trim().isEmpty
+                                    ? null
+                                    : keyController.text.trim(),
+                                includePersonaSeed: includePersonaSeed,
+                              );
+                              setState(() {
+                                uploading = false;
+                                uploaded = res;
+                              });
+                            } catch (e) {
+                              setState(() {
+                                uploading = false;
+                                errorText = e.toString();
+                              });
+                            }
+                          },
+                    child: uploading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Upload'),
+                  ),
+                ]
+              : [
+                  TextButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(text: uploaded!.recoveryKeyBase32),
+                      );
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        const SnackBar(content: Text('Recovery key copied')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('Copy key'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('Done'),
+                  ),
+                ],
+        ),
+      ),
+    );
+    keyController.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final identity = controller.identity;
@@ -388,6 +763,54 @@ class SettingsScreen extends StatelessWidget {
                       enabled: val,
                     ),
                   ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.backup_outlined),
+                  title: const Text('Encrypted Backups & WebDAV'),
+                  subtitle: Text(
+                    controller.webDavStatus.isConnected
+                        ? 'WebDAV: ${controller.webDavStatus.baseUrl}'
+                        : 'Local .meshbak export or WebDAV cloud backup',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => _showExportBackupDialog(context),
+                    child: const Text('Export .meshbak'),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () => _showWebDavConfigDialog(context),
+                        child: Text(
+                          controller.webDavStatus.isConnected
+                              ? 'Update WebDAV'
+                              : 'Configure WebDAV',
+                        ),
+                      ),
+                      if (controller.webDavStatus.isConnected) ...[
+                        FilledButton.tonal(
+                          onPressed: () => _uploadWebDavBackup(context),
+                          child: const Text('Upload Now'),
+                        ),
+                        TextButton(
+                          onPressed: controller.disconnectWebDav,
+                          child: const Text('Disconnect'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ],
             ),
           ),

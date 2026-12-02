@@ -121,6 +121,105 @@ class ContactsListView extends StatelessWidget {
     }
   }
 
+  Future<void> _showImportExportContacts(BuildContext context) async {
+    final textCtrl = TextEditingController();
+    var isCsv = false;
+    String? errorText;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Import / Export Contacts'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<bool>(
+                    segments: const [
+                      ButtonSegment(value: false, label: Text('vCard (.vcf)')),
+                      ButtonSegment(value: true, label: Text('CSV')),
+                    ],
+                    selected: {isCsv},
+                    onSelectionChanged: (val) => setDialogState(() {
+                      isCsv = val.first;
+                      errorText = null;
+                    }),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: textCtrl,
+                    minLines: 4,
+                    maxLines: 8,
+                    decoration: InputDecoration(
+                      labelText: isCsv
+                          ? 'CSV (display_name,persona_pk_hex,nickname,notes)'
+                          : 'vCard content (BEGIN:VCARD...)',
+                      errorText: errorText,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () {
+                        final exported = isCsv
+                            ? controller.exportContactsCsv()
+                            : controller.exportContactsVcf();
+                        Clipboard.setData(ClipboardData(text: exported));
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              isCsv
+                                  ? 'Contacts CSV copied'
+                                  : 'Contacts VCF copied',
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: Text(
+                        isCsv ? 'Copy CSV Export' : 'Copy VCF Export',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                try {
+                  final count = isCsv
+                      ? await controller.importContactsCsv(textCtrl.text)
+                      : await controller.importContactsVcf(textCtrl.text);
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Imported $count contacts')),
+                    );
+                  }
+                } catch (e) {
+                  setDialogState(() => errorText = e.toString());
+                }
+              },
+              child: const Text('Import'),
+            ),
+          ],
+        ),
+      ),
+    );
+    textCtrl.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final contacts = controller.contacts;
@@ -128,6 +227,11 @@ class ContactsListView extends StatelessWidget {
       appBar: AppBar(
         title: const Text('Contacts'),
         actions: [
+          IconButton(
+            tooltip: 'Import / Export contacts',
+            icon: const Icon(Icons.import_export),
+            onPressed: () => unawaited(_showImportExportContacts(context)),
+          ),
           IconButton(
             tooltip: 'My invite',
             icon: const Icon(Icons.qr_code_2),

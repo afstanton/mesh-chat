@@ -12,6 +12,7 @@ import '../core/formatters.dart';
 import 'p2p_transport.dart';
 import 'p2p_wire.dart';
 import 'vault_protocol.dart';
+import 'webdav_client.dart';
 
 class _PendingBootstrap {
   _PendingBootstrap({
@@ -132,6 +133,7 @@ class _DeliveryRecord {
     this.forwardedAtSecs,
     this.wireFrameChunks = 0,
     this.textChunks = 0,
+    this.envelopeChunks = 0,
     this.isContentJson = false,
   });
 
@@ -144,6 +146,7 @@ class _DeliveryRecord {
   int? forwardedAtSecs;
   int wireFrameChunks;
   int textChunks;
+  int envelopeChunks;
   bool isContentJson;
 
   Map<String, Object?> toJson() => {
@@ -156,6 +159,7 @@ class _DeliveryRecord {
     if (forwardedAtSecs != null) 'forwarded_at_secs': forwardedAtSecs,
     if (wireFrameChunks > 0) 'wire_frame_chunks': wireFrameChunks,
     if (textChunks > 0) 'text_chunks': textChunks,
+    if (envelopeChunks > 0) 'envelope_chunks': envelopeChunks,
     if (isContentJson) 'is_content_json': true,
   };
 
@@ -175,6 +179,7 @@ class _DeliveryRecord {
       forwardedAtSecs: (json['forwarded_at_secs'] as num?)?.toInt(),
       wireFrameChunks: (json['wire_frame_chunks'] as num?)?.toInt() ?? 0,
       textChunks: (json['text_chunks'] as num?)?.toInt() ?? 0,
+      envelopeChunks: (json['envelope_chunks'] as num?)?.toInt() ?? 0,
       isContentJson: json['is_content_json'] as bool? ?? false,
     );
   }
@@ -197,6 +202,9 @@ class VaultEngineCore {
 
   static final Uint8List _appIndexKey = Uint8List.fromList(
     utf8.encode('mc0:app'),
+  );
+  static final Uint8List _webDavKey = Uint8List.fromList(
+    utf8.encode('mc0:webdav'),
   );
   static const int _challengeWindowMs = 60 * 1000;
   static const int _maxChallengesPerWindow = 5;
@@ -349,6 +357,145 @@ class VaultEngineCore {
 
   Uint8List _textChunkKey(String msgIdHex, int chunkIndex) {
     return _prefixedKey('mc0:txt:$chunkIndex:', decodeHex(msgIdHex));
+  }
+
+  Uint8List _envelopeChunkKey(String msgIdHex, int chunkIndex) {
+    return _prefixedKey('mc0:env:$chunkIndex:', decodeHex(msgIdHex));
+  }
+
+  int _saveBase64Chunks(
+    ChatDevice device,
+    Uint8List Function(int chunkIndex) keyForChunk,
+    Uint8List rawBytes,
+  ) {
+    final b64 = base64Encode(rawBytes);
+    var chunkCount = 0;
+    for (var offset = 0; offset < b64.length; offset += _wireChunkB64Len) {
+      final end = (offset + _wireChunkB64Len < b64.length)
+          ? offset + _wireChunkB64Len
+          : b64.length;
+      device.saveDraft(
+        groupId: keyForChunk(chunkCount),
+        text: b64.substring(offset, end),
+      );
+      chunkCount++;
+    }
+    return chunkCount;
+  }
+
+  Uint8List? _loadBase64Chunks(
+    ChatDevice device,
+    Uint8List Function(int chunkIndex) keyForChunk,
+    int chunkCount,
+  ) {
+    if (chunkCount <= 0) return null;
+    final buf = StringBuffer();
+    for (var i = 0; i < chunkCount; i++) {
+      final part = device.loadDraft(groupId: keyForChunk(i));
+      if (part == null) return null;
+      buf.write(part);
+    }
+    return Uint8List.fromList(base64Decode(buf.toString()));
+  }
+
+  int _saveEnvelopeChunks(
+    ChatDevice device,
+    String msgIdHex,
+    ChatEnvelope envelope,
+  ) {
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(envelope.toJson())),
+    );
+    return _saveBase64Chunks(
+      device,
+      (i) => _envelopeChunkKey(msgIdHex, i),
+      jsonBytes,
+    );
+  }
+
+  ChatEnvelope? _loadEnvelopeChunks(
+    ChatDevice device,
+    String msgIdHex,
+    int chunkCount,
+  ) {
+    final bytes = _loadBase64Chunks(
+      device,
+      (i) => _envelopeChunkKey(msgIdHex, i),
+      chunkCount,
+    );
+    if (bytes == null) return null;
+    try {
+      return ChatEnvelope.fromJson(
+        jsonDecode(utf8.decode(bytes)) as Map<String, Object?>,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _saveRestoredEnvelope(
+    ChatDevice device,
+    Uint8List groupId,
+    int index,
+    ChatEnvelope envelope,
+  ) {
+    final jsonBytes = Uint8List.fromList(
+      utf8.encode(jsonEncode(envelope.toJson())),
+    );
+    final count = _saveBase64Chunks(
+      device,
+      (c) => _prefixedKey('mc0:rst:$index:$c:', groupId),
+      jsonBytes,
+    );
+    device.saveDraft(
+      groupId: _prefixedKey('mc0:rstc:$index:', groupId),
+      text: '$count',
+    );
+  }
+
+  List<ChatEnvelope> _loadRestoredEnvelopes(
+    ChatDevice device,
+    Uint8List groupId,
+  ) {
+    final countStr = device.loadDraft(
+      groupId: _prefixedKey('mc0:rstcnt:', groupId),
+    );
+    final total = int.tryParse(countStr ?? '') ?? 0;
+    final out = <ChatEnvelope>[];
+    for (var i = 0; i < total; i++) {
+      final chunkCountStr = device.loadDraft(
+        groupId: _prefixedKey('mc0:rstc:$i:', groupId),
+      );
+      if (chunkCountStr != null) {
+        final chunkCount = int.tryParse(chunkCountStr) ?? 0;
+        final bytes = _loadBase64Chunks(
+          device,
+          (c) => _prefixedKey('mc0:rst:$i:$c:', groupId),
+          chunkCount,
+        );
+        if (bytes != null) {
+          try {
+            out.add(
+              ChatEnvelope.fromJson(
+                jsonDecode(utf8.decode(bytes)) as Map<String, Object?>,
+              ),
+            );
+          } catch (_) {}
+        }
+        continue;
+      }
+      // Backward compatibility for unchunked single-draft restored envelopes.
+      final legacyRaw = device.loadDraft(
+        groupId: _prefixedKey('mc0:rst:$i:', groupId),
+      );
+      if (legacyRaw == null) continue;
+      try {
+        out.add(
+          ChatEnvelope.fromJson(jsonDecode(legacyRaw) as Map<String, Object?>),
+        );
+      } catch (_) {}
+    }
+    return out;
   }
 
   Uint8List _outgoingPageKey(String groupIdHex, int pageIndex) {
@@ -1787,6 +1934,28 @@ class VaultEngineCore {
       }
 
       if (meta != null) {
+        final restoredEnvelopes = _loadRestoredEnvelopes(
+          device,
+          decodeHex(groupIdHex),
+        );
+        for (var i = 0; i < restoredEnvelopes.length; i++) {
+          final env = restoredEnvelopes[i];
+          final msgIdHex = encodeHex(env.msgId);
+          if (!seenIds.add(msgIdHex)) continue;
+          final authorHex = encodeHex(env.authorPersona);
+          final rec = _loadDeliveryRecord(device, msgIdHex);
+          rawEntries.add((
+            msgIdHex: msgIdHex,
+            authorHex: authorHex,
+            timestampMs: rec?.timestampMs ?? (i + 1),
+            isOutgoing: authorHex == selfHex,
+            deliveryState: rec?.state ?? DeliveryState.sentToPeer,
+            errorDetail: rec?.errorDetail,
+            text: env.text,
+            content: env.content,
+          ));
+        }
+
         for (final msgIdHex in _loadOutgoingMsgIds(device, meta)) {
           if (seenIds.contains(msgIdHex)) continue;
           final rec = _loadDeliveryRecord(device, msgIdHex);
@@ -2003,6 +2172,11 @@ class VaultEngineCore {
       _guardDevice((device) {
         device.clearDraft(groupId: groupId);
         rec.textChunks = _saveTextChunks(device, msgIdHex, effectiveText);
+        rec.envelopeChunks = _saveEnvelopeChunks(
+          device,
+          msgIdHex,
+          result.envelope,
+        );
         if (hasPeers) {
           rec.wireFrameChunks = _saveWireFrameChunks(
             device,
@@ -2086,6 +2260,11 @@ class VaultEngineCore {
           device,
           msgIdHex,
           jsonEncode(content.toJson()),
+        );
+        rec.envelopeChunks = _saveEnvelopeChunks(
+          device,
+          msgIdHex,
+          result.envelope,
         );
         if (hasPeers) {
           rec.wireFrameChunks = _saveWireFrameChunks(
@@ -3590,6 +3769,347 @@ class VaultEngineCore {
     }
   }
 
+  Future<BackupExportResult> exportMeshBackup({
+    String? recoveryKeyBase32,
+    Uint8List? personaSeed,
+    int? maxMessagesPerGroup,
+  }) {
+    return _serialized(() async {
+      final seedCopy = personaSeed == null
+          ? null
+          : Uint8List.fromList(personaSeed);
+      final key =
+          (recoveryKeyBase32 == null || recoveryKeyBase32.trim().isEmpty)
+          ? RecoveryKey.generate()
+          : RecoveryKey.fromBase32(recoveryKeyBase32.trim());
+      try {
+        return _guardDevice<BackupExportResult>((device) {
+          final contacts = device.loadContacts();
+          final prefs = device.loadNotificationPrefs();
+          final groups = <BackupGroupMetadata>[];
+          final messages = <ChatEnvelope>[];
+          for (final meta in _groupMeta.values) {
+            final gid = decodeHex(meta.groupIdHex);
+            final handle = _groups[meta.groupIdHex];
+            groups.add(
+              BackupGroupMetadata(
+                groupId: gid,
+                title: meta.title,
+                mute: prefs.muteSetting(gid),
+              ),
+            );
+            if (handle != null) {
+              final merged = <ChatEnvelope>[];
+              final seenMsgIds = <String>{};
+              void addIfNew(ChatEnvelope env) {
+                if (seenMsgIds.add(encodeHex(env.msgId))) {
+                  merged.add(env);
+                }
+              }
+
+              for (final env in handle.chatArchive()) {
+                addIfNew(env);
+              }
+              for (final env in _loadRestoredEnvelopes(device, gid)) {
+                addIfNew(env);
+              }
+              for (final msgIdHex in _loadOutgoingMsgIds(device, meta)) {
+                if (seenMsgIds.contains(msgIdHex)) continue;
+                final rec = _loadDeliveryRecord(device, msgIdHex);
+                if (rec == null ||
+                    rec.groupIdHex != meta.groupIdHex ||
+                    rec.envelopeChunks <= 0) {
+                  continue;
+                }
+                final env = _loadEnvelopeChunks(
+                  device,
+                  msgIdHex,
+                  rec.envelopeChunks,
+                );
+                if (env != null) {
+                  addIfNew(env);
+                }
+              }
+
+              var groupMessages = merged;
+              if (maxMessagesPerGroup != null &&
+                  maxMessagesPerGroup >= 0 &&
+                  groupMessages.length > maxMessagesPerGroup) {
+                groupMessages = groupMessages.sublist(
+                  groupMessages.length - maxMessagesPerGroup,
+                );
+              }
+              messages.addAll(groupMessages);
+            }
+          }
+          final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          final archive = BackupArchive(
+            exportedAt: nowSecs,
+            personaSeed: seedCopy,
+            contacts: contacts,
+            groups: groups,
+            messages: messages,
+            notificationPrefs: prefs,
+          );
+          final meshbakBytes = key.exportBackup(archive);
+          return BackupExportResult(
+            meshbakBytes: meshbakBytes,
+            recoveryKeyBase32: key.toBase32(),
+            includedPersonaSeed: seedCopy != null,
+            contactsCount: contacts.length,
+            groupsCount: groups.length,
+            messagesCount: messages.length,
+          );
+        });
+      } finally {
+        key.zeroize();
+        if (seedCopy != null) zeroizeBytes(seedCopy);
+      }
+    });
+  }
+
+  Future<
+    ({
+      VaultIdentityInfo identity,
+      BackupRestoreResult summary,
+      Uint8List? restoredPersonaSeed,
+    })
+  >
+  restoreFromMeshBackup({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+    required Uint8List p2pSeed,
+    required Uint8List meshbakBytes,
+    required String recoveryKeyBase32,
+    required String displayName,
+    Uint8List? fallbackPersonaSeed,
+  }) {
+    return _serialized(() async {
+      final masterCopy = Uint8List.fromList(masterKey);
+      final p2pCopy = Uint8List.fromList(p2pSeed);
+      final fallbackCopy = fallbackPersonaSeed == null
+          ? null
+          : Uint8List.fromList(fallbackPersonaSeed);
+      final key = RecoveryKey.fromBase32(recoveryKeyBase32.trim());
+      Uint8List? archiveSeed;
+      Uint8List? effectiveSeed;
+      try {
+        final archive = key.restoreBackup(meshbakBytes);
+        archiveSeed = archive.personaSeed;
+        final restoredSeed = archiveSeed != null;
+        effectiveSeed = restoredSeed
+            ? Uint8List.fromList(archiveSeed)
+            : (fallbackCopy != null
+                  ? Uint8List.fromList(fallbackCopy)
+                  : generateRandomBytes(32));
+
+        _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
+        _vaultDirPath = p.dirname(dbPath);
+        final device = ChatDevice.openOrCreate(
+          dbPath: dbPath,
+          anchorPath: anchorPath,
+          masterKey: masterCopy,
+          personaSeed: effectiveSeed,
+        );
+        _device = device;
+        _carrierCache ??= P2pCarrierCache.create();
+
+        for (final contact in archive.contacts) {
+          device.upsertContact(contact);
+        }
+        device.saveNotificationPrefs(archive.notificationPrefs);
+
+        final msgsByGroupHex = <String, List<ChatEnvelope>>{};
+        for (final env in archive.messages) {
+          msgsByGroupHex
+              .putIfAbsent(encodeHex(env.groupId), () => <ChatEnvelope>[])
+              .add(env);
+        }
+
+        var restoredMessages = 0;
+        for (final gMeta in archive.groups) {
+          final gidHex = encodeHex(gMeta.groupId);
+          final handle = ChatGroupHandle.create(
+            device: device,
+            groupId: gMeta.groupId,
+            isOneToOne: false,
+            rosterPersonaPks: [device.personaPk],
+          );
+          _groups[gidHex] = handle;
+          final stored = _StoredGroupMeta(
+            groupIdHex: gidHex,
+            title: (gMeta.title == null || gMeta.title!.trim().isEmpty)
+                ? 'Restored Group'
+                : gMeta.title!.trim(),
+            isOneToOne: false,
+            memberPersonaPksHex: [encodeHex(device.personaPk)],
+            peerDevicePksHex: const [],
+            pendingMsgIdsHex: const [],
+            lastActivityMs: DateTime.now().millisecondsSinceEpoch,
+          );
+          final groupMsgs = msgsByGroupHex[gidHex] ?? const <ChatEnvelope>[];
+          for (var i = 0; i < groupMsgs.length; i++) {
+            _saveRestoredEnvelope(device, gMeta.groupId, i, groupMsgs[i]);
+            restoredMessages++;
+          }
+          device.saveDraft(
+            groupId: _prefixedKey('mc0:rstcnt:', gMeta.groupId),
+            text: '${groupMsgs.length}',
+          );
+          _groupMeta[gidHex] = stored;
+          _saveGroupMeta(device, stored);
+        }
+        _saveAppIndex(device);
+        await _startTransport(p2pCopy);
+        final info = identityInfo();
+        _emit(VaultReadyEvent(info));
+        _emit(const ContactsUpdatedEvent());
+        _emit(const GroupsUpdatedEvent());
+
+        return (
+          identity: info,
+          summary: BackupRestoreResult(
+            restoredPersonaSeed: restoredSeed,
+            contactsRestored: archive.contacts.length,
+            groupsRestored: archive.groups.length,
+            messagesRestored: restoredMessages,
+          ),
+          restoredPersonaSeed: restoredSeed
+              ? Uint8List.fromList(archiveSeed)
+              : null,
+        );
+      } finally {
+        key.zeroize();
+        zeroizeBytes(masterCopy);
+        zeroizeBytes(p2pCopy);
+        if (fallbackCopy != null) zeroizeBytes(fallbackCopy);
+        if (archiveSeed != null) zeroizeBytes(archiveSeed);
+        if (effectiveSeed != null) zeroizeBytes(effectiveSeed);
+      }
+    });
+  }
+
+  WebDavConfig? _loadWebDavConfig(ChatDevice device) {
+    final raw = device.loadDraft(groupId: _webDavKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, Object?>) return null;
+      return WebDavConfig.fromJson(decoded);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  WebDavStatus loadWebDavStatus() {
+    return _guardDevice((device) {
+      final cfg = _loadWebDavConfig(device);
+      if (cfg == null) return WebDavStatus.disconnected;
+      return WebDavStatus(
+        isConnected: true,
+        baseUrl: cfg.baseUrl,
+        username: cfg.username,
+        remoteFileName: cfg.remoteFileName,
+      );
+    });
+  }
+
+  Future<void> saveWebDavConfig(WebDavConfig config) {
+    config.resolveBackupUri();
+    return _serialized(() async {
+      _guardDevice((device) {
+        device.saveDraft(
+          groupId: _webDavKey,
+          text: jsonEncode(config.toJson()),
+        );
+      });
+    });
+  }
+
+  Future<void> clearWebDavConfig() {
+    return _serialized(() async {
+      _guardDevice((device) {
+        device.clearDraft(groupId: _webDavKey);
+      });
+    });
+  }
+
+  Future<BackupExportResult> uploadBackupToWebDav({
+    String? recoveryKeyBase32,
+    Uint8List? personaSeed,
+    int? maxMessagesPerGroup,
+  }) async {
+    final cfg = await _serialized(
+      () async => _guardDevice((d) => _loadWebDavConfig(d)),
+    );
+    if (cfg == null) {
+      throw StateError('WebDAV backup is not configured');
+    }
+    final exported = await exportMeshBackup(
+      recoveryKeyBase32: recoveryKeyBase32,
+      personaSeed: personaSeed,
+      maxMessagesPerGroup: maxMessagesPerGroup,
+    );
+    await WebDavBackupClient().uploadBackup(cfg, exported.meshbakBytes);
+    return exported;
+  }
+
+  Future<Uint8List> downloadBackupFromWebDav(WebDavConfig config) {
+    return WebDavBackupClient().downloadBackup(config);
+  }
+
+  Future<int> importContacts(List<ContactProfile> contacts) {
+    return _serialized(() async {
+      var imported = 0;
+      _guardDevice((device) {
+        final existingByHex = {
+          for (final c in device.loadContacts()) encodeHex(c.personaPk): c,
+        };
+        var totalCount = existingByHex.length;
+        for (final c in contacts) {
+          final pHex = encodeHex(c.personaPk);
+          final existing = existingByHex[pHex];
+          if (existing != null) {
+            final merged = ContactProfile(
+              personaPk: existing.personaPk,
+              displayName: existing.displayName.isNotEmpty
+                  ? existing.displayName
+                  : c.displayName,
+              nickname: existing.nickname ?? c.nickname,
+              notes: existing.notes.isNotEmpty ? existing.notes : c.notes,
+              trustLevel: existing.trustLevel,
+              relayHints: existing.relayHints,
+              knockToken: existing.knockToken,
+            );
+            device.upsertContact(merged);
+            existingByHex[pHex] = merged;
+            imported++;
+          } else {
+            if (totalCount >= ChatDevice.maxContacts) break;
+            final inserted = ContactProfile(
+              personaPk: c.personaPk,
+              displayName: c.displayName,
+              nickname: c.nickname,
+              notes: c.notes,
+              trustLevel: TrustLevel.unverifiedTofu,
+              relayHints: c.relayHints,
+              knockToken: c.knockToken,
+            );
+            device.upsertContact(inserted);
+            existingByHex[pHex] = inserted;
+            totalCount++;
+            imported++;
+          }
+        }
+      });
+      if (imported > 0) {
+        _emit(const ContactsUpdatedEvent());
+      }
+      return imported;
+    });
+  }
+
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -4426,6 +4946,120 @@ class VaultEngine {
     });
   }
 
+  Future<BackupExportResult> exportMeshBackup({
+    String? recoveryKeyBase32,
+    Uint8List? personaSeed,
+    int? maxMessagesPerGroup,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.exportMeshBackup(
+        recoveryKeyBase32: recoveryKeyBase32,
+        personaSeed: personaSeed,
+        maxMessagesPerGroup: maxMessagesPerGroup,
+      );
+    }
+    return _call<BackupExportResult>('exportMeshBackup', {
+      'recoveryKeyBase32': recoveryKeyBase32,
+      'personaSeed': personaSeed,
+      'maxMessagesPerGroup': maxMessagesPerGroup,
+    });
+  }
+
+  Future<
+    ({
+      VaultIdentityInfo identity,
+      BackupRestoreResult summary,
+      Uint8List? restoredPersonaSeed,
+    })
+  >
+  restoreFromMeshBackup({
+    required String dbPath,
+    String? anchorPath,
+    required Uint8List masterKey,
+    required Uint8List p2pSeed,
+    required Uint8List meshbakBytes,
+    required String recoveryKeyBase32,
+    required String displayName,
+    Uint8List? fallbackPersonaSeed,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.restoreFromMeshBackup(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: masterKey,
+        p2pSeed: p2pSeed,
+        meshbakBytes: meshbakBytes,
+        recoveryKeyBase32: recoveryKeyBase32,
+        displayName: displayName,
+        fallbackPersonaSeed: fallbackPersonaSeed,
+      );
+    }
+    return _call<
+      ({
+        VaultIdentityInfo identity,
+        BackupRestoreResult summary,
+        Uint8List? restoredPersonaSeed,
+      })
+    >('restoreFromMeshBackup', {
+      'dbPath': dbPath,
+      'anchorPath': anchorPath,
+      'masterKey': masterKey,
+      'p2pSeed': p2pSeed,
+      'meshbakBytes': meshbakBytes,
+      'recoveryKeyBase32': recoveryKeyBase32,
+      'displayName': displayName,
+      'fallbackPersonaSeed': fallbackPersonaSeed,
+    });
+  }
+
+  Future<WebDavStatus> loadWebDavStatus() async {
+    if (!_isIsolate) return _core!.loadWebDavStatus();
+    return _call<WebDavStatus>('loadWebDavStatus', const {});
+  }
+
+  Future<void> saveWebDavConfig(WebDavConfig config) async {
+    if (!_isIsolate) return _core!.saveWebDavConfig(config);
+    await _call<Object?>('saveWebDavConfig', {'config': config.toJson()});
+  }
+
+  Future<void> clearWebDavConfig() async {
+    if (!_isIsolate) return _core!.clearWebDavConfig();
+    await _call<Object?>('clearWebDavConfig', const {});
+  }
+
+  Future<BackupExportResult> uploadBackupToWebDav({
+    String? recoveryKeyBase32,
+    Uint8List? personaSeed,
+    int? maxMessagesPerGroup,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.uploadBackupToWebDav(
+        recoveryKeyBase32: recoveryKeyBase32,
+        personaSeed: personaSeed,
+        maxMessagesPerGroup: maxMessagesPerGroup,
+      );
+    }
+    return _call<BackupExportResult>('uploadBackupToWebDav', {
+      'recoveryKeyBase32': recoveryKeyBase32,
+      'personaSeed': personaSeed,
+      'maxMessagesPerGroup': maxMessagesPerGroup,
+    });
+  }
+
+  Future<Uint8List> downloadBackupFromWebDav(WebDavConfig config) async {
+    if (!_isIsolate) return _core!.downloadBackupFromWebDav(config);
+    return _call<Uint8List>('downloadBackupFromWebDav', {
+      'config': config.toJson(),
+    });
+  }
+
+  Future<int> importContacts(List<ContactProfile> contacts) async {
+    if (!_isIsolate) return _core!.importContacts(contacts);
+    return _call<int>('importContacts', {
+      'contacts': contacts.map((c) => c.toJson()).toList(growable: false),
+    });
+  }
+
   Future<void> dispose() async {
     if (_disposed || _disposing) return;
     _disposing = true;
@@ -4758,6 +5392,71 @@ Future<Object?> _dispatchIsolateMethod(
       d1PeerId: args['d1PeerId']! as Uint8List,
       personaJoinEpoch: args['personaJoinEpoch']! as int,
       cursor: args['cursor'] as Uint8List?,
+    ),
+    'exportMeshBackup' => () async {
+      final seed = args['personaSeed'] as Uint8List?;
+      try {
+        return await core.exportMeshBackup(
+          recoveryKeyBase32: args['recoveryKeyBase32'] as String?,
+          personaSeed: seed,
+          maxMessagesPerGroup: args['maxMessagesPerGroup'] as int?,
+        );
+      } finally {
+        if (seed != null) zeroizeBytes(seed);
+      }
+    }(),
+    'restoreFromMeshBackup' => () async {
+      final masterKey = args['masterKey']! as Uint8List;
+      final p2pSeed = args['p2pSeed']! as Uint8List;
+      final fallback = args['fallbackPersonaSeed'] as Uint8List?;
+      try {
+        return await core.restoreFromMeshBackup(
+          dbPath: args['dbPath']! as String,
+          anchorPath: args['anchorPath'] as String?,
+          masterKey: masterKey,
+          p2pSeed: p2pSeed,
+          meshbakBytes: args['meshbakBytes']! as Uint8List,
+          recoveryKeyBase32: args['recoveryKeyBase32']! as String,
+          displayName: args['displayName']! as String,
+          fallbackPersonaSeed: fallback,
+        );
+      } finally {
+        zeroizeBytes(masterKey);
+        zeroizeBytes(p2pSeed);
+        if (fallback != null) zeroizeBytes(fallback);
+      }
+    }(),
+    'loadWebDavStatus' => core.loadWebDavStatus(),
+    'saveWebDavConfig' => () async {
+      await core.saveWebDavConfig(
+        WebDavConfig.fromJson(args['config']! as Map<String, Object?>),
+      );
+      return null;
+    }(),
+    'clearWebDavConfig' => () async {
+      await core.clearWebDavConfig();
+      return null;
+    }(),
+    'uploadBackupToWebDav' => () async {
+      final seed = args['personaSeed'] as Uint8List?;
+      try {
+        return await core.uploadBackupToWebDav(
+          recoveryKeyBase32: args['recoveryKeyBase32'] as String?,
+          personaSeed: seed,
+          maxMessagesPerGroup: args['maxMessagesPerGroup'] as int?,
+        );
+      } finally {
+        if (seed != null) zeroizeBytes(seed);
+      }
+    }(),
+    'downloadBackupFromWebDav' => await core.downloadBackupFromWebDav(
+      WebDavConfig.fromJson(args['config']! as Map<String, Object?>),
+    ),
+    'importContacts' => await core.importContacts(
+      (args['contacts']! as List<Object?>)
+          .cast<Map<String, Object?>>()
+          .map(ContactProfile.fromJson)
+          .toList(growable: false),
     ),
     'dispose' => () async {
       await core.dispose();

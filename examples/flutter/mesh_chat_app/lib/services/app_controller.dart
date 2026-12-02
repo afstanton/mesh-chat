@@ -7,10 +7,12 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/formatters.dart';
+import 'contacts_codec.dart';
 import 'keystore_service.dart';
 import 'p2p_transport.dart';
 import 'vault_engine.dart';
 import 'vault_protocol.dart';
+import 'webdav_client.dart';
 
 enum AppLifecyclePhase { loading, onboarding, ready, error }
 
@@ -37,6 +39,7 @@ class AppController extends ChangeNotifier {
   bool _needsDeviceRestart = false;
   bool _hasPassphraseRecovery = false;
   DelegatedEnrollmentRequest? _pendingEnrollment;
+  WebDavStatus _webDavStatus = WebDavStatus.disconnected;
   VaultIdentityInfo? _identity;
   List<GroupSummary> _groups = const [];
   List<ContactView> _contacts = const [];
@@ -53,6 +56,7 @@ class AppController extends ChangeNotifier {
   bool get needsDeviceRestart => _needsDeviceRestart;
   bool get hasPassphraseRecovery => _hasPassphraseRecovery;
   DelegatedEnrollmentRequest? get pendingEnrollment => _pendingEnrollment;
+  WebDavStatus get webDavStatus => _webDavStatus;
   AppTransportMode get transportMode =>
       _identity?.transportMode ?? AppTransportMode.lan;
   Set<AppTransportMode> get availableTransportModes =>
@@ -295,6 +299,7 @@ class AppController extends ChangeNotifier {
       _refreshGroups(),
       _refreshContacts(),
       _refreshPeers(),
+      _refreshWebDavStatus(),
     ]);
     if (_selectedGroupIdHex != null) {
       await _refreshMessages(_selectedGroupIdHex!);
@@ -326,6 +331,13 @@ class AppController extends ChangeNotifier {
     final engine = _engine;
     if (engine == null) return;
     _peers = await engine.discoveredPeers();
+    notifyListeners();
+  }
+
+  Future<void> _refreshWebDavStatus() async {
+    final engine = _engine;
+    if (engine == null) return;
+    _webDavStatus = await engine.loadWebDavStatus();
     notifyListeners();
   }
 
@@ -846,6 +858,164 @@ class AppController extends ChangeNotifier {
     await _refreshGroups();
     return result;
   }
+
+  Future<BackupExportResult> exportMeshBackup({
+    String? recoveryKeyBase32,
+    bool includePersonaSeed = true,
+    int? maxMessagesPerGroup,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    Uint8List? seed;
+    if (includePersonaSeed) {
+      seed = await keystore.readPersonaSeed();
+    }
+    try {
+      return await engine.exportMeshBackup(
+        recoveryKeyBase32: recoveryKeyBase32,
+        personaSeed: seed,
+        maxMessagesPerGroup: maxMessagesPerGroup,
+      );
+    } finally {
+      if (seed != null) zeroizeBytes(seed);
+    }
+  }
+
+  Future<BackupRestoreResult> restoreFromMeshBackup({
+    required Uint8List meshbakBytes,
+    required String recoveryKeyBase32,
+    required String displayName,
+  }) async {
+    final dbPath = await _vaultDbPath();
+    if (await File(dbPath).exists()) {
+      throw StateError(
+        'Cannot restore backup: an encrypted vault already exists.',
+      );
+    }
+    _phase = AppLifecyclePhase.loading;
+    _errorMessage = null;
+    notifyListeners();
+
+    final masterKey = generateRandomBytes(32);
+    final p2pSeed = generateRandomBytes(32);
+    final fallbackSeed = generateRandomBytes(32);
+    Uint8List? restoredSeed;
+    try {
+      await keystore.writeMasterKey(masterKey);
+      await keystore.writeP2pSeed(p2pSeed);
+      await _startEngine();
+      final res = await _engine!.restoreFromMeshBackup(
+        dbPath: dbPath,
+        anchorPath: '$dbPath.anchor',
+        masterKey: masterKey,
+        p2pSeed: p2pSeed,
+        meshbakBytes: meshbakBytes,
+        recoveryKeyBase32: recoveryKeyBase32,
+        displayName: displayName,
+        fallbackPersonaSeed: fallbackSeed,
+      );
+      restoredSeed = res.restoredPersonaSeed;
+      await keystore.writePersonaSeed(restoredSeed ?? fallbackSeed);
+      _identity = res.identity;
+      await _refreshAll();
+      _phase = AppLifecyclePhase.ready;
+      notifyListeners();
+      return res.summary;
+    } catch (e) {
+      await _cleanupPartialVault(dbPath);
+      _errorMessage = e.toString();
+      _phase = AppLifecyclePhase.error;
+      notifyListeners();
+      rethrow;
+    } finally {
+      zeroizeBytes(masterKey);
+      zeroizeBytes(p2pSeed);
+      zeroizeBytes(fallbackSeed);
+      if (restoredSeed != null) zeroizeBytes(restoredSeed);
+    }
+  }
+
+  Future<void> configureWebDav(WebDavConfig config) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    await engine.saveWebDavConfig(config);
+    await _refreshWebDavStatus();
+  }
+
+  Future<void> disconnectWebDav() async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    await engine.clearWebDavConfig();
+    _webDavStatus = WebDavStatus.disconnected;
+    notifyListeners();
+  }
+
+  Future<BackupExportResult> uploadBackupToWebDav({
+    String? recoveryKeyBase32,
+    bool includePersonaSeed = false,
+    int? maxMessagesPerGroup,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    Uint8List? seed;
+    if (includePersonaSeed) {
+      seed = await keystore.readPersonaSeed();
+    }
+    try {
+      return await engine.uploadBackupToWebDav(
+        recoveryKeyBase32: recoveryKeyBase32,
+        personaSeed: seed,
+        maxMessagesPerGroup: maxMessagesPerGroup,
+      );
+    } finally {
+      if (seed != null) zeroizeBytes(seed);
+    }
+  }
+
+  Future<BackupRestoreResult> restoreFromWebDav({
+    required WebDavConfig config,
+    required String recoveryKeyBase32,
+    required String displayName,
+  }) async {
+    final dbPath = await _vaultDbPath();
+    if (await File(dbPath).exists()) {
+      throw StateError(
+        'Cannot restore backup: an encrypted vault already exists.',
+      );
+    }
+    final bytes = await WebDavBackupClient().downloadBackup(config);
+    return restoreFromMeshBackup(
+      meshbakBytes: bytes,
+      recoveryKeyBase32: recoveryKeyBase32,
+      displayName: displayName,
+    );
+  }
+
+  Future<int> importContactsVcf(String vcfContent) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final parsed = ContactsCodec.parseVcf(vcfContent);
+    if (parsed.isEmpty) return 0;
+    final count = await engine.importContacts(parsed);
+    await _refreshContacts();
+    return count;
+  }
+
+  Future<int> importContactsCsv(String csvContent) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final parsed = ContactsCodec.parseCsv(csvContent);
+    if (parsed.isEmpty) return 0;
+    final count = await engine.importContacts(parsed);
+    await _refreshContacts();
+    return count;
+  }
+
+  String exportContactsVcf() =>
+      ContactsCodec.exportVcf(_contacts.map((c) => c.profile).toList());
+
+  String exportContactsCsv() =>
+      ContactsCodec.exportCsv(_contacts.map((c) => c.profile).toList());
 
   Future<void> restartVault() async {
     await _eventSub?.cancel();
