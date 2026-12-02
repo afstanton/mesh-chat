@@ -2223,10 +2223,11 @@ class VaultEngineCore {
       ...peerIds.where((id) => !_connectedPeers.contains(id)),
     ];
 
+    final useDiskChunks = !Platform.isWindows && chunkDir != null;
     final puller = BlobPuller.start(
       pointerCbor: pointerCbor,
-      device: chunkDir == null ? null : device,
-      chunkDir: chunkDir,
+      device: useDiskChunks ? device : null,
+      chunkDir: useDiskChunks ? chunkDir : null,
     );
     try {
       while (!puller.isComplete) {
