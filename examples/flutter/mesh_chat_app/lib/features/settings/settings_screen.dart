@@ -18,7 +18,7 @@ class SettingsScreen extends StatelessWidget {
   String _modeLabel(AppTransportMode mode) => switch (mode) {
     AppTransportMode.lan => 'LAN (mDNS)',
     AppTransportMode.iroh => 'Iroh (Internet P2P)',
-    AppTransportMode.tor => 'Tor (Coming in Stage 3)',
+    AppTransportMode.tor => 'Tor (Arti .onion)',
   };
 
   Future<void> _showPassphraseDialog(BuildContext context) async {
@@ -644,14 +644,16 @@ class SettingsScreen extends StatelessWidget {
                   ),
                   ListTile(
                     leading: const Icon(Icons.lan_outlined),
-                    title: Text(
-                      controller.transportMode == AppTransportMode.iroh
-                          ? 'Iroh Endpoint Address'
-                          : 'LAN Address',
-                    ),
+                    title: Text(switch (controller.transportMode) {
+                      AppTransportMode.lan => 'LAN Address',
+                      AppTransportMode.iroh => 'Iroh Endpoint Address',
+                      AppTransportMode.tor => 'Tor Onion Address',
+                    }),
                     subtitle: Text(
                       identity.p2pLocalAddr.isEmpty
-                          ? 'Not bound'
+                          ? (controller.transportMode == AppTransportMode.tor
+                                ? 'Connecting to Tor…'
+                                : 'Not bound')
                           : identity.p2pLocalAddr,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -711,6 +713,16 @@ class SettingsScreen extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (controller.transportMode == AppTransportMode.tor)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                    child: Text(
+                      'Tor hides your IP address (PeerId is shared across modes). Your .onion address is stored locally and changes after restore.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),

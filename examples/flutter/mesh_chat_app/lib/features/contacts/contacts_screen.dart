@@ -7,6 +7,7 @@ import 'package:qr/qr.dart';
 
 import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
+import '../../services/p2p_transport.dart';
 import '../../services/vault_protocol.dart';
 
 /// Contacts list with My Invite QR/URI generation and Add Contact import.
@@ -453,16 +454,26 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    'Connect on LAN & Start Chat',
-                    style: theme.textTheme.titleMedium,
-                  ),
+                  Text(switch (widget.controller.transportMode) {
+                    AppTransportMode.lan => 'Connect on LAN & Start Chat',
+                    AppTransportMode.iroh => 'Connect via Iroh & Start Chat',
+                    AppTransportMode.tor => 'Connect via Tor & Start Chat',
+                  }, style: theme.textTheme.titleMedium),
                   const SizedBox(height: 8),
                   TextField(
                     controller: _addrController,
                     decoration: InputDecoration(
-                      labelText: 'Peer LAN address (ip:port)',
-                      hintText: '192.168.1.42:54321',
+                      labelText: switch (widget.controller.transportMode) {
+                        AppTransportMode.lan => 'Peer LAN address (ip:port)',
+                        AppTransportMode.iroh => 'Peer Iroh EndpointAddr JSON',
+                        AppTransportMode.tor =>
+                          'Peer Tor address (.onion:port)',
+                      },
+                      hintText: switch (widget.controller.transportMode) {
+                        AppTransportMode.lan => '192.168.1.42:54321',
+                        AppTransportMode.iroh => '{"id":"...","addrs":[...]}',
+                        AppTransportMode.tor => 'a...a.onion:9471',
+                      },
                       errorText: _error,
                     ),
                   ),

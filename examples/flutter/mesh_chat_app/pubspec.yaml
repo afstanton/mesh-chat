@@ -12,7 +12,7 @@ dependencies:
   material_ui: ^1.1.0
   cupertino_icons: ^1.0.8
   mesh_chat_dart: ^0.1.2
-  mesh_chat_p2p_dart: ^0.2.0
+  mesh_chat_p2p_dart: ^0.3.0
   path_provider: ^2.1.6
   path: ^1.9.1
   flutter_secure_storage: ^11.2.0

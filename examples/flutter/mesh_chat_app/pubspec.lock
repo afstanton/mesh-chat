@@ -305,10 +305,10 @@ packages:
     dependency: "direct main"
     description:
       name: mesh_chat_p2p_dart
-      sha256: "06e0d50ae5e181d77205221207ff3bc229afaa06503ea33b3d458577c6225e8c"
+      sha256: ea5b7a35bbd758844bfe55f44725a49be4ce313207141605d8eec1f229de7c9a
       url: "https://pub.dev"
     source: hosted
-    version: "0.2.0"
+    version: "0.3.0"
   meta:
     dependency: transitive
     description:

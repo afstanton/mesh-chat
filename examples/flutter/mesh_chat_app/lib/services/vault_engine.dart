@@ -286,6 +286,8 @@ class VaultEngineCore {
   final Map<String, int> _solicitedWelcomePeers = {};
 
   Future<void> _mutationQueue = Future<void>.value();
+  Future<void> _transportSwitchQueue = Future<void>.value();
+  int _transportEpoch = 0;
   bool _disposed = false;
 
   Stream<VaultEvent> get events => _eventsController.stream;
@@ -299,6 +301,18 @@ class VaultEngineCore {
   Future<T> _serialized<T>(Future<T> Function() op) {
     final completer = Completer<T>();
     _mutationQueue = _mutationQueue.then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<T> _serializedSwitch<T>(Future<T> Function() op) {
+    final completer = Completer<T>();
+    _transportSwitchQueue = _transportSwitchQueue.then((_) async {
       try {
         completer.complete(await op());
       } catch (e, st) {
@@ -805,6 +819,7 @@ class VaultEngineCore {
       try {
         _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
         _vaultDirPath = p.dirname(dbPath);
+        _transportRegistry.setDataDir(_vaultDirPath!);
         final device = ChatDevice.openOrCreate(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -837,6 +852,7 @@ class VaultEngineCore {
       final p2pCopy = Uint8List.fromList(p2pSeed);
       try {
         _vaultDirPath = p.dirname(dbPath);
+        _transportRegistry.setDataDir(_vaultDirPath!);
         final device = ChatDevice.openExisting(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -876,6 +892,7 @@ class VaultEngineCore {
   }
 
   Future<void> _startTransport(Uint8List p2pSeed) async {
+    final epoch = ++_transportEpoch;
     await _p2pSub?.cancel();
     await _transport?.dispose();
     if (_p2pSeed != null) {
@@ -888,27 +905,102 @@ class VaultEngineCore {
         ? _transportFactory(_p2pSeed!)
         : _transportRegistry.create(_transportMode, _p2pSeed!);
     _transport = transport;
+    if (_transportMode == AppTransportMode.tor) {
+      // Keep vault opening offline-first: Arti bootstrap can take up to 120s
+      // or fail without network; run it in the background and fall back to LAN.
+      unawaited(_startTorTransportInBackground(transport, epoch));
+      return;
+    }
     _p2pSub = transport.events.listen(_handleP2pEvent);
     await transport.start();
     _syncAllGroupCommitPeers();
   }
 
+  Future<void> _startTorTransportInBackground(
+    AppP2pTransport transport,
+    int epoch,
+  ) async {
+    try {
+      await transport.start();
+    } catch (_) {
+      await _serialized(() async {
+        await transport.dispose();
+        if (_disposed || _transportEpoch != epoch) return;
+        _p2pSub = null;
+        _transport = null;
+        if (_transportFactory == null &&
+            _transportRegistry.isAvailable(AppTransportMode.lan) &&
+            _p2pSeed != null) {
+          final fallback = _transportRegistry.create(
+            AppTransportMode.lan,
+            Uint8List.fromList(_p2pSeed!),
+          );
+          try {
+            await fallback.start();
+            if (_disposed || _transportEpoch != epoch) {
+              await fallback.dispose();
+              return;
+            }
+            _transport = fallback;
+            _p2pSub = fallback.events.listen(_handleP2pEvent);
+            _transportMode = AppTransportMode.lan;
+            _syncAllGroupCommitPeers();
+          } catch (_) {
+            await fallback.dispose();
+          }
+        }
+        final info = identityInfo();
+        _emit(VaultReadyEvent(info));
+        _emit(const PeersUpdatedEvent());
+      });
+      return;
+    }
+
+    await _serialized(() async {
+      if (_disposed || _transportEpoch != epoch) {
+        await transport.dispose();
+        return;
+      }
+      _p2pSub = transport.events.listen(_handleP2pEvent);
+      _syncAllGroupCommitPeers();
+      final info = identityInfo();
+      _emit(VaultReadyEvent(info));
+      _emit(const PeersUpdatedEvent());
+    });
+  }
+
   Future<VaultIdentityInfo> switchTransportMode(AppTransportMode mode) {
-    return _serialized(() async {
-      if (_transportFactory == null && !_transportRegistry.isAvailable(mode)) {
-        throw UnsupportedError(
-          'Transport mode ${mode.name} is not yet available (Tor/arti is planned for Stage 3)',
+    return _serializedSwitch(() async {
+      final prepared = await _serialized(() async {
+        if (_transportFactory == null &&
+            !_transportRegistry.isAvailable(mode)) {
+          throw UnsupportedError(
+            'Transport mode ${mode.name} is not registered',
+          );
+        }
+        if (mode == _transportMode && _transport != null) {
+          return (alreadyActive: identityInfo(), transport: null, epoch: 0);
+        }
+        final seed = _p2pSeed;
+        if (seed == null) {
+          throw const DisposedException('Vault transport is not initialized');
+        }
+        final seedCopy = Uint8List.fromList(seed);
+        final newTransport = _transportFactory != null
+            ? _transportFactory(seedCopy)
+            : _transportRegistry.create(mode, seedCopy);
+        zeroizeBytes(seedCopy);
+        return (
+          alreadyActive: null,
+          transport: newTransport,
+          epoch: _transportEpoch,
         );
+      });
+
+      if (prepared.alreadyActive != null) {
+        return prepared.alreadyActive!;
       }
-      final seed = _p2pSeed;
-      if (seed == null) {
-        throw const DisposedException('Vault transport is not initialized');
-      }
-      final seedCopy = Uint8List.fromList(seed);
-      final newTransport = _transportFactory != null
-          ? _transportFactory(seedCopy)
-          : _transportRegistry.create(mode, seedCopy);
-      zeroizeBytes(seedCopy);
+      final newTransport = prepared.transport!;
       try {
         await newTransport.start();
       } catch (_) {
@@ -916,20 +1008,27 @@ class VaultEngineCore {
         rethrow;
       }
 
-      await _p2pSub?.cancel();
-      await _transport?.dispose();
-      _discoveredAddrsByPeer.clear();
-      _connectedPeers.clear();
-      _transport = newTransport;
-      _p2pSub = newTransport.events.listen(_handleP2pEvent);
-      _transportMode = mode;
-      _guardDevice(_saveAppIndex);
-      _syncAllGroupCommitPeers();
+      return _serialized(() async {
+        if (_disposed || _transportEpoch != prepared.epoch) {
+          await newTransport.dispose();
+          throw const DisposedException('Transport switch superseded');
+        }
+        _transportEpoch++;
+        await _p2pSub?.cancel();
+        await _transport?.dispose();
+        _discoveredAddrsByPeer.clear();
+        _connectedPeers.clear();
+        _transport = newTransport;
+        _p2pSub = newTransport.events.listen(_handleP2pEvent);
+        _transportMode = mode;
+        _guardDevice(_saveAppIndex);
+        _syncAllGroupCommitPeers();
 
-      final info = identityInfo();
-      _emit(VaultReadyEvent(info));
-      _emit(const PeersUpdatedEvent());
-      return info;
+        final info = identityInfo();
+        _emit(VaultReadyEvent(info));
+        _emit(const PeersUpdatedEvent());
+        return info;
+      });
     });
   }
 
@@ -3246,6 +3345,7 @@ class VaultEngineCore {
       try {
         _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
         _vaultDirPath = p.dirname(dbPath);
+        _transportRegistry.setDataDir(_vaultDirPath!);
         final device = ChatDevice.openWithAuthorization(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -4120,6 +4220,7 @@ class VaultEngineCore {
 
         _displayName = displayName.trim().isEmpty ? 'Me' : displayName.trim();
         _vaultDirPath = p.dirname(dbPath);
+        _transportRegistry.setDataDir(_vaultDirPath!);
         final device = ChatDevice.openOrCreate(
           dbPath: dbPath,
           anchorPath: anchorPath,
@@ -4331,6 +4432,7 @@ class VaultEngineCore {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _transportEpoch++;
     for (final pending in _pendingBootstraps.values) {
       if (!pending.completer.isCompleted) {
         pending.completer.completeError(

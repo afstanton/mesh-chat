@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
+import 'package:path/path.dart' as p;
 
 import '../core/app_config.dart';
 import '../core/formatters.dart';
@@ -70,12 +72,18 @@ typedef AppTransportFactory = AppP2pTransport Function(Uint8List p2pSeed);
 class AppTransportRegistry {
   AppTransportRegistry();
 
-  /// Creates a registry pre-populated with Stage 1 (`lan`) and Stage 2 (`iroh`).
-  ///
-  /// Stage 3 (`tor`) remains unregistered until `arti` is wired in, or can be
-  /// registered in tests/plugins via [register].
+  String? _dataDir;
+
+  /// Sets the vault data directory used by Stage 3 Tor (`arti`) state/cache.
+  void setDataDir(String dir) {
+    _dataDir = dir;
+  }
+
+  /// Creates a registry pre-populated with Stage 1 (`lan`), Stage 2 (`iroh`),
+  /// and Stage 3 (`tor`).
   factory AppTransportRegistry.defaults({
     List<String> irohRelayUrls = const [],
+    String? dataDir,
   }) {
     final effectiveRelays = irohRelayUrls.isNotEmpty
         ? irohRelayUrls
@@ -85,7 +93,7 @@ class AppTransportRegistry {
               .where((s) => s.isNotEmpty)
               .toList();
 
-    final registry = AppTransportRegistry();
+    final registry = AppTransportRegistry().._dataDir = dataDir;
     registry.register(
       AppTransportMode.lan,
       (seed) => LanAppP2pTransport(seed: seed),
@@ -100,6 +108,19 @@ class AppTransportRegistry {
         customRelayUrls: effectiveRelays,
       ),
     );
+    registry.register(AppTransportMode.tor, (seed) {
+      final baseDir = registry._dataDir;
+      if (baseDir == null || baseDir.isEmpty) {
+        throw StateError(
+          'Tor transport requires a persistent vault data directory (call setDataDir first)',
+        );
+      }
+      return TorAppP2pTransport(
+        seed: seed,
+        stateDir: p.join(baseDir, 'tor_state'),
+        cacheDir: p.join(baseDir, 'tor_cache'),
+      );
+    });
     return registry;
   }
 
@@ -117,9 +138,7 @@ class AppTransportRegistry {
   AppP2pTransport create(AppTransportMode mode, Uint8List p2pSeed) {
     final factory = _factories[mode];
     if (factory == null) {
-      throw UnsupportedError(
-        'Transport mode ${mode.name} is not yet available (Tor/arti is planned for Stage 3)',
-      );
+      throw UnsupportedError('Transport mode ${mode.name} is not registered');
     }
     return factory(p2pSeed);
   }
@@ -362,6 +381,168 @@ class IrohAppP2pTransport implements AppP2pTransport {
   @override
   Future<void> shutdown() async {
     if (!_started) return;
+    _started = false;
+  }
+
+  @override
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _started = false;
+    _disposed = true;
+    _transport.dispose();
+  }
+}
+
+/// Production Stage 3 anonymous Tor (`arti`) transport backed by
+/// `mesh_chat_p2p_dart`.
+class TorAppP2pTransport implements AppP2pTransport {
+  TorAppP2pTransport({
+    required Uint8List seed,
+    required String stateDir,
+    required String cacheDir,
+    int onionPort = TorP2pTransport.defaultOnionPort,
+    String hsNickname = 'mesh-chat',
+    int connectTimeoutSecs = 60,
+    this.startTimeout = TorP2pTransport.defaultStartTimeout,
+  }) : _transport = _createTransport(
+         seed: seed,
+         stateDir: stateDir,
+         cacheDir: cacheDir,
+         onionPort: onionPort,
+         hsNickname: hsNickname,
+         connectTimeoutSecs: connectTimeoutSecs,
+       ) {
+    _peerId = _transport.peerId;
+  }
+
+  static TorP2pTransport _createTransport({
+    required Uint8List seed,
+    required String stateDir,
+    required String cacheDir,
+    required int onionPort,
+    required String hsNickname,
+    required int connectTimeoutSecs,
+  }) {
+    Directory(stateDir).createSync(recursive: true);
+    Directory(cacheDir).createSync(recursive: true);
+    return TorP2pTransport.create(
+      seed: seed,
+      stateDir: stateDir,
+      cacheDir: cacheDir,
+      onionPort: onionPort,
+      hsNickname: hsNickname,
+      connectTimeoutSecs: connectTimeoutSecs,
+    );
+  }
+
+  final TorP2pTransport _transport;
+  final Duration startTimeout;
+  late final Uint8List _peerId;
+  bool _started = false;
+  bool _disposed = false;
+
+  @override
+  AppTransportMode get mode => AppTransportMode.tor;
+
+  @override
+  Set<TransportCapability> get capabilities => const {
+    TransportCapability.onionRouting,
+    TransportCapability.commitFetch,
+    TransportCapability.groupCommitAuth,
+  };
+
+  @override
+  Uint8List get peerId => Uint8List.fromList(_peerId);
+
+  @override
+  String get localAddr =>
+      _started && !_disposed ? (_transport.localOnionAddr ?? '') : '';
+
+  @override
+  String get endpointIdLabel {
+    if (_started && !_disposed) {
+      final addr = _transport.localOnionAddr;
+      if (addr != null && addr.isNotEmpty) return addr;
+    }
+    return encodeHex(_peerId);
+  }
+
+  @override
+  Stream<P2pEvent> get events => _transport.events;
+
+  @override
+  Future<void> start() async {
+    if (_disposed || _started) return;
+    await _transport.start(timeout: startTimeout);
+    _started = true;
+  }
+
+  @override
+  Future<Uint8List> connect(String addr, {Uint8List? expectedPeerId}) {
+    return _transport.connect(addr, expectedPeerId: expectedPeerId);
+  }
+
+  @override
+  Future<void> sendFrame({
+    required Uint8List peerId,
+    required Uint8List frame,
+  }) {
+    return _transport.sendFrame(peerId: peerId, frame: frame);
+  }
+
+  @override
+  void grantCredits({
+    required int generation,
+    required int frames,
+    required int bytes,
+  }) {
+    _transport.grantCredits(
+      generation: generation,
+      frames: frames,
+      bytes: bytes,
+    );
+  }
+
+  @override
+  void cacheCommit({
+    required Uint8List groupId,
+    required int epoch,
+    required Uint8List commitBytes,
+    int? now,
+  }) {
+    _transport.cacheCommit(
+      groupId: groupId,
+      epoch: epoch,
+      commitBytes: commitBytes,
+      now: now,
+    );
+  }
+
+  @override
+  void setGroupCommitPeers({
+    required Uint8List groupId,
+    required List<Uint8List> peerIds,
+  }) {
+    _transport.setGroupCommitPeers(groupId: groupId, peerIds: peerIds);
+  }
+
+  @override
+  Future<List<CommitEntry>> fetchCommits({
+    required Uint8List peerId,
+    required Uint8List groupId,
+    required int fromEpoch,
+  }) {
+    return _transport.fetchCommits(
+      peerId: peerId,
+      groupId: groupId,
+      fromEpoch: fromEpoch,
+    );
+  }
+
+  @override
+  Future<void> shutdown() async {
+    if (!_started || _disposed) return;
+    _transport.shutdown();
     _started = false;
   }
 
