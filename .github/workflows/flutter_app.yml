@@ -11,6 +11,7 @@ on:
     paths:
       - 'examples/flutter/mesh_chat_app/**'
       - '.github/workflows/flutter_app.yml'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
