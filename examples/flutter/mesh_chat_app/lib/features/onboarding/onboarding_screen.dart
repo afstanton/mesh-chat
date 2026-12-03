@@ -1,11 +1,11 @@
-import 'dart:io';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
 import '../../core/app_config.dart';
 import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
+import '../../services/file_picker_service.dart';
 import '../../services/webdav_client.dart';
 
 /// First-run onboarding screen creating a local encrypted vault and identity.
@@ -173,164 +173,13 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 
   Future<void> _restoreFromBackup() async {
     if (_submitting) return;
-    final pathController = TextEditingController();
-    final keyController = TextEditingController();
-    final urlController = TextEditingController();
-    final userController = TextEditingController();
-    final passController = TextEditingController();
-    final fileController = TextEditingController(text: 'mesh_chat.meshbak');
-    var useWebDav = false;
-    var restoring = false;
-    String? errorText;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Restore from Encrypted Backup'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(
-                        value: false,
-                        label: Text('Local .meshbak'),
-                      ),
-                      ButtonSegment(value: true, label: Text('WebDAV')),
-                    ],
-                    selected: {useWebDav},
-                    onSelectionChanged: restoring
-                        ? null
-                        : (val) => setDialogState(() {
-                            useWebDav = val.first;
-                            errorText = null;
-                          }),
-                  ),
-                  const SizedBox(height: 12),
-                  if (!useWebDav)
-                    TextField(
-                      controller: pathController,
-                      decoration: const InputDecoration(
-                        labelText: 'Path to .meshbak file',
-                        hintText: '/path/to/mesh_chat.meshbak',
-                      ),
-                    )
-                  else ...[
-                    TextField(
-                      controller: urlController,
-                      decoration: const InputDecoration(
-                        labelText: 'WebDAV URL',
-                        hintText: 'https://cloud.example.com/remote.php/dav/files/user',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: userController,
-                      decoration: const InputDecoration(labelText: 'Username'),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: passController,
-                      obscureText: true,
-                      decoration: const InputDecoration(labelText: 'Password'),
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: fileController,
-                      decoration: const InputDecoration(
-                        labelText: 'Remote file name',
-                        hintText: 'mesh_chat.meshbak',
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: keyController,
-                    maxLines: 2,
-                    decoration: InputDecoration(
-                      labelText: 'Recovery Key (Base32)',
-                      errorText: errorText,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Note: restores contacts, preferences, and an archived copy of chat history.',
-                    style: Theme.of(ctx).textTheme.bodySmall,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: restoring ? null : () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: restoring
-                  ? null
-                  : () async {
-                      setDialogState(() {
-                        restoring = true;
-                        errorText = null;
-                      });
-                      try {
-                        if (useWebDav) {
-                          await widget.controller.restoreFromWebDav(
-                            config: WebDavConfig(
-                              baseUrl: urlController.text,
-                              username: userController.text,
-                              password: passController.text,
-                              remoteFileName: fileController.text,
-                            ),
-                            recoveryKeyBase32: keyController.text,
-                            displayName: _nameController.text,
-                          );
-                        } else {
-                          final file = File(pathController.text.trim());
-                          if (!await file.exists()) {
-                            throw const FileSystemException(
-                              'Backup file does not exist',
-                            );
-                          }
-                          final bytes = await file.readAsBytes();
-                          await widget.controller.restoreFromMeshBackup(
-                            meshbakBytes: bytes,
-                            recoveryKeyBase32: keyController.text,
-                            displayName: _nameController.text,
-                          );
-                        }
-                        if (ctx.mounted) Navigator.of(ctx).pop();
-                      } catch (e) {
-                        setDialogState(() {
-                          restoring = false;
-                          errorText = e.toString();
-                        });
-                      }
-                    },
-              child: restoring
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Restore'),
-            ),
-          ],
-        ),
+      builder: (_) => _RestoreBackupDialog(
+        controller: widget.controller,
+        displayName: _nameController.text,
       ),
     );
-    pathController.dispose();
-    keyController.dispose();
-    urlController.dispose();
-    userController.dispose();
-    passController.dispose();
-    fileController.dispose();
   }
 
   @override
@@ -425,6 +274,209 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _RestoreBackupDialog extends StatefulWidget {
+  const _RestoreBackupDialog({
+    required this.controller,
+    required this.displayName,
+  });
+
+  final AppController controller;
+  final String displayName;
+
+  @override
+  State<_RestoreBackupDialog> createState() => _RestoreBackupDialogState();
+}
+
+class _RestoreBackupDialogState extends State<_RestoreBackupDialog> {
+  final _keyController = TextEditingController();
+  final _urlController = TextEditingController();
+  final _userController = TextEditingController();
+  final _passController = TextEditingController();
+  final _fileController = TextEditingController(text: 'mesh_chat.meshbak');
+  PickedFileData? _selectedBackup;
+  var _useWebDav = false;
+  var _restoring = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _keyController.dispose();
+    _urlController.dispose();
+    _userController.dispose();
+    _passController.dispose();
+    _fileController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Restore from Encrypted Backup'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(value: false, label: Text('Local File')),
+                  ButtonSegment(value: true, label: Text('WebDAV')),
+                ],
+                selected: {_useWebDav},
+                onSelectionChanged: _restoring
+                    ? null
+                    : (v) => setState(() {
+                        _useWebDav = v.first;
+                        _errorText = null;
+                      }),
+              ),
+              const SizedBox(height: 12),
+              if (!_useWebDav)
+                OutlinedButton.icon(
+                  onPressed: _restoring
+                      ? null
+                      : () async {
+                          try {
+                            final picked = await widget.controller.filePicker
+                                .openBytes(
+                                  maxBytes: RecoveryKey.maxBackupBytes,
+                                  dialogTitle: 'Select Encrypted Backup',
+                                  extensions: const ['meshbak'],
+                                  uniformTypeIdentifiers: const [
+                                    'public.data',
+                                    'public.item',
+                                  ],
+                                  typeLabel: 'Mesh Chat Backup',
+                                );
+                            if (picked != null && mounted) {
+                              setState(() {
+                                _selectedBackup = picked;
+                                _errorText = null;
+                              });
+                            }
+                          } catch (e) {
+                            if (mounted) {
+                              setState(() => _errorText = e.toString());
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.folder_open, size: 18),
+                  label: Text(
+                    _selectedBackup == null
+                        ? 'Choose .meshbak file'
+                        : 'Selected: ${_selectedBackup!.name}',
+                  ),
+                )
+              else ...[
+                TextField(
+                  controller: _urlController,
+                  decoration: const InputDecoration(
+                    labelText: 'WebDAV URL',
+                    hintText:
+                        'https://cloud.example.com/remote.php/dav/files/user',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _userController,
+                  decoration: const InputDecoration(labelText: 'Username'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _passController,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: 'Password'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _fileController,
+                  decoration: const InputDecoration(
+                    labelText: 'Remote file name',
+                    hintText: 'mesh_chat.meshbak',
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              TextField(
+                controller: _keyController,
+                maxLines: 2,
+                decoration: InputDecoration(
+                  labelText: 'Recovery Key (Base32)',
+                  errorText: _errorText,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Note: restores contacts, preferences, and an archived copy of chat history.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _restoring ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _restoring
+              ? null
+              : () async {
+                  if (!_useWebDav && _selectedBackup == null) {
+                    setState(
+                      () => _errorText = 'Select a .meshbak backup file',
+                    );
+                    return;
+                  }
+                  setState(() {
+                    _restoring = true;
+                    _errorText = null;
+                  });
+                  try {
+                    if (_useWebDav) {
+                      await widget.controller.restoreFromWebDav(
+                        config: WebDavConfig(
+                          baseUrl: _urlController.text,
+                          username: _userController.text,
+                          password: _passController.text,
+                          remoteFileName: _fileController.text,
+                        ),
+                        recoveryKeyBase32: _keyController.text,
+                        displayName: widget.displayName,
+                      );
+                    } else {
+                      await widget.controller.restoreFromMeshBackup(
+                        meshbakBytes: _selectedBackup!.bytes,
+                        recoveryKeyBase32: _keyController.text,
+                        displayName: widget.displayName,
+                      );
+                    }
+                    if (context.mounted) Navigator.of(context).pop();
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() {
+                        _restoring = false;
+                        _errorText = e.toString();
+                      });
+                    }
+                  }
+                },
+          child: _restoring
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Restore'),
+        ),
+      ],
     );
   }
 }

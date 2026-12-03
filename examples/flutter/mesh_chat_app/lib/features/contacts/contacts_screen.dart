@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:qr/qr.dart';
 
 import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
+import '../../services/contacts_codec.dart';
 import '../../services/p2p_transport.dart';
 import '../../services/vault_protocol.dart';
 
@@ -123,102 +125,13 @@ class ContactsListView extends StatelessWidget {
   }
 
   Future<void> _showImportExportContacts(BuildContext context) async {
-    final textCtrl = TextEditingController();
-    var isCsv = false;
-    String? errorText;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Import / Export Contacts'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('vCard (.vcf)')),
-                      ButtonSegment(value: true, label: Text('CSV')),
-                    ],
-                    selected: {isCsv},
-                    onSelectionChanged: (val) => setDialogState(() {
-                      isCsv = val.first;
-                      errorText = null;
-                    }),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: textCtrl,
-                    minLines: 4,
-                    maxLines: 8,
-                    decoration: InputDecoration(
-                      labelText: isCsv
-                          ? 'CSV (display_name,persona_pk_hex,nickname,notes)'
-                          : 'vCard content (BEGIN:VCARD...)',
-                      errorText: errorText,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      onPressed: () {
-                        final exported = isCsv
-                            ? controller.exportContactsCsv()
-                            : controller.exportContactsVcf();
-                        Clipboard.setData(ClipboardData(text: exported));
-                        ScaffoldMessenger.of(ctx).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              isCsv
-                                  ? 'Contacts CSV copied'
-                                  : 'Contacts VCF copied',
-                            ),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.copy, size: 16),
-                      label: Text(
-                        isCsv ? 'Copy CSV Export' : 'Copy VCF Export',
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () async {
-                try {
-                  final count = isCsv
-                      ? await controller.importContactsCsv(textCtrl.text)
-                      : await controller.importContactsVcf(textCtrl.text);
-                  if (ctx.mounted) Navigator.of(ctx).pop();
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Imported $count contacts')),
-                    );
-                  }
-                } catch (e) {
-                  setDialogState(() => errorText = e.toString());
-                }
-              },
-              child: const Text('Import'),
-            ),
-          ],
-        ),
+      builder: (_) => _ImportExportContactsDialog(
+        controller: controller,
+        hostContext: context,
       ),
     );
-    textCtrl.dispose();
   }
 
   @override
@@ -531,4 +444,212 @@ class _QrCodePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _QrCodePainter oldDelegate) =>
       oldDelegate.data != data;
+}
+
+class _ImportExportContactsDialog extends StatefulWidget {
+  const _ImportExportContactsDialog({
+    required this.controller,
+    required this.hostContext,
+  });
+
+  final AppController controller;
+  final BuildContext hostContext;
+
+  @override
+  State<_ImportExportContactsDialog> createState() =>
+      _ImportExportContactsDialogState();
+}
+
+class _ImportExportContactsDialogState
+    extends State<_ImportExportContactsDialog> {
+  final _textCtrl = TextEditingController();
+  var _isCsv = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Import / Export Contacts'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment(value: false, label: Text('vCard (.vcf)')),
+                  ButtonSegment(value: true, label: Text('CSV')),
+                ],
+                selected: {_isCsv},
+                onSelectionChanged: (val) => setState(() {
+                  _isCsv = val.first;
+                  _errorText = null;
+                }),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _textCtrl,
+                minLines: 4,
+                maxLines: 8,
+                decoration: InputDecoration(
+                  labelText: _isCsv
+                      ? 'CSV (display_name,persona_pk_hex,nickname,notes)'
+                      : 'vCard content (BEGIN:VCARD...)',
+                  errorText: _errorText,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  TextButton.icon(
+                    onPressed: () {
+                      final exported = _isCsv
+                          ? widget.controller.exportContactsCsv()
+                          : widget.controller.exportContactsVcf();
+                      Clipboard.setData(ClipboardData(text: exported));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            _isCsv
+                                ? 'Contacts CSV copied'
+                                : 'Contacts VCF copied',
+                          ),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: Text(_isCsv ? 'Copy CSV Export' : 'Copy VCF Export'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        final savedPath = await widget.controller.filePicker
+                            .saveBytes(
+                              buildBytes: () {
+                                final exported = _isCsv
+                                    ? widget.controller.exportContactsCsv()
+                                    : widget.controller.exportContactsVcf();
+                                return Uint8List.fromList(
+                                  utf8.encode(exported),
+                                );
+                              },
+                              suggestedName: _isCsv
+                                  ? 'contacts.csv'
+                                  : 'contacts.vcf',
+                              dialogTitle: _isCsv
+                                  ? 'Save Contacts CSV'
+                                  : 'Save Contacts VCF',
+                              extensions: [_isCsv ? 'csv' : 'vcf'],
+                              uniformTypeIdentifiers: _isCsv
+                                  ? const [
+                                      'public.comma-separated-values-text',
+                                      'public.plain-text',
+                                    ]
+                                  : const ['public.vcard', 'public.text'],
+                              mimeTypes: _isCsv
+                                  ? const ['text/csv', 'text/plain']
+                                  : const ['text/vcard', 'text/x-vcard'],
+                              typeLabel: _isCsv
+                                  ? 'CSV Contacts'
+                                  : 'vCard Contacts',
+                            );
+                        if (savedPath != null && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('Saved contacts to $savedPath'),
+                            ),
+                          );
+                        }
+                      } catch (e) {
+                        if (mounted) setState(() => _errorText = e.toString());
+                      }
+                    },
+                    icon: const Icon(Icons.save_alt, size: 16),
+                    label: const Text('Save File'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        final picked = await widget.controller.filePicker
+                            .openBytes(
+                              maxBytes: ContactsCodec.maxImportBytes,
+                              dialogTitle: _isCsv
+                                  ? 'Import Contacts CSV'
+                                  : 'Import Contacts VCF',
+                              extensions: [_isCsv ? 'csv' : 'vcf'],
+                              uniformTypeIdentifiers: _isCsv
+                                  ? const [
+                                      'public.comma-separated-values-text',
+                                      'public.plain-text',
+                                    ]
+                                  : const ['public.vcard', 'public.text'],
+                              mimeTypes: _isCsv
+                                  ? const ['text/csv', 'text/plain']
+                                  : const ['text/vcard', 'text/x-vcard'],
+                              typeLabel: _isCsv
+                                  ? 'CSV Contacts'
+                                  : 'vCard Contacts',
+                            );
+                        if (picked == null) return;
+                        final raw = utf8.decode(picked.bytes);
+                        final count = _isCsv
+                            ? await widget.controller.importContactsCsv(raw)
+                            : await widget.controller.importContactsVcf(raw);
+                        if (context.mounted) Navigator.of(context).pop();
+                        if (widget.hostContext.mounted) {
+                          ScaffoldMessenger.of(widget.hostContext).showSnackBar(
+                            SnackBar(content: Text('Imported $count contacts')),
+                          );
+                        }
+                      } on FormatException catch (e) {
+                        if (mounted) setState(() => _errorText = e.message);
+                      } catch (e) {
+                        if (mounted) setState(() => _errorText = e.toString());
+                      }
+                    },
+                    icon: const Icon(Icons.folder_open, size: 16),
+                    label: const Text('Import from File'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            try {
+              final count = _isCsv
+                  ? await widget.controller.importContactsCsv(_textCtrl.text)
+                  : await widget.controller.importContactsVcf(_textCtrl.text);
+              if (context.mounted) Navigator.of(context).pop();
+              if (widget.hostContext.mounted) {
+                ScaffoldMessenger.of(widget.hostContext).showSnackBar(
+                  SnackBar(content: Text('Imported $count contacts')),
+                );
+              }
+            } catch (e) {
+              if (mounted) setState(() => _errorText = e.toString());
+            }
+          },
+          child: const Text('Import'),
+        ),
+      ],
+    );
+  }
 }

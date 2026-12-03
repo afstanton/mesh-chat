@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/formatters.dart';
 import 'contacts_codec.dart';
+import 'file_picker_service.dart';
 import 'keystore_service.dart';
 import 'p2p_transport.dart';
 import 'vault_engine.dart';
@@ -23,11 +24,14 @@ class AppController extends ChangeNotifier {
     required this.keystore,
     Future<VaultEngine> Function()? engineFactory,
     Future<Directory> Function()? supportDirProvider,
+    AppFilePicker? filePicker,
   }) : _engineFactory = engineFactory ?? VaultEngine.spawn,
        _supportDirProvider =
-           supportDirProvider ?? getApplicationSupportDirectory;
+           supportDirProvider ?? getApplicationSupportDirectory,
+       filePicker = filePicker ?? const NativeAppFilePicker();
 
   final KeystoreService keystore;
+  final AppFilePicker filePicker;
   final Future<VaultEngine> Function() _engineFactory;
   final Future<Directory> Function() _supportDirProvider;
 

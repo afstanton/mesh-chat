@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -250,144 +248,10 @@ class SettingsScreen extends StatelessWidget {
   }
 
   Future<void> _showExportBackupDialog(BuildContext context) async {
-    final pathController = TextEditingController();
-    final keyController = TextEditingController();
-    BackupExportResult? exported;
-    String? errorText;
-    var includePersonaSeed = true;
-    var exporting = false;
-
     await showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: const Text('Export Encrypted Backup (.meshbak)'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: pathController,
-                    decoration: InputDecoration(
-                      labelText: 'Destination .meshbak file path',
-                      hintText: '/path/to/mesh_chat.meshbak',
-                      errorText: errorText,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: keyController,
-                    decoration: const InputDecoration(
-                      labelText: 'Recovery Key (Base32, optional to reuse)',
-                      hintText: 'Leave blank to generate a new key',
-                    ),
-                  ),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    value: includePersonaSeed,
-                    onChanged: exporting
-                        ? null
-                        : (v) => setState(() => includePersonaSeed = v ?? true),
-                    title: const Text('Include persona identity key'),
-                    subtitle: const Text(
-                      'Required to restore your exact persona; keep backup & key strictly private.',
-                    ),
-                  ),
-                  if (exported != null) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      'Exported ${exported!.contactsCount} contacts, '
-                      '${exported!.groupsCount} groups, '
-                      '${exported!.messagesCount} messages.',
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'Save this Recovery Key safely (required to restore):',
-                      style: TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 6),
-                    SelectableText(
-                      exported!.recoveryKeyBase32,
-                      style: Theme.of(ctx).textTheme.bodySmall,
-                    ),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: () {
-                          Clipboard.setData(
-                            ClipboardData(text: exported!.recoveryKeyBase32),
-                          );
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            const SnackBar(
-                              content: Text('Recovery key copied'),
-                            ),
-                          );
-                        },
-                        icon: const Icon(Icons.copy, size: 16),
-                        label: const Text('Copy recovery key'),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Close'),
-            ),
-            FilledButton(
-              onPressed: exporting
-                  ? null
-                  : () async {
-                      final dest = pathController.text.trim();
-                      if (dest.isEmpty) {
-                        setState(() => errorText = 'Enter a file path');
-                        return;
-                      }
-                      setState(() {
-                        exporting = true;
-                        errorText = null;
-                      });
-                      try {
-                        final res = await controller.exportMeshBackup(
-                          recoveryKeyBase32: keyController.text.trim().isEmpty
-                              ? null
-                              : keyController.text.trim(),
-                          includePersonaSeed: includePersonaSeed,
-                        );
-                        await File(dest)
-                            .writeAsBytes(res.meshbakBytes, flush: true);
-                        setState(() {
-                          exporting = false;
-                          exported = res;
-                        });
-                      } catch (e) {
-                        setState(() {
-                          exporting = false;
-                          errorText = e.toString();
-                        });
-                      }
-                    },
-              child: exporting
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Export'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => _ExportBackupDialog(controller: controller),
     );
-    pathController.dispose();
-    keyController.dispose();
   }
 
   Future<void> _showWebDavConfigDialog(BuildContext context) async {
@@ -887,6 +751,177 @@ class SettingsScreen extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ExportBackupDialog extends StatefulWidget {
+  const _ExportBackupDialog({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_ExportBackupDialog> createState() => _ExportBackupDialogState();
+}
+
+class _ExportBackupDialogState extends State<_ExportBackupDialog> {
+  final _keyController = TextEditingController();
+  BackupExportResult? _exported;
+  String? _savedPath;
+  String? _errorText;
+  var _includePersonaSeed = true;
+  var _exporting = false;
+
+  @override
+  void dispose() {
+    _keyController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Export Encrypted Backup (.meshbak)'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _keyController,
+                decoration: const InputDecoration(
+                  labelText: 'Recovery Key (Base32, optional to reuse)',
+                  hintText: 'Leave blank to generate a new key',
+                ),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _includePersonaSeed,
+                onChanged: _exporting
+                    ? null
+                    : (v) => setState(() => _includePersonaSeed = v ?? true),
+                title: const Text('Include persona identity key'),
+                subtitle: const Text(
+                  'Required to restore your exact persona; keep backup & key strictly private.',
+                ),
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _errorText!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+              if (_exported != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'Exported ${_exported!.contactsCount} contacts, '
+                  '${_exported!.groupsCount} groups, '
+                  '${_exported!.messagesCount} messages.',
+                ),
+                if (_savedPath != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Saved to $_savedPath',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
+                const SizedBox(height: 8),
+                const Text(
+                  'Save this Recovery Key safely (required to restore):',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                SelectableText(
+                  _exported!.recoveryKeyBase32,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(text: _exported!.recoveryKeyBase32),
+                      );
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Recovery key copied')),
+                      );
+                    },
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('Copy recovery key'),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+        FilledButton(
+          onPressed: _exporting
+              ? null
+              : () async {
+                  setState(() {
+                    _exporting = true;
+                    _errorText = null;
+                  });
+                  try {
+                    BackupExportResult? pendingResult;
+                    final dest = await widget.controller.filePicker.saveBytes(
+                      suggestedName: 'mesh_chat.meshbak',
+                      dialogTitle: 'Save Encrypted Backup',
+                      extensions: const ['meshbak'],
+                      uniformTypeIdentifiers: const [
+                        'public.data',
+                        'public.item',
+                      ],
+                      typeLabel: 'Mesh Chat Backup',
+                      buildBytes: () async {
+                        final res = await widget.controller.exportMeshBackup(
+                          recoveryKeyBase32: _keyController.text.trim().isEmpty
+                              ? null
+                              : _keyController.text.trim(),
+                          includePersonaSeed: _includePersonaSeed,
+                        );
+                        pendingResult = res;
+                        return res.meshbakBytes;
+                      },
+                    );
+                    if (!mounted) return;
+                    if (dest == null) {
+                      setState(() => _exporting = false);
+                      return;
+                    }
+                    setState(() {
+                      _exporting = false;
+                      _exported = pendingResult;
+                      _savedPath = dest;
+                    });
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() {
+                        _exporting = false;
+                        _errorText = e.toString();
+                      });
+                    }
+                  }
+                },
+          child: _exporting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Export'),
+        ),
+      ],
     );
   }
 }
