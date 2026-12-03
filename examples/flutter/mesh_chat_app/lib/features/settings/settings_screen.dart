@@ -652,7 +652,7 @@ class SettingsScreen extends StatelessWidget {
                     subtitle: Text(
                       identity.p2pLocalAddr.isEmpty
                           ? (controller.transportMode == AppTransportMode.tor
-                                ? 'Connecting to Tor…'
+                                ? 'Tor offline / connecting…'
                                 : 'Not bound')
                           : identity.p2pLocalAddr,
                       maxLines: 2,

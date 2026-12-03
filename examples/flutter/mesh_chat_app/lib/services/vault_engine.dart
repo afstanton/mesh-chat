@@ -926,29 +926,11 @@ class VaultEngineCore {
       await _serialized(() async {
         await transport.dispose();
         if (_disposed || _transportEpoch != epoch) return;
+        // Fail closed: never silently fall back to LAN when the user selected
+        // Tor, so an identity associated with an onion service is not advertised
+        // on the local network without explicit user action.
         _p2pSub = null;
         _transport = null;
-        if (_transportFactory == null &&
-            _transportRegistry.isAvailable(AppTransportMode.lan) &&
-            _p2pSeed != null) {
-          final fallback = _transportRegistry.create(
-            AppTransportMode.lan,
-            Uint8List.fromList(_p2pSeed!),
-          );
-          try {
-            await fallback.start();
-            if (_disposed || _transportEpoch != epoch) {
-              await fallback.dispose();
-              return;
-            }
-            _transport = fallback;
-            _p2pSub = fallback.events.listen(_handleP2pEvent);
-            _transportMode = AppTransportMode.lan;
-            _syncAllGroupCommitPeers();
-          } catch (_) {
-            await fallback.dispose();
-          }
-        }
         final info = identityInfo();
         _emit(VaultReadyEvent(info));
         _emit(const PeersUpdatedEvent());

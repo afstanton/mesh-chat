@@ -111,17 +111,18 @@ void main() {
     },
   );
 
-  test('persisted Tor mode opens vault offline when Tor start fails and falls back to LAN', () async {
+  test('persisted Tor mode opens vault offline when Tor start fails without falling back to LAN', () async {
     final hub = InMemoryP2pHub();
+    var lanCreated = 0;
     final registry = AppTransportRegistry()
-      ..register(
-        AppTransportMode.lan,
-        (seed) => LoopbackAppP2pTransport(
+      ..register(AppTransportMode.lan, (seed) {
+        lanCreated++;
+        return LoopbackAppP2pTransport(
           hub: hub,
           peerId: seed,
-          localAddr: 'loop://fallback-lan',
-        ),
-      )
+          localAddr: 'loop://explicit-lan',
+        );
+      })
       ..register(
         AppTransportMode.tor,
         (seed) => _FailingTorTransport(
@@ -146,13 +147,18 @@ void main() {
       );
       expect(info.displayName, 'Offline Alice');
 
-      // Give the background Tor start task a moment to fail and fall back to LAN.
-      final deadline = DateTime.now().add(const Duration(seconds: 3));
-      while (DateTime.now().isBefore(deadline) &&
-          (await engine.identityInfo()).transportMode != AppTransportMode.lan) {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-      }
-      expect((await engine.identityInfo()).transportMode, AppTransportMode.lan);
+      // Give the background Tor start task time to fail.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final afterFailure = await engine.identityInfo();
+      expect(afterFailure.transportMode, AppTransportMode.tor);
+      expect(afterFailure.p2pLocalAddr, isEmpty);
+      expect(lanCreated, 0);
+
+      // Explicit transport switch to LAN still works cleanly.
+      final switched = await engine.switchTransportMode(AppTransportMode.lan);
+      expect(switched.transportMode, AppTransportMode.lan);
+      expect(switched.p2pLocalAddr, 'loop://explicit-lan');
+      expect(lanCreated, 1);
     } finally {
       await engine.dispose();
     }
