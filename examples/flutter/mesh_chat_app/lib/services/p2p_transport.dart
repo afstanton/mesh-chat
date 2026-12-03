@@ -425,6 +425,14 @@ class TorAppP2pTransport implements AppP2pTransport {
   }) {
     Directory(stateDir).createSync(recursive: true);
     Directory(cacheDir).createSync(recursive: true);
+    // Arti's fs-mistrust requires 0700 on Unix; mobile app containers cannot
+    // spawn subprocesses (iOS rejects Process.runSync), so restrict chmod to
+    // desktop Unix until native 0o700 creation is added in mesh-chat-p2p.
+    if (Platform.isMacOS || Platform.isLinux) {
+      try {
+        Process.runSync('/bin/chmod', ['700', stateDir, cacheDir]);
+      } catch (_) {}
+    }
     return TorP2pTransport.create(
       seed: seed,
       stateDir: stateDir,
