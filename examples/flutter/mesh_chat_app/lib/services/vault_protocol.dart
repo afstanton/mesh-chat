@@ -39,6 +39,9 @@ class AuthProofRejectedException implements Exception {
   String toString() => 'AuthProofRejectedException: $message';
 }
 
+/// Runtime status of the active P2P transport.
+enum AppTransportStatus { starting, ready, failed }
+
 /// Local identity summary exposed by `VaultEngine`.
 final class VaultIdentityInfo {
   const VaultIdentityInfo({
@@ -49,6 +52,8 @@ final class VaultIdentityInfo {
     required this.p2pLocalAddr,
     this.transportMode = AppTransportMode.lan,
     this.endpointIdLabel = '',
+    this.transportStatus = AppTransportStatus.ready,
+    this.transportError,
   });
 
   final Uint8List personaPk;
@@ -58,6 +63,8 @@ final class VaultIdentityInfo {
   final String p2pLocalAddr;
   final AppTransportMode transportMode;
   final String endpointIdLabel;
+  final AppTransportStatus transportStatus;
+  final String? transportError;
 }
 
 /// Group summary for the Chats list.
@@ -184,6 +191,7 @@ final class ContactView {
     required this.personaPkHex,
     required this.safetyNumberFormatted,
     this.devicePkHex,
+    this.peerIdsHex = const [],
     this.cardCbor,
   });
 
@@ -191,6 +199,7 @@ final class ContactView {
   final String personaPkHex;
   final String safetyNumberFormatted;
   final String? devicePkHex;
+  final List<String> peerIdsHex;
   final Uint8List? cardCbor;
 }
 

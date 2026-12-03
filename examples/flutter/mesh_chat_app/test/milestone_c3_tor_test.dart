@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mesh_chat_app/services/p2p_transport.dart';
 import 'package:mesh_chat_app/services/vault_engine.dart';
+import 'package:mesh_chat_app/services/vault_protocol.dart';
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
 
 Uint8List _fill32(int byte) => Uint8List(32)..fillRange(0, 32, byte);
@@ -151,12 +152,18 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       final afterFailure = await engine.identityInfo();
       expect(afterFailure.transportMode, AppTransportMode.tor);
+      expect(afterFailure.transportStatus, AppTransportStatus.failed);
+      expect(
+        afterFailure.transportError,
+        contains('Simulated offline Tor bootstrap failure'),
+      );
       expect(afterFailure.p2pLocalAddr, isEmpty);
       expect(lanCreated, 0);
 
       // Explicit transport switch to LAN still works cleanly.
       final switched = await engine.switchTransportMode(AppTransportMode.lan);
       expect(switched.transportMode, AppTransportMode.lan);
+      expect(switched.transportStatus, AppTransportStatus.ready);
       expect(switched.p2pLocalAddr, 'loop://explicit-lan');
       expect(lanCreated, 1);
     } finally {

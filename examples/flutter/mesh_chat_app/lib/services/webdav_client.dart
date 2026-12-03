@@ -89,6 +89,63 @@ class WebDavBackupClient {
     return 'Basic $token';
   }
 
+  Future<void> _putBytes(
+    HttpClient client,
+    Uri uri,
+    WebDavConfig config,
+    Uint8List bytes,
+  ) async {
+    final req = await client.putUrl(uri).timeout(_timeout);
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.authorizationHeader, _basicAuthHeader(config));
+    req.headers.set(HttpHeaders.contentTypeHeader, 'application/octet-stream');
+    req.contentLength = bytes.length;
+    req.add(bytes);
+    final resp = await req.close().timeout(_timeout);
+    await resp.drain<void>();
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw HttpException(
+        'WebDAV upload failed with HTTP ${resp.statusCode}',
+        uri: uri,
+      );
+    }
+  }
+
+  Future<int> _moveTempToTarget(
+    HttpClient client,
+    Uri tempUri,
+    Uri targetUri,
+    WebDavConfig config,
+  ) async {
+    final req = await client.openUrl('MOVE', tempUri).timeout(_timeout);
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.authorizationHeader, _basicAuthHeader(config));
+    req.headers.set('Destination', targetUri.toString());
+    req.headers.set('Overwrite', 'T');
+    final resp = await req.close().timeout(_timeout);
+    await resp.drain<void>();
+    return resp.statusCode;
+  }
+
+  Future<void> _bestEffortDelete(
+    HttpClient client,
+    Uri uri,
+    WebDavConfig config,
+  ) async {
+    try {
+      final req = await client.deleteUrl(uri).timeout(_timeout);
+      req.followRedirects = false;
+      req.headers.set(
+        HttpHeaders.authorizationHeader,
+        _basicAuthHeader(config),
+      );
+      final resp = await req.close().timeout(_timeout);
+      await resp.drain<void>();
+    } catch (_) {
+      // Best-effort cleanup of temp upload artifact.
+    }
+  }
+
   Future<void> uploadBackup(WebDavConfig config, Uint8List meshbakBytes) async {
     if (meshbakBytes.isEmpty) {
       throw const InvalidArgumentsException('Backup payload cannot be empty');
@@ -97,28 +154,45 @@ class WebDavBackupClient {
       throw const TooLargeException('Backup payload exceeds 32 MiB');
     }
     final uri = config.resolveBackupUri();
+    final segments = List<String>.from(uri.pathSegments);
+    final last = segments.isEmpty || segments.last.isEmpty
+        ? 'mesh_chat.meshbak'
+        : segments.last;
+    final tempName = '$last.tmp.${DateTime.now().microsecondsSinceEpoch}';
+    if (segments.isEmpty) {
+      segments.add(tempName);
+    } else {
+      segments[segments.length - 1] = tempName;
+    }
+    final tempUri = uri.replace(pathSegments: segments);
+
     final client = _httpClientFactory();
     try {
       client.connectionTimeout = _timeout;
-      final req = await client.putUrl(uri).timeout(_timeout);
-      req.followRedirects = false;
-      req.headers.set(
-        HttpHeaders.authorizationHeader,
-        _basicAuthHeader(config),
-      );
-      req.headers.set(
-        HttpHeaders.contentTypeHeader,
-        'application/octet-stream',
-      );
-      req.contentLength = meshbakBytes.length;
-      req.add(meshbakBytes);
-      final resp = await req.close().timeout(_timeout);
-      await resp.drain<void>();
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      try {
+        await _putBytes(client, tempUri, config, meshbakBytes);
+        final moveStatus = await _moveTempToTarget(
+          client,
+          tempUri,
+          uri,
+          config,
+        );
+        if (moveStatus >= 200 && moveStatus < 300) {
+          return;
+        }
+        if (moveStatus == HttpStatus.methodNotAllowed ||
+            moveStatus == HttpStatus.notImplemented) {
+          await _putBytes(client, uri, config, meshbakBytes);
+          await _bestEffortDelete(client, tempUri, config);
+          return;
+        }
         throw HttpException(
-          'WebDAV upload failed with HTTP ${resp.statusCode}',
+          'WebDAV MOVE failed with HTTP $moveStatus',
           uri: uri,
         );
+      } catch (e) {
+        await _bestEffortDelete(client, tempUri, config);
+        rethrow;
       }
     } finally {
       client.close(force: true);

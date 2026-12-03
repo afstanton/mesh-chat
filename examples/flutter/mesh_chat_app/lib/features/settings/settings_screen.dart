@@ -516,14 +516,21 @@ class SettingsScreen extends StatelessWidget {
                     subtitle: Text(
                       identity.p2pLocalAddr.isEmpty
                           ? (controller.transportMode == AppTransportMode.tor
-                                ? 'Tor offline / connecting…'
+                                ? (identity.transportStatus ==
+                                          AppTransportStatus.failed
+                                      ? 'Tor failed to start — tap Retry Tor or switch transport'
+                                      : 'Tor connecting…')
                                 : 'Not bound')
                           : identity.p2pLocalAddr,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                     trailing: identity.p2pLocalAddr.isEmpty
-                        ? null
+                        ? (controller.transportMode == AppTransportMode.tor &&
+                                  identity.transportStatus ==
+                                      AppTransportStatus.failed
+                              ? _RetryTorButton(controller: controller)
+                              : null)
                         : IconButton(
                             tooltip: 'Copy endpoint address',
                             icon: const Icon(Icons.copy_outlined),
@@ -922,6 +929,55 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
               : const Text('Export'),
         ),
       ],
+    );
+  }
+}
+
+class _RetryTorButton extends StatefulWidget {
+  const _RetryTorButton({required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<_RetryTorButton> createState() => _RetryTorButtonState();
+}
+
+class _RetryTorButtonState extends State<_RetryTorButton> {
+  bool _retrying = false;
+
+  Future<void> _retry() async {
+    if (_retrying) return;
+    setState(() => _retrying = true);
+    try {
+      await widget.controller.switchTransportMode(AppTransportMode.tor);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Tor retry failed — check network connection or switch transport',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _retrying = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextButton(
+      onPressed: _retrying ? null : _retry,
+      child: _retrying
+          ? const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Text('Retry Tor'),
     );
   }
 }

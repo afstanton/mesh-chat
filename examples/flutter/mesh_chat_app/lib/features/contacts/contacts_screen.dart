@@ -252,23 +252,39 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_onControllerChanged);
     _prefillDiscoveredAddr();
   }
 
   @override
   void didUpdateWidget(covariant ContactDetailPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
     if (oldWidget.personaPkHex != widget.personaPkHex) {
       _error = null;
+      _addrController.clear();
+      _prefillDiscoveredAddr();
+    }
+  }
+
+  void _onControllerChanged() {
+    if (_addrController.text.isEmpty) {
       _prefillDiscoveredAddr();
     }
   }
 
   void _prefillDiscoveredAddr() {
     final contact = widget.controller.contactByPersonaHex(widget.personaPkHex);
-    if (contact?.devicePkHex == null) return;
+    if (contact == null) return;
     for (final peer in widget.controller.peers) {
-      if (peer.peerIdHex == contact!.devicePkHex && peer.addrs.isNotEmpty) {
+      if (peer.addrs.isEmpty) continue;
+      final matchesTransportPeer = contact.peerIdsHex.contains(peer.peerIdHex);
+      final matchesLegacyDevice =
+          contact.devicePkHex != null && peer.peerIdHex == contact.devicePkHex;
+      if (matchesTransportPeer || matchesLegacyDevice) {
         _addrController.text = peer.addrs.first;
         return;
       }
@@ -277,6 +293,7 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     _addrController.dispose();
     super.dispose();
   }

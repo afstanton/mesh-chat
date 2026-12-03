@@ -288,6 +288,8 @@ class VaultEngineCore {
   Future<void> _mutationQueue = Future<void>.value();
   Future<void> _transportSwitchQueue = Future<void>.value();
   int _transportEpoch = 0;
+  AppTransportStatus _transportStatus = AppTransportStatus.starting;
+  String? _transportError;
   bool _disposed = false;
 
   Stream<VaultEvent> get events => _eventsController.stream;
@@ -907,12 +909,16 @@ class VaultEngineCore {
     _transport = transport;
     if (_transportMode == AppTransportMode.tor) {
       // Keep vault opening offline-first: Arti bootstrap can take up to 120s
-      // or fail without network; run it in the background and fall back to LAN.
+      // or fail without network; run it in the background and fail closed.
+      _transportStatus = AppTransportStatus.starting;
+      _transportError = null;
       unawaited(_startTorTransportInBackground(transport, epoch));
       return;
     }
     _p2pSub = transport.events.listen(_handleP2pEvent);
     await transport.start();
+    _transportStatus = AppTransportStatus.ready;
+    _transportError = null;
     _syncAllGroupCommitPeers();
   }
 
@@ -922,7 +928,7 @@ class VaultEngineCore {
   ) async {
     try {
       await transport.start();
-    } catch (_) {
+    } catch (e) {
       await _serialized(() async {
         await transport.dispose();
         if (_disposed || _transportEpoch != epoch) return;
@@ -931,6 +937,8 @@ class VaultEngineCore {
         // on the local network without explicit user action.
         _p2pSub = null;
         _transport = null;
+        _transportStatus = AppTransportStatus.failed;
+        _transportError = e.toString();
         final info = identityInfo();
         _emit(VaultReadyEvent(info));
         _emit(const PeersUpdatedEvent());
@@ -944,6 +952,8 @@ class VaultEngineCore {
         return;
       }
       _p2pSub = transport.events.listen(_handleP2pEvent);
+      _transportStatus = AppTransportStatus.ready;
+      _transportError = null;
       _syncAllGroupCommitPeers();
       final info = identityInfo();
       _emit(VaultReadyEvent(info));
@@ -1003,6 +1013,8 @@ class VaultEngineCore {
         _transport = newTransport;
         _p2pSub = newTransport.events.listen(_handleP2pEvent);
         _transportMode = mode;
+        _transportStatus = AppTransportStatus.ready;
+        _transportError = null;
         _guardDevice(_saveAppIndex);
         _syncAllGroupCommitPeers();
 
@@ -1062,6 +1074,8 @@ class VaultEngineCore {
         p2pLocalAddr: transport?.localAddr ?? '',
         transportMode: transport?.mode ?? _transportMode,
         endpointIdLabel: transport?.endpointIdLabel ?? '',
+        transportStatus: _transportStatus,
+        transportError: _transportError,
       );
     });
   }
@@ -1856,11 +1870,23 @@ class VaultEngineCore {
             // Card may be expired; keep raw bytes only if valid.
           }
         }
+        final peerIds = <String>{};
+        for (final meta in _groupMeta.values) {
+          final groupPeers = meta.peerIdsByPersonaHex[hex];
+          if (groupPeers != null) {
+            peerIds.addAll(groupPeers);
+          }
+          final single = meta.peerIdByPersonaHex[hex];
+          if (single != null && single.isNotEmpty) {
+            peerIds.add(single);
+          }
+        }
         return ContactView(
           profile: p,
           personaPkHex: hex,
           safetyNumberFormatted: formatSafetyNumber(safety.numeric),
           devicePkHex: devicePkHex,
+          peerIdsHex: peerIds.toList(growable: false),
           cardCbor: cardCbor,
         );
       }).toList();
