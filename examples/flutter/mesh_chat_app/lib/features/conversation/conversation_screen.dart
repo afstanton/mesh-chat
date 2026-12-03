@@ -390,6 +390,8 @@ class _ConversationPaneState extends State<ConversationPane> {
     final group = widget.controller.groupById(widget.groupIdHex);
     final messages = widget.controller.messagesFor(widget.groupIdHex);
     final typingPeers = widget.controller.typingPeersFor(widget.groupIdHex);
+    final isRestoredArchive = group?.isRestoredArchive ?? false;
+    final isReadOnly = isRestoredArchive || (group?.isArchived ?? false);
 
     return Scaffold(
       appBar: AppBar(
@@ -404,6 +406,26 @@ class _ConversationPaneState extends State<ConversationPane> {
       ),
       body: Column(
         children: [
+          if (isReadOnly)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              child: Row(
+                children: [
+                  const Icon(Icons.inventory_2_outlined, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isRestoredArchive
+                          ? 'Restored archive (read-only) — message order is preserved; original timestamps are unavailable.'
+                          : 'Archived conversation (read-only).',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: messages.isEmpty
                 ? const Center(child: Text('No messages yet. Say hello!'))
@@ -415,17 +437,22 @@ class _ConversationPaneState extends State<ConversationPane> {
                       return _MessageBubble(
                         message: m,
                         senderName: _senderName(m.authorPersonaHex),
-                        onLongPress: () => unawaited(_showMessageActions(m)),
+                        hideTimestamp: isRestoredArchive,
+                        onLongPress: isReadOnly
+                            ? null
+                            : () => unawaited(_showMessageActions(m)),
                         onDownloadAttachment: m.attachment == null
                             ? null
                             : () =>
                                   unawaited(_downloadAndNotify(m.attachment!)),
-                        onRetry: m.deliveryState == DeliveryState.failed
-                            ? () => widget.controller.retryMessage(
+                        onRetry:
+                            isReadOnly ||
+                                m.deliveryState != DeliveryState.failed
+                            ? null
+                            : () => widget.controller.retryMessage(
                                 groupIdHex: widget.groupIdHex,
                                 msgIdHex: m.msgIdHex,
-                              )
-                            : null,
+                              ),
                       );
                     },
                   ),
@@ -464,35 +491,51 @@ class _ConversationPaneState extends State<ConversationPane> {
               ),
             ),
           const Divider(height: 1),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _composer,
-                      minLines: 1,
-                      maxLines: 4,
-                      onChanged: _onDraftChanged,
-                      onSubmitted: (_) => unawaited(_send()),
-                      decoration: const InputDecoration(
-                        hintText: 'Message',
-                        isDense: true,
+          if (isReadOnly)
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                child: Text(
+                  'Read-only archive — start a new chat from Contacts to send messages.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+          else
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _composer,
+                        minLines: 1,
+                        maxLines: 4,
+                        onChanged: _onDraftChanged,
+                        onSubmitted: (_) => unawaited(_send()),
+                        decoration: const InputDecoration(
+                          hintText: 'Message',
+                          isDense: true,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    tooltip: 'Send',
-                    onPressed: _sending ? null : () => unawaited(_send()),
-                    icon: const Icon(Icons.send),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      tooltip: 'Send',
+                      onPressed: _sending ? null : () => unawaited(_send()),
+                      icon: const Icon(Icons.send),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -503,6 +546,7 @@ class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
     required this.senderName,
+    this.hideTimestamp = false,
     this.onLongPress,
     this.onDownloadAttachment,
     this.onRetry,
@@ -510,6 +554,7 @@ class _MessageBubble extends StatelessWidget {
 
   final ChatMessageItem message;
   final String senderName;
+  final bool hideTimestamp;
   final VoidCallback? onLongPress;
   final VoidCallback? onDownloadAttachment;
   final VoidCallback? onRetry;
@@ -630,14 +675,15 @@ class _MessageBubble extends StatelessWidget {
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        timeStr,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: fg.withValues(alpha: 0.7),
+                      if (!hideTimestamp)
+                        Text(
+                          timeStr,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: fg.withValues(alpha: 0.7),
+                          ),
                         ),
-                      ),
                       if (message.isEdited && !message.isDeleted) ...[
-                        const SizedBox(width: 4),
+                        if (!hideTimestamp) const SizedBox(width: 4),
                         Text(
                           '(edited)',
                           style: theme.textTheme.labelSmall?.copyWith(

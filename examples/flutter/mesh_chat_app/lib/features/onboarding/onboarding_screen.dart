@@ -1,9 +1,10 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
 import '../../core/app_config.dart';
-import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
 import '../../services/file_picker_service.dart';
 import '../../services/webdav_client.dart';
@@ -48,7 +49,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     try {
       final req = await widget.controller.prepareSecondaryDeviceLink();
       enrollToken = req.encodeToken();
-      fingerprint = shortHex(req.deviceMlsPk);
+      fingerprint = req.verificationFingerprint();
     } catch (e) {
       if (mounted) {
         setState(() => _submitting = false);
@@ -96,10 +97,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
                       onPressed: () {
-                        Clipboard.setData(ClipboardData(text: enrollToken));
+                        unawaited(
+                          widget.controller.sensitiveClipboard.copySensitive(
+                            enrollToken,
+                          ),
+                        );
                         ScaffoldMessenger.of(ctx).showSnackBar(
                           const SnackBar(
-                            content: Text('Enrollment token copied'),
+                            content: Text(
+                              'Enrollment token copied (clears in 60s)',
+                            ),
                           ),
                         );
                       },
@@ -413,7 +420,9 @@ class _RestoreBackupDialogState extends State<_RestoreBackupDialog> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Note: restores contacts, preferences, and an archived copy of chat history.',
+                'Note: restores contacts, preferences, and read-only archived '
+                'copies of chat history (message order is preserved; original '
+                'timestamps are not stored in backups).',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],

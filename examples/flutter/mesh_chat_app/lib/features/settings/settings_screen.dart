@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -136,7 +138,7 @@ class SettingsScreen extends StatelessWidget {
                         final req = DelegatedEnrollmentRequest.decodeToken(
                           value,
                         );
-                        fp = shortHex(req.deviceMlsPk);
+                        fp = req.verificationFingerprint();
                       } catch (_) {
                         fp = null;
                       }
@@ -186,10 +188,16 @@ class SettingsScreen extends StatelessWidget {
                       alignment: Alignment.centerLeft,
                       child: TextButton.icon(
                         onPressed: () {
-                          Clipboard.setData(ClipboardData(text: authToken!));
+                          unawaited(
+                            controller.sensitiveClipboard.copySensitive(
+                              authToken!,
+                            ),
+                          );
                           ScaffoldMessenger.of(ctx).showSnackBar(
                             const SnackBar(
-                              content: Text('Authorization token copied'),
+                              content: Text(
+                                'Authorization token copied (clears in 60s)',
+                              ),
                             ),
                           );
                         },
@@ -464,11 +472,15 @@ class SettingsScreen extends StatelessWidget {
               : [
                   TextButton.icon(
                     onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(text: uploaded!.recoveryKeyBase32),
+                      unawaited(
+                        controller.sensitiveClipboard.copySensitive(
+                          uploaded!.recoveryKeyBase32,
+                        ),
                       );
                       ScaffoldMessenger.of(ctx).showSnackBar(
-                        const SnackBar(content: Text('Recovery key copied')),
+                        const SnackBar(
+                          content: Text('Recovery key copied (clears in 60s)'),
+                        ),
                       );
                     },
                     icon: const Icon(Icons.copy, size: 16),
@@ -850,11 +862,15 @@ class _ExportBackupDialogState extends State<_ExportBackupDialog> {
                   alignment: Alignment.centerLeft,
                   child: TextButton.icon(
                     onPressed: () {
-                      Clipboard.setData(
-                        ClipboardData(text: _exported!.recoveryKeyBase32),
+                      unawaited(
+                        widget.controller.sensitiveClipboard.copySensitive(
+                          _exported!.recoveryKeyBase32,
+                        ),
                       );
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Recovery key copied')),
+                        const SnackBar(
+                          content: Text('Recovery key copied (clears in 60s)'),
+                        ),
                       );
                     },
                     icon: const Icon(Icons.copy, size: 16),

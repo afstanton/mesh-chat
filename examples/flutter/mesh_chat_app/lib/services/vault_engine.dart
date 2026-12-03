@@ -52,6 +52,7 @@ class _StoredGroupMeta {
     this.backfillOptIn = false,
     this.backfillHistoryFromEpoch = 0,
     this.joinEpoch = 0,
+    this.isRestoredArchive = false,
   }) : peerDevicePksHex = List<String>.of(peerDevicePksHex),
        peerIdByPersonaHex = peerIdByPersonaHex ?? <String, String>{},
        peerIdsByPersonaHex = peerIdsByPersonaHex ?? <String, List<String>>{};
@@ -70,6 +71,7 @@ class _StoredGroupMeta {
   bool backfillOptIn;
   int backfillHistoryFromEpoch;
   int joinEpoch;
+  bool isRestoredArchive;
 
   Map<String, Object?> toJson() => {
     'group_id_hex': groupIdHex,
@@ -89,6 +91,7 @@ class _StoredGroupMeta {
     if (backfillHistoryFromEpoch != 0)
       'backfill_history_from_epoch': backfillHistoryFromEpoch,
     if (joinEpoch != 0) 'join_epoch': joinEpoch,
+    if (isRestoredArchive) 'is_restored_archive': true,
   };
 
   factory _StoredGroupMeta.fromJson(Map<String, Object?> json) {
@@ -141,6 +144,7 @@ class _StoredGroupMeta {
       backfillHistoryFromEpoch:
           (json['backfill_history_from_epoch'] as num?)?.toInt() ?? 0,
       joinEpoch: (json['join_epoch'] as num?)?.toInt() ?? 0,
+      isRestoredArchive: json['is_restored_archive'] as bool? ?? false,
     );
   }
 }
@@ -2048,6 +2052,7 @@ class VaultEngineCore {
             lastActivityMs: meta.lastActivityMs,
             draftText: draft,
             isArchived: handle.isArchived,
+            isRestoredArchive: meta.isRestoredArchive,
             backfillOptIn: meta.backfillOptIn,
             backfillHistoryFromEpoch: meta.backfillHistoryFromEpoch,
             joinEpoch: meta.joinEpoch,
@@ -2294,11 +2299,19 @@ class VaultEngineCore {
     });
   }
 
+  void _assertGroupWritable(String groupIdHex) {
+    if (_groupMeta[groupIdHex]?.isRestoredArchive == true ||
+        _groups[groupIdHex]?.isArchived == true) {
+      throw StateError('Cannot modify a read-only archived group');
+    }
+  }
+
   Future<ChatMessageItem> sendMessage({
     required String groupIdHex,
     required String text,
   }) {
     return _serialized(() async {
+      _assertGroupWritable(groupIdHex);
       if (utf8.encode(text).length > ChatGroupHandle.maxEnvelopeBytes) {
         throw const TooLargeException('text exceeds maxEnvelopeBytes (64 KiB)');
       }
@@ -2391,6 +2404,7 @@ class VaultEngineCore {
     required ChatContent content,
   }) {
     return _serialized(() async {
+      _assertGroupWritable(groupIdHex);
       final groupId = decodeHex(groupIdHex);
       final meta = _groupMeta[groupIdHex];
       final result = _guardGroup(groupIdHex, (group) {
@@ -3126,6 +3140,7 @@ class VaultEngineCore {
     required String msgIdHex,
   }) {
     return _serialized(() async {
+      _assertGroupWritable(groupIdHex);
       final device = _device;
       if (device == null) return;
       final rec = _loadDeliveryRecord(device, msgIdHex);
@@ -4268,8 +4283,9 @@ class VaultEngineCore {
             isOneToOne: false,
             memberPersonaPksHex: [encodeHex(device.personaPk)],
             peerDevicePksHex: const [],
-            pendingMsgIdsHex: const [],
+            pendingMsgIdsHex: <String>[],
             lastActivityMs: DateTime.now().millisecondsSinceEpoch,
+            isRestoredArchive: true,
           );
           final groupMsgs = msgsByGroupHex[gidHex] ?? const <ChatEnvelope>[];
           for (var i = 0; i < groupMsgs.length; i++) {

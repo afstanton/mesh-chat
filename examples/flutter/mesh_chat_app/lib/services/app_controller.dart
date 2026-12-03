@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../core/formatters.dart';
+import 'clipboard_guard.dart';
 import 'contacts_codec.dart';
 import 'file_picker_service.dart';
 import 'keystore_service.dart';
@@ -25,13 +26,16 @@ class AppController extends ChangeNotifier {
     Future<VaultEngine> Function()? engineFactory,
     Future<Directory> Function()? supportDirProvider,
     AppFilePicker? filePicker,
+    SensitiveClipboard? sensitiveClipboard,
   }) : _engineFactory = engineFactory ?? VaultEngine.spawn,
        _supportDirProvider =
            supportDirProvider ?? getApplicationSupportDirectory,
-       filePicker = filePicker ?? const NativeAppFilePicker();
+       filePicker = filePicker ?? const NativeAppFilePicker(),
+       sensitiveClipboard = sensitiveClipboard ?? SensitiveClipboard();
 
   final KeystoreService keystore;
   final AppFilePicker filePicker;
+  final SensitiveClipboard sensitiveClipboard;
   final Future<VaultEngine> Function() _engineFactory;
   final Future<Directory> Function() _supportDirProvider;
 
@@ -1034,6 +1038,7 @@ class AppController extends ChangeNotifier {
       t.cancel();
     }
     _typingTimers.clear();
+    sensitiveClipboard.dispose();
     unawaited(_eventSub?.cancel());
     unawaited(_engine?.dispose());
     super.dispose();

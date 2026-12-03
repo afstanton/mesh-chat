@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 
 import '../core/formatters.dart';
@@ -81,6 +82,7 @@ final class GroupSummary {
     this.lastActivityMs,
     this.draftText,
     this.isArchived = false,
+    this.isRestoredArchive = false,
     this.backfillOptIn = false,
     this.backfillHistoryFromEpoch = 0,
     this.joinEpoch = 0,
@@ -97,6 +99,7 @@ final class GroupSummary {
   final int? lastActivityMs;
   final String? draftText;
   final bool isArchived;
+  final bool isRestoredArchive;
   final bool backfillOptIn;
   final int backfillHistoryFromEpoch;
   final int joinEpoch;
@@ -313,6 +316,30 @@ final class DelegatedEnrollmentRequest {
 
   final Uint8List deviceMlsPk;
   final Uint8List deviceNonce;
+
+  /// Short out-of-band verification fingerprint computed from a domain-separated
+  /// SHA-256 digest over the complete [deviceMlsPk] and [deviceNonce] bytes.
+  String verificationFingerprint() {
+    final digest = sha256.convert(<int>[
+      ...utf8.encode('meshchat:device-enroll-fp:v1:'),
+      ...deviceMlsPk,
+      ...deviceNonce,
+    ]);
+    final digestBytes = Uint8List.fromList(digest.bytes);
+
+    String group4(int startByte, int byteCount) {
+      final hex = encodeHex(
+        digestBytes.sublist(startByte, startByte + byteCount),
+      ).toUpperCase();
+      final parts = <String>[];
+      for (var i = 0; i < hex.length; i += 4) {
+        parts.add(hex.substring(i, i + 4));
+      }
+      return parts.join('-');
+    }
+
+    return '${group4(0, 8)} • ${group4(8, 4)}';
+  }
 
   String encodeToken() => Uri(
     scheme: 'meshchat',
