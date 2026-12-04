@@ -420,6 +420,20 @@ class AppController extends ChangeNotifier {
     return groupIdHex;
   }
 
+  Future<Uint8List> reconnectPeerAddress({
+    required String addr,
+    Uint8List? contactPersonaPk,
+  }) async {
+    final engine = _engine;
+    if (engine == null) throw StateError('Vault is not ready');
+    final peerId = await engine.reconnectPeerAddress(
+      addr: addr,
+      contactPersonaPk: contactPersonaPk,
+    );
+    await _refreshAll();
+    return peerId;
+  }
+
   Future<GroupSummary> createLocalGroup(String title) async {
     final engine = _engine;
     if (engine == null) throw StateError('Vault is not ready');

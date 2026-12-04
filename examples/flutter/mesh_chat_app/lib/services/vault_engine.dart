@@ -3624,9 +3624,9 @@ class VaultEngineCore {
     final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
     if (peerHex == selfPeerHex) return;
 
+    final wasNewPeer = !meta.peerDevicePksHex.contains(peerHex);
     var changed = false;
-    if (!meta.peerDevicePksHex.contains(peerHex) &&
-        meta.peerDevicePksHex.length < maxWireRosterEntries) {
+    if (wasNewPeer && meta.peerDevicePksHex.length < maxWireRosterEntries) {
       meta.peerDevicePksHex.add(peerHex);
       changed = true;
     }
@@ -3655,6 +3655,40 @@ class VaultEngineCore {
             .catchError((_) => msg.peerId),
       );
     }
+    if (wasNewPeer && transport != null) {
+      final personaHex = encodeHex(matchedLeaf.personaPk);
+      final personaPeers =
+          meta.peerIdsByPersonaHex[personaHex] ?? const <String>[];
+      _guardDevice((device) {
+        for (final msgIdHex in meta.pendingMsgIdsHex) {
+          final rec = _loadDeliveryRecord(device, msgIdHex);
+          if (rec == null || rec.pendingPeersHex.isEmpty) continue;
+          if (!rec.pendingPeersHex.contains(peerHex) &&
+              rec.pendingPeersHex.any(personaPeers.contains)) {
+            rec.pendingPeersHex.add(peerHex);
+            _saveDeliveryRecord(device, msgIdHex, rec);
+          }
+        }
+      });
+      if (constantTimeEquals(fromPeerId, msg.peerId) &&
+          !meta.isRestoredArchive) {
+        final ownRouteFrame = _guardDevice(
+          (device) =>
+              _buildOwnDeviceRouteWire(device, msg.groupId, transport).encode(),
+        );
+        unawaited(
+          transport
+              .sendFrame(peerId: fromPeerId, frame: ownRouteFrame)
+              .catchError((_) {}),
+        );
+      }
+      unawaited(
+        _serialized(() async {
+          await _flushPendingReceipts();
+          await _flushPendingOutboxForPeer(peerHex);
+        }),
+      );
+    }
   }
 
   void _drainPendingDeviceRoutes(String groupIdHex) {
@@ -3663,6 +3697,53 @@ class VaultEngineCore {
     for (final msg in pending) {
       _handleDeviceRoute(msg.peerId, msg);
     }
+  }
+
+  Future<Uint8List> reconnectPeerAddress({
+    required String addr,
+    Uint8List? contactPersonaPk,
+  }) async {
+    final transport = _transport;
+    if (transport == null) {
+      throw const DisposedException('P2P transport is not started');
+    }
+    final trimmedAddr = addr.trim();
+    if (trimmedAddr.isEmpty) {
+      throw InvalidArgumentsException('Peer address cannot be empty');
+    }
+    final remotePeerId = await transport.connect(trimmedAddr);
+    final remotePeerHex = encodeHex(remotePeerId);
+    _peerAddrByPeerId[remotePeerHex] = trimmedAddr;
+
+    final targetPersonaHex = contactPersonaPk == null
+        ? null
+        : encodeHex(contactPersonaPk);
+    final routeFrames = await _serialized(() async {
+      final t = _transport;
+      if (t == null) return <Uint8List>[];
+      return _guardDevice((device) {
+        final frames = <Uint8List>[];
+        for (final entry in _groupMeta.entries) {
+          final meta = entry.value;
+          if (meta.isRestoredArchive) continue;
+          if (targetPersonaHex != null &&
+              !meta.memberPersonaPksHex.contains(targetPersonaHex)) {
+            continue;
+          }
+          frames.add(
+            _buildOwnDeviceRouteWire(device, decodeHex(entry.key), t).encode(),
+          );
+        }
+        return frames;
+      });
+    });
+
+    for (final frame in routeFrames) {
+      try {
+        await transport.sendFrame(peerId: remotePeerId, frame: frame);
+      } catch (_) {}
+    }
+    return remotePeerId;
   }
 
   Future<void> setBackfillGroupOptIn({
@@ -4804,6 +4885,22 @@ class VaultEngine {
     });
   }
 
+  Future<Uint8List> reconnectPeerAddress({
+    required String addr,
+    Uint8List? contactPersonaPk,
+  }) async {
+    if (!_isIsolate) {
+      return _core!.reconnectPeerAddress(
+        addr: addr,
+        contactPersonaPk: contactPersonaPk,
+      );
+    }
+    return _call<Uint8List>('reconnectPeerAddress', {
+      'addr': addr,
+      'contactPersonaPk': contactPersonaPk,
+    });
+  }
+
   Future<GroupSummary> createLocalGroup({
     required String title,
     bool isOneToOne = false,
@@ -5529,6 +5626,10 @@ Future<Object?> _dispatchIsolateMethod(
       contactPersonaPk: args['contactPersonaPk']! as Uint8List,
       groupTitle: args['groupTitle']! as String,
       isOneToOne: args['isOneToOne']! as bool,
+    ),
+    'reconnectPeerAddress' => await core.reconnectPeerAddress(
+      addr: args['addr']! as String,
+      contactPersonaPk: args['contactPersonaPk'] as Uint8List?,
     ),
     'createLocalGroup' => await core.createLocalGroup(
       title: args['title']! as String,

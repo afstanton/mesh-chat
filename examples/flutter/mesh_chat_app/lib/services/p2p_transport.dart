@@ -115,11 +115,16 @@ class AppTransportRegistry {
           'Tor transport requires a persistent vault data directory (call setDataDir first)',
         );
       }
-      return TorAppP2pTransport(
-        seed: seed,
-        stateDir: p.join(baseDir, 'tor_state'),
-        cacheDir: p.join(baseDir, 'tor_cache'),
-      );
+      final torSeed = TorP2pTransport.deriveTorSeed(seed);
+      try {
+        return TorAppP2pTransport(
+          seed: torSeed,
+          stateDir: p.join(baseDir, 'tor_state'),
+          cacheDir: p.join(baseDir, 'tor_cache'),
+        );
+      } finally {
+        torSeed.fillRange(0, torSeed.length, 0);
+      }
     });
     return registry;
   }
@@ -423,16 +428,10 @@ class TorAppP2pTransport implements AppP2pTransport {
     required String hsNickname,
     required int connectTimeoutSecs,
   }) {
+    // mesh-chat-p2p 0.3.2 enforces 0o700 permissions and symlink rejection
+    // natively in TorTransport::start().
     Directory(stateDir).createSync(recursive: true);
     Directory(cacheDir).createSync(recursive: true);
-    // Arti's fs-mistrust requires 0700 on Unix; mobile app containers cannot
-    // spawn subprocesses (iOS rejects Process.runSync), so restrict chmod to
-    // desktop Unix until native 0o700 creation is added in mesh-chat-p2p.
-    if (Platform.isMacOS || Platform.isLinux) {
-      try {
-        Process.runSync('/bin/chmod', ['700', stateDir, cacheDir]);
-      } catch (_) {}
-    }
     return TorP2pTransport.create(
       seed: seed,
       stateDir: stateDir,

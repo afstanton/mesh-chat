@@ -64,6 +64,7 @@ void main() {
     final registry = AppTransportRegistry.defaults(dataDir: tempDir.path);
     final t1 = registry.create(AppTransportMode.tor, _fill32(0x11));
     final t2 = registry.create(AppTransportMode.tor, _fill32(0x11));
+    final lan = registry.create(AppTransportMode.lan, _fill32(0x11));
     try {
       expect(t1, isA<TorAppP2pTransport>());
       expect(t1.mode, AppTransportMode.tor);
@@ -76,6 +77,7 @@ void main() {
         ]),
       );
       expect(t1.peerId, t2.peerId);
+      expect(t1.peerId, isNot(equals(lan.peerId)));
       expect(t1.localAddr, isEmpty);
       expect(Directory('${tempDir.path}/tor_state').existsSync(), isTrue);
       expect(Directory('${tempDir.path}/tor_cache').existsSync(), isTrue);
@@ -98,6 +100,7 @@ void main() {
     } finally {
       await t1.dispose();
       await t2.dispose();
+      await lan.dispose();
     }
   });
 
@@ -261,4 +264,118 @@ void main() {
       }
     },
   );
+
+  test('existing LAN conversation continues after switching to Tor with derived PeerId', () async {
+    final lanHub = InMemoryP2pHub();
+    final torHub = InMemoryP2pHub();
+    AppTransportRegistry buildRegistry(String tag) {
+      final reg = AppTransportRegistry();
+      reg.register(AppTransportMode.lan, (seed) {
+        return LoopbackAppP2pTransport(
+          hub: lanHub,
+          peerId: seed,
+          localAddr: 'loop://lan-$tag',
+          mode: AppTransportMode.lan,
+        );
+      });
+      reg.register(AppTransportMode.tor, (seed) {
+        final torSeed = TorP2pTransport.deriveTorSeed(seed);
+        try {
+          return LoopbackAppP2pTransport(
+            hub: torHub,
+            peerId: torSeed,
+            localAddr: 'loop://tor-$tag',
+            mode: AppTransportMode.tor,
+          );
+        } finally {
+          torSeed.fillRange(0, torSeed.length, 0);
+        }
+      });
+      return reg;
+    }
+
+    final alice = VaultEngine.inProcess(
+      transportRegistry: buildRegistry('alice'),
+    );
+    final bob = VaultEngine.inProcess(transportRegistry: buildRegistry('bob'));
+    try {
+      final aliceLan = await alice.openOrCreate(
+        dbPath: '${tempDir.path}/alice.redb',
+        anchorPath: '${tempDir.path}/alice.redb.anchor',
+        masterKey: _fill32(0x11),
+        personaSeed: _fill32(0x12),
+        p2pSeed: _fill32(0x13),
+        displayName: 'Alice',
+      );
+      final bobLan = await bob.openOrCreate(
+        dbPath: '${tempDir.path}/bob.redb',
+        anchorPath: '${tempDir.path}/bob.redb.anchor',
+        masterKey: _fill32(0x21),
+        personaSeed: _fill32(0x22),
+        p2pSeed: _fill32(0x23),
+        displayName: 'Bob',
+      );
+
+      final bobInvite = await bob.generateInviteUri(personaSeed: _fill32(0x22));
+      final bobContact = await alice.importInviteUri(bobInvite);
+
+      Future<void> waitUntil(
+        Future<bool> Function() predicate,
+        String reason,
+      ) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 3));
+        while (DateTime.now().isBefore(deadline)) {
+          if (await predicate()) return;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        fail('Timed out waiting for: $reason');
+      }
+
+      final groupIdHex = await alice.connectAndBootstrapContact(
+        addr: bobLan.p2pLocalAddr,
+        contactPersonaPk: bobContact.profile.personaPk,
+        groupTitle: 'Bob',
+        isOneToOne: true,
+      );
+      await alice.sendMessage(groupIdHex: groupIdHex, text: 'hello over lan');
+      await waitUntil(() async {
+        final msgs = await bob.loadMessages(groupIdHex);
+        return msgs.any((m) => m.text == 'hello over lan');
+      }, 'hello over lan');
+
+      // Switch both devices to Tor (which uses deriveTorSeed -> new PeerId).
+      final aliceTor = await alice.switchTransportMode(AppTransportMode.tor);
+      final bobTor = await bob.switchTransportMode(AppTransportMode.tor);
+      expect(aliceTor.p2pPeerId, isNot(equals(aliceLan.p2pPeerId)));
+      expect(bobTor.p2pPeerId, isNot(equals(bobLan.p2pPeerId)));
+
+      // Reconnect over Tor and exchange DeviceRouteWire so allowlists update.
+      await alice.reconnectPeerAddress(
+        addr: bobTor.p2pLocalAddr,
+        contactPersonaPk: bobTor.personaPk,
+      );
+
+      await alice.sendMessage(groupIdHex: groupIdHex, text: 'hello over tor');
+      await waitUntil(() async {
+        final msgs = await bob.loadMessages(groupIdHex);
+        return msgs.any((m) => m.text == 'hello over tor');
+      }, 'hello over tor');
+
+      await bob.sendMessage(groupIdHex: groupIdHex, text: 'reply over tor');
+      await waitUntil(() async {
+        final msgs = await alice.loadMessages(groupIdHex);
+        return msgs.any((m) => m.text == 'reply over tor');
+      }, 'reply over tor');
+
+      // Verify commit-fetch allowlist on Bob was updated with Alice's Tor PeerId.
+      final synced = await alice.syncGroupCommits(
+        groupIdHex: groupIdHex,
+        peerId: bobTor.p2pPeerId,
+      );
+      expect(synced, isNonNegative);
+    } finally {
+      await alice.dispose();
+      await bob.dispose();
+    }
+  });
 }
