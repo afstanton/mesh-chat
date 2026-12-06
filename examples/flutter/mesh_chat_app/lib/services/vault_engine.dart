@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +14,30 @@ import 'p2p_transport.dart';
 import 'p2p_wire.dart';
 import 'vault_protocol.dart';
 import 'webdav_client.dart';
+
+class _PendingReconnect {
+  _PendingReconnect({
+    required this.nonce,
+    required this.origin,
+    required this.expectedDevicePksHex,
+    required this.completer,
+  });
+
+  final Uint8List nonce;
+  final String origin;
+  final Set<String> expectedDevicePksHex;
+  final Completer<Uint8List> completer;
+}
+
+Uint8List _reconnectKnockToken(Uint8List groupId, Uint8List nonce) {
+  final builder = BytesBuilder(copy: false)
+    ..add(utf8.encode('mesh-chat:reconnect-knock:v1'))
+    ..add(groupId)
+    ..add(nonce);
+  return Uint8List.fromList(
+    sha256.convert(builder.takeBytes()).bytes.sublist(0, 16),
+  );
+}
 
 class _PendingBootstrap {
   _PendingBootstrap({
@@ -285,7 +310,10 @@ class VaultEngineCore {
   final Map<String, List<DeviceRouteWire>> _pendingDeviceRoutes = {};
   final Map<String, List<String>> _discoveredAddrsByPeer = {};
   final Set<String> _connectedPeers = {};
+  static const int _maxPeerIdsPerPersona = 8;
+
   final Map<String, _PendingBootstrap> _pendingBootstraps = {};
+  final Map<String, _PendingReconnect> _pendingReconnects = {};
   final Map<String, List<int>> _challengeTimestampsByPeer = {};
   final Map<String, int> _solicitedWelcomePeers = {};
 
@@ -942,7 +970,7 @@ class VaultEngineCore {
         _p2pSub = null;
         _transport = null;
         _transportStatus = AppTransportStatus.failed;
-        _transportError = e.toString();
+        _transportError = _sanitizeTransportError(e);
         final info = identityInfo();
         _emit(VaultReadyEvent(info));
         _emit(const PeersUpdatedEvent());
@@ -962,6 +990,20 @@ class VaultEngineCore {
       final info = identityInfo();
       _emit(VaultReadyEvent(info));
       _emit(const PeersUpdatedEvent());
+    });
+  }
+
+  static final RegExp _pathOrUrlPattern = RegExp(
+    r'https?://[^\s<>"\)\]]+|(?:[A-Za-z]:\\(?:[^\s\\/:*?"<>|\r\n]+(?: [^\s\\/:*?"<>|\r\n]+)*\\)*[^\s\\/:*?"<>|\r\n]+)|(?:(?:/[^\s/:;,)\]]+(?: [^\s/:;,)\]]+(?=/))*){2,}|~/[^\s:;,)\]]+)',
+  );
+
+  static String _sanitizeTransportError(Object error) {
+    return error.toString().replaceAllMapped(_pathOrUrlPattern, (m) {
+      final text = m.group(0)!;
+      if (text.startsWith('http://') || text.startsWith('https://')) {
+        return text;
+      }
+      return '<path>';
     });
   }
 
@@ -1161,9 +1203,17 @@ class VaultEngineCore {
           case AuthResponseWire():
             await _handleAuthResponse(event.from, msg);
           case AuthRejectWire():
-            final pending = _pendingBootstraps.remove(encodeHex(event.from));
+            final peerHex = encodeHex(event.from);
+            final pending = _pendingBootstraps.remove(peerHex);
             if (pending != null && !pending.completer.isCompleted) {
               pending.completer.completeError(
+                AuthProofRejectedException(msg.reason),
+              );
+            }
+            final pendingReconnect = _pendingReconnects.remove(peerHex);
+            if (pendingReconnect != null &&
+                !pendingReconnect.completer.isCompleted) {
+              pendingReconnect.completer.completeError(
                 AuthProofRejectedException(msg.reason),
               );
             }
@@ -1237,7 +1287,22 @@ class VaultEngineCore {
     final token = challenge.knockToken;
     final tokenHex = token == null ? null : encodeHex(token);
     final tokenExpiry = tokenHex == null ? null : _issuedKnockTokens[tokenHex];
-    if (tokenExpiry == null || tokenExpiry < nowSecs) {
+    final isInviteMatch = tokenExpiry != null && tokenExpiry >= nowSecs;
+    var isReconnectMatch = false;
+    if (!isInviteMatch && token != null && token.length == 16) {
+      for (final entry in _groupMeta.entries) {
+        if (entry.value.isRestoredArchive) continue;
+        final expected = _reconnectKnockToken(
+          decodeHex(entry.key),
+          challenge.nonce,
+        );
+        if (constantTimeEquals(token, expected)) {
+          isReconnectMatch = true;
+          break;
+        }
+      }
+    }
+    if (!isInviteMatch && !isReconnectMatch) {
       try {
         await transport.sendFrame(
           peerId: fromPeerId,
@@ -1261,7 +1326,9 @@ class VaultEngineCore {
       return AuthResponseWire(authProofCbor: proof, keyPackageBytes: kp);
     });
 
-    _solicitedWelcomePeers[fromHex] = nowMs + _welcomeWindowMs;
+    if (isInviteMatch) {
+      _solicitedWelcomePeers[fromHex] = nowMs + _welcomeWindowMs;
+    }
     await transport.sendFrame(peerId: fromPeerId, frame: response.encode());
   }
 
@@ -1271,7 +1338,49 @@ class VaultEngineCore {
   ) async {
     final peerHex = encodeHex(fromPeerId);
     final pending = _pendingBootstraps.remove(peerHex);
-    if (pending == null) return;
+    if (pending == null) {
+      final reconnect = _pendingReconnects.remove(peerHex);
+      if (reconnect == null) return;
+      Future<void> rejectReconnect(String reason) async {
+        try {
+          await _transport?.sendFrame(
+            peerId: fromPeerId,
+            frame: AuthRejectWire(reason: reason).encode(),
+          );
+        } catch (_) {}
+        if (!reconnect.completer.isCompleted) {
+          reconnect.completer.completeError(AuthProofRejectedException(reason));
+        }
+      }
+
+      try {
+        final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final proof = TransportProtocol.verifyAuthProof(
+          authProofCbor: resp.authProofCbor,
+          expectedOrigin: reconnect.origin,
+        );
+        if (!constantTimeEquals(proof.nonce, reconnect.nonce)) {
+          await rejectReconnect('AuthProof nonce mismatch');
+          return;
+        }
+        if (proof.expiresAt < nowSecs) {
+          await rejectReconnect('AuthProof expired');
+          return;
+        }
+        if (!reconnect.expectedDevicePksHex.contains(
+          encodeHex(proof.devicePk),
+        )) {
+          await rejectReconnect('Peer is not an expected group member');
+          return;
+        }
+        if (!reconnect.completer.isCompleted) {
+          reconnect.completer.complete(proof.devicePk);
+        }
+      } catch (e) {
+        await rejectReconnect(e.toString());
+      }
+      return;
+    }
 
     Future<void> reject(String reason) async {
       try {
@@ -3572,14 +3681,27 @@ class VaultEngineCore {
     String personaHex,
     String peerHex,
   ) {
-    meta.peerIdByPersonaHex.putIfAbsent(personaHex, () => peerHex);
+    meta.peerIdByPersonaHex[personaHex] = peerHex;
     final list = meta.peerIdsByPersonaHex.putIfAbsent(
       personaHex,
       () => <String>[],
     );
-    if (list.contains(peerHex)) return false;
-    list.add(peerHex);
-    return true;
+    var changed = false;
+    if (!list.contains(peerHex)) {
+      list.add(peerHex);
+      changed = true;
+    }
+    while (list.length > _maxPeerIdsPerPersona) {
+      final evicted = list.removeAt(0);
+      changed = true;
+      final stillReferenced = meta.peerIdsByPersonaHex.entries.any(
+        (e) => e.key != personaHex && e.value.contains(evicted),
+      );
+      if (!stillReferenced) {
+        meta.peerDevicePksHex.remove(evicted);
+      }
+    }
+    return changed;
   }
 
   void _handleDeviceRoute(Uint8List fromPeerId, DeviceRouteWire msg) {
@@ -3711,18 +3833,16 @@ class VaultEngineCore {
     if (trimmedAddr.isEmpty) {
       throw InvalidArgumentsException('Peer address cannot be empty');
     }
-    final remotePeerId = await transport.connect(trimmedAddr);
-    final remotePeerHex = encodeHex(remotePeerId);
-    _peerAddrByPeerId[remotePeerHex] = trimmedAddr;
 
     final targetPersonaHex = contactPersonaPk == null
         ? null
         : encodeHex(contactPersonaPk);
-    final routeFrames = await _serialized(() async {
-      final t = _transport;
-      if (t == null) return <Uint8List>[];
-      return _guardDevice((device) {
-        final frames = <Uint8List>[];
+
+    final prep = await _serialized(() async {
+      final expectedDevicePksHex = <String>{};
+      String? anchorGroupIdHex;
+      _guardDevice((device) {
+        final selfDeviceHex = encodeHex(device.deviceMlsPk);
         for (final entry in _groupMeta.entries) {
           final meta = entry.value;
           if (meta.isRestoredArchive) continue;
@@ -3730,19 +3850,143 @@ class VaultEngineCore {
               !meta.memberPersonaPksHex.contains(targetPersonaHex)) {
             continue;
           }
+          final group = _groups[entry.key];
+          if (group == null) continue;
+          var groupHasExpected = false;
+          for (final leaf in group.activeLeaves()) {
+            final devHex = encodeHex(leaf.deviceMlsPk);
+            if (devHex == selfDeviceHex) continue;
+            if (targetPersonaHex != null &&
+                encodeHex(leaf.personaPk) != targetPersonaHex) {
+              continue;
+            }
+            expectedDevicePksHex.add(devHex);
+            groupHasExpected = true;
+          }
+          if (groupHasExpected) {
+            anchorGroupIdHex ??= entry.key;
+          }
+        }
+      });
+      if (anchorGroupIdHex == null || expectedDevicePksHex.isEmpty) {
+        throw InvalidArgumentsException(
+          'No active group members found to reconnect',
+        );
+      }
+      return (
+        anchorGroupIdHex: anchorGroupIdHex!,
+        expectedDevicePksHex: expectedDevicePksHex,
+      );
+    });
+
+    final remotePeerId = await transport.connect(trimmedAddr);
+    final remotePeerHex = encodeHex(remotePeerId);
+    final nonce = generateRandomBytes(32);
+    final origin = canonicalLanOrigin(transport.peerId, remotePeerId);
+    final knockToken = _reconnectKnockToken(
+      decodeHex(prep.anchorGroupIdHex),
+      nonce,
+    );
+    final completer = Completer<Uint8List>();
+    _pendingReconnects[remotePeerHex] = _PendingReconnect(
+      nonce: nonce,
+      origin: origin,
+      expectedDevicePksHex: prep.expectedDevicePksHex,
+      completer: completer,
+    );
+
+    final Uint8List verifiedDevicePk;
+    try {
+      await transport.sendFrame(
+        peerId: remotePeerId,
+        frame: AuthChallengeWire(
+          nonce: nonce,
+          origin: origin,
+          knockToken: knockToken,
+        ).encode(),
+      );
+      verifiedDevicePk = await completer.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          _pendingReconnects.remove(remotePeerHex);
+          throw const TimeoutP2pException(
+            'Timed out waiting for peer authentication',
+          );
+        },
+      );
+    } catch (_) {
+      _pendingReconnects.remove(remotePeerHex);
+      rethrow;
+    }
+
+    _peerAddrByPeerId[remotePeerHex] = trimmedAddr;
+    final verifiedDeviceHex = encodeHex(verifiedDevicePk);
+    final routeFrames = await _serialized(() async {
+      final t = _transport;
+      if (t == null) return <Uint8List>[];
+      final frames = <Uint8List>[];
+      _guardDevice((device) {
+        for (final entry in _groupMeta.entries) {
+          final gidHex = entry.key;
+          final meta = entry.value;
+          if (meta.isRestoredArchive) continue;
+          if (targetPersonaHex != null &&
+              !meta.memberPersonaPksHex.contains(targetPersonaHex)) {
+            continue;
+          }
+          final group = _groups[gidHex];
+          if (group == null) continue;
+          final matchingLeaves = group
+              .activeLeaves()
+              .where((leaf) => encodeHex(leaf.deviceMlsPk) == verifiedDeviceHex)
+              .toList();
+          if (matchingLeaves.isEmpty) continue;
+
+          final personaHex = encodeHex(matchingLeaves.first.personaPk);
+          var changed = false;
+          if (!meta.peerDevicePksHex.contains(remotePeerHex) &&
+              meta.peerDevicePksHex.length < maxWireRosterEntries) {
+            meta.peerDevicePksHex.add(remotePeerHex);
+            changed = true;
+          }
+          if (_recordPeerForPersona(meta, personaHex, remotePeerHex)) {
+            changed = true;
+          }
+          final personaPeers =
+              meta.peerIdsByPersonaHex[personaHex] ?? const <String>[];
+          for (final msgIdHex in meta.pendingMsgIdsHex) {
+            final rec = _loadDeliveryRecord(device, msgIdHex);
+            if (rec == null || rec.pendingPeersHex.isEmpty) continue;
+            if (!rec.pendingPeersHex.contains(remotePeerHex) &&
+                rec.pendingPeersHex.any(personaPeers.contains)) {
+              rec.pendingPeersHex.add(remotePeerHex);
+              _saveDeliveryRecord(device, msgIdHex, rec);
+            }
+          }
+          if (changed) {
+            _saveGroupMeta(device, meta);
+            _syncGroupCommitPeers(gidHex);
+          }
           frames.add(
-            _buildOwnDeviceRouteWire(device, decodeHex(entry.key), t).encode(),
+            _buildOwnDeviceRouteWire(device, decodeHex(gidHex), t).encode(),
           );
         }
-        return frames;
       });
+      if (frames.isNotEmpty) {
+        _emit(const GroupsUpdatedEvent());
+      }
+      return frames;
     });
 
     for (final frame in routeFrames) {
-      try {
-        await transport.sendFrame(peerId: remotePeerId, frame: frame);
-      } catch (_) {}
+      await transport.sendFrame(peerId: remotePeerId, frame: frame);
     }
+    unawaited(
+      _serialized(() async {
+        await _flushPendingReceipts();
+        await _flushPendingOutboxForPeer(remotePeerHex);
+      }),
+    );
     return remotePeerId;
   }
 

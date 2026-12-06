@@ -324,6 +324,36 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
     }
   }
 
+  Future<void> _reconnect(ContactView contact) async {
+    final addr = _addrController.text.trim();
+    if (addr.isEmpty || _connecting) return;
+    setState(() {
+      _connecting = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.reconnectPeerAddress(
+        addr: addr,
+        contactPersonaPk: contact.profile.personaPk,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Reconnected to ${contact.profile.displayName}'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _connecting = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final contact = widget.controller.contactByPersonaHex(widget.personaPkHex);
@@ -333,6 +363,11 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
 
     final theme = Theme.of(context);
     final isVerified = contact.profile.trustLevel != TrustLevel.unverifiedTofu;
+    final hasActiveGroup = widget.controller.groups.any(
+      (g) =>
+          !g.isRestoredArchive &&
+          g.memberPersonaPks.any((pk) => encodeHex(pk) == widget.personaPkHex),
+    );
 
     return Scaffold(
       appBar: AppBar(title: Text(contact.profile.displayName)),
@@ -408,14 +443,30 @@ class _ContactDetailPaneState extends State<ContactDetailPane> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  FilledButton.icon(
-                    onPressed: _connecting
-                        ? null
-                        : () => unawaited(_connectAndChat(contact)),
-                    icon: const Icon(Icons.lan_outlined),
-                    label: Text(
-                      _connecting ? 'Connecting...' : 'Connect & Start Chat',
-                    ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _connecting
+                            ? null
+                            : () => unawaited(_connectAndChat(contact)),
+                        icon: const Icon(Icons.lan_outlined),
+                        label: Text(
+                          _connecting
+                              ? 'Connecting...'
+                              : 'Connect & Start Chat',
+                        ),
+                      ),
+                      if (hasActiveGroup)
+                        OutlinedButton.icon(
+                          onPressed: _connecting
+                              ? null
+                              : () => unawaited(_reconnect(contact)),
+                          icon: const Icon(Icons.sync_outlined),
+                          label: const Text('Reconnect'),
+                        ),
+                    ],
                   ),
                 ],
               ),
