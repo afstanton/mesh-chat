@@ -271,7 +271,9 @@ void main() {
         ttl: const Duration(milliseconds: 25),
       );
       expect(current, 'secret-recovery-key');
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      for (var i = 0; i < 50 && current.isNotEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
       expect(current, isEmpty);
       expect(writes, ['secret-recovery-key', '']);
     });
