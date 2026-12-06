@@ -777,6 +777,7 @@ final class RelayClient {
       throw const InvalidArgumentsException('sinceSeq cannot be negative');
     }
     var timedOut = false;
+    Socket? rawSocket;
     _BoundedWebSocket? activeSocket;
 
     Future<(WsMailboxSession, WsServerMessage)> handshake() async {
@@ -785,6 +786,7 @@ final class RelayClient {
         maxMessageBytes: _maxWsMessageBytes,
         connectTimeout: _connectTimeout,
         isCancelled: () => timedOut,
+        onSocketCreated: (s) => rawSocket = s,
       );
       if (timedOut) {
         ws.destroy();
@@ -866,6 +868,7 @@ final class RelayClient {
         onTimeout: () {
           timedOut = true;
           activeSocket?.destroy();
+          rawSocket?.destroy();
           throw const RelayException(
             'WebSocket handshake timed out',
             retryable: true,
@@ -875,6 +878,7 @@ final class RelayClient {
     } on TimeoutException {
       timedOut = true;
       activeSocket?.destroy();
+      rawSocket?.destroy();
       throw const RelayException(
         'WebSocket handshake timed out',
         retryable: true,
@@ -905,7 +909,7 @@ final class _BoundedWebSocket {
     Uint8List initial,
   ) {
     if (initial.isNotEmpty) {
-      _buffer.add(initial);
+      _buf = Uint8List.fromList(initial);
     }
   }
 
@@ -915,7 +919,8 @@ final class _BoundedWebSocket {
   final Socket _socket;
   final int _maxMessageBytes;
   final StreamIterator<Uint8List> _iterator;
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
+  Uint8List _buf = Uint8List(0);
+  int _bufOffset = 0;
   bool _closed = false;
 
   bool get isClosed => _closed;
@@ -925,6 +930,7 @@ final class _BoundedWebSocket {
     required int maxMessageBytes,
     required Duration connectTimeout,
     required bool Function() isCancelled,
+    void Function(Socket socket)? onSocketCreated,
   }) async {
     final isSecure = uri.scheme == 'wss';
     final port = uri.hasPort ? uri.port : (isSecure ? 443 : 80);
@@ -941,6 +947,7 @@ final class _BoundedWebSocket {
         retryable: true,
       );
     }
+    onSocketCreated?.call(socket);
     if (isCancelled()) {
       socket.destroy();
       throw const RelayException(
@@ -956,7 +963,8 @@ final class _BoundedWebSocket {
     final wsKey = base64Encode(keyBytes);
     final path = uri.path.isEmpty ? '/' : uri.path;
     final pathAndQuery = uri.hasQuery ? '$path?${uri.query}' : path;
-    final hostHeader = uri.hasPort ? '${uri.host}:$port' : uri.host;
+    final formattedHost = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    final hostHeader = uri.hasPort ? '$formattedHost:$port' : formattedHost;
 
     socket.add(
       ascii.encode(
@@ -972,41 +980,45 @@ final class _BoundedWebSocket {
     final iterator = StreamIterator<Uint8List>(socket);
     final headerBuf = BytesBuilder(copy: false);
     var headerEnd = -1;
-    while (headerEnd < 0) {
-      if (isCancelled() || !await iterator.moveNext()) {
-        await iterator.cancel();
-        socket.destroy();
-        throw const RelayException(
-          'WebSocket closed during upgrade',
-          retryable: true,
-        );
+    try {
+      while (headerEnd < 0) {
+        if (isCancelled() || !await iterator.moveNext()) {
+          await iterator.cancel();
+          socket.destroy();
+          throw const RelayException(
+            'WebSocket closed during upgrade',
+            retryable: true,
+          );
+        }
+        headerBuf.add(iterator.current);
+        if (headerBuf.length > 8192) {
+          throw const RelayException(
+            'WebSocket upgrade headers exceeded 8 KiB',
+          );
+        }
+        final current = headerBuf.toBytes();
+        headerEnd = _findHeaderEnd(current);
+        if (headerEnd >= 0) {
+          final headerStr = ascii.decode(
+            current.sublist(0, headerEnd),
+            allowInvalid: true,
+          );
+          _verifyUpgradeResponse(headerStr, wsKey);
+          final leftover = Uint8List.fromList(current.sublist(headerEnd + 4));
+          return _BoundedWebSocket._withIterator(
+            socket,
+            iterator,
+            maxMessageBytes,
+            leftover,
+          );
+        }
       }
-      headerBuf.add(iterator.current);
-      if (headerBuf.length > 8192) {
-        await iterator.cancel();
-        socket.destroy();
-        throw const RelayException('WebSocket upgrade headers exceeded 8 KiB');
-      }
-      final current = headerBuf.toBytes();
-      headerEnd = _findHeaderEnd(current);
-      if (headerEnd >= 0) {
-        final headerStr = ascii.decode(
-          current.sublist(0, headerEnd),
-          allowInvalid: true,
-        );
-        _verifyUpgradeResponse(headerStr, wsKey);
-        final leftover = Uint8List.fromList(current.sublist(headerEnd + 4));
-        return _BoundedWebSocket._withIterator(
-          socket,
-          iterator,
-          maxMessageBytes,
-          leftover,
-        );
-      }
+      throw const RelayException('WebSocket upgrade failed');
+    } catch (_) {
+      await iterator.cancel();
+      socket.destroy();
+      rethrow;
     }
-    await iterator.cancel();
-    socket.destroy();
-    throw const RelayException('WebSocket upgrade failed');
   }
 
   static int _findHeaderEnd(Uint8List bytes) {
@@ -1051,17 +1063,38 @@ final class _BoundedWebSocket {
     }
   }
 
+  void _appendChunk(Uint8List chunk) {
+    if (chunk.isEmpty) return;
+    final remaining = _buf.length - _bufOffset;
+    if (remaining == 0) {
+      _buf = chunk;
+      _bufOffset = 0;
+      return;
+    }
+    final next = Uint8List(remaining + chunk.length);
+    next.setRange(0, remaining, _buf, _bufOffset);
+    next.setRange(remaining, next.length, chunk);
+    _buf = next;
+    _bufOffset = 0;
+  }
+
   Future<Uint8List?> _readExact(int count) async {
-    while (_buffer.length < count) {
+    while (_buf.length - _bufOffset < count) {
       if (!await _iterator.moveNext()) {
         return null;
       }
-      _buffer.add(_iterator.current);
+      _appendChunk(_iterator.current);
     }
-    final all = _buffer.takeBytes();
-    final out = Uint8List.fromList(all.sublist(0, count));
-    if (all.length > count) {
-      _buffer.add(all.sublist(count));
+    final out = Uint8List.fromList(
+      Uint8List.sublistView(_buf, _bufOffset, _bufOffset + count),
+    );
+    _bufOffset += count;
+    if (_bufOffset == _buf.length) {
+      _buf = Uint8List(0);
+      _bufOffset = 0;
+    } else if (_bufOffset >= 4096 && _bufOffset >= _buf.length ~/ 2) {
+      _buf = Uint8List.fromList(Uint8List.sublistView(_buf, _bufOffset));
+      _bufOffset = 0;
     }
     return out;
   }
@@ -1104,7 +1137,7 @@ final class _BoundedWebSocket {
 
       final isControl = (opcode & 0x08) != 0;
       if (isControl) {
-        if (!fin || len > 125) {
+        if (!fin || len < 0 || len > 125) {
           destroy();
           throw const RelayException('Invalid WebSocket control frame');
         }

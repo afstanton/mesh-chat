@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:mesh_chat_dart/mesh_chat_dart.dart';
 import 'package:mesh_chat_p2p_dart/mesh_chat_p2p_dart.dart';
 import 'package:path/path.dart' as p;
@@ -29,33 +28,10 @@ class _PendingReconnect {
   final Completer<Uint8List> completer;
 }
 
-Uint8List _reconnectKnockToken(
-  Uint8List groupId,
-  int epoch,
-  List<Uint8List> activeDevicePks,
-  Uint8List nonce,
-) {
-  final sorted = List<Uint8List>.of(activeDevicePks)
-    ..sort((a, b) {
-      final minLen = a.length < b.length ? a.length : b.length;
-      for (var i = 0; i < minLen; i++) {
-        if (a[i] != b[i]) return a[i].compareTo(b[i]);
-      }
-      return a.length.compareTo(b.length);
-    });
-  final epochBytes = ByteData(8)..setUint64(0, epoch);
-  final builder = BytesBuilder(copy: false)
-    ..add(utf8.encode('mesh-chat:reconnect-knock:v2'))
-    ..add(groupId)
-    ..add(epochBytes.buffer.asUint8List())
-    ..add(nonce);
-  for (final pk in sorted) {
-    builder.add(pk);
-  }
-  return Uint8List.fromList(
-    sha256.convert(builder.takeBytes()).bytes.sublist(0, 16),
-  );
-}
+const String _reconnectKnockLabel = 'mesh-chat:reconnect-knock:v3';
+
+Uint8List _reconnectKnockToken(ChatGroupHandle group, Uint8List nonce) => group
+    .exportSecret(label: _reconnectKnockLabel, context: nonce, keyLength: 16);
 
 class _PendingBootstrap {
   _PendingBootstrap({
@@ -283,6 +259,7 @@ class VaultEngineCore {
   );
   static const int _challengeWindowMs = 60 * 1000;
   static const int _maxChallengesPerWindow = 5;
+  static const int _maxGlobalChallengesPerWindow = 30;
   static const int _welcomeWindowMs = 60 * 1000;
   static const int _unackedRetentionTtlSecs = 7 * 24 * 3600;
   static const int _maxIssuedKnockTokens = 64;
@@ -317,6 +294,10 @@ class VaultEngineCore {
   final Map<String, ({String groupIdHex, int totalPlaintextBytes})>
   _blobMetaByHash = {};
   final Map<String, List<int>> _blobRequestTimestampsByPeer = {};
+  final Map<String, List<int>> _groupFrameTimestampsByPeer = {};
+  final List<({Uint8List fromPeerId, GroupFrameWire msg})>
+  _deferredGroupFrames = [];
+  static const int _maxDeferredGroupFrames = 64;
   final Map<int, ({String expectedPeerHex, Completer<Uint8List> completer})>
   _pendingBlobRequests = {};
   int _nextBlobReqId = 1;
@@ -326,7 +307,13 @@ class VaultEngineCore {
   _pendingBackfillRanges = {};
   int _nextBackfillReqId = 1;
   final Map<String, String> _peerAddrByPeerId = {};
-  final Map<String, List<DeviceRouteWire>> _pendingDeviceRoutes = {};
+  final Map<
+    String,
+    List<({String fromHex, int expiresAtSecs, DeviceRouteWire msg})>
+  >
+  _pendingDeviceRoutes = {};
+  final Map<String, Map<String, ({int expiresAtSecs, DeviceRouteWire msg})>>
+  _verifiedDeviceRoutes = {};
   final Map<String, List<String>> _discoveredAddrsByPeer = {};
   final Set<String> _connectedPeers = {};
   static const int _maxPeerIdsPerPersona = 8;
@@ -334,6 +321,7 @@ class VaultEngineCore {
   final Map<String, _PendingBootstrap> _pendingBootstraps = {};
   final Map<String, _PendingReconnect> _pendingReconnects = {};
   final Map<String, List<int>> _challengeTimestampsByPeer = {};
+  final List<int> _globalChallengeTimestamps = [];
   final Map<String, int> _solicitedWelcomePeers = {};
 
   Future<void> _mutationQueue = Future<void>.value();
@@ -899,6 +887,7 @@ class VaultEngineCore {
     String? anchorPath,
     required Uint8List masterKey,
     required Uint8List p2pSeed,
+    int? minCommitSeq,
   }) {
     return _serialized(() async {
       final masterCopy = Uint8List.fromList(masterKey);
@@ -911,6 +900,13 @@ class VaultEngineCore {
           anchorPath: anchorPath,
           masterKey: masterCopy,
         );
+        final dbSeq = device.commitSeq;
+        if (minCommitSeq != null && dbSeq < minCommitSeq) {
+          device.dispose();
+          throw StorageException(
+            'Vault rollback detected (db commit_seq $dbSeq < keystore anchor $minCommitSeq)',
+          );
+        }
         _device = device;
         _carrierCache ??= P2pCarrierCache.create();
         _loadVaultMeta(device);
@@ -1309,8 +1305,7 @@ class VaultEngineCore {
       map.remove(k);
     }
     if (!map.containsKey(peerHex) && map.length >= maxPeers) {
-      final oldestKey = map.keys.first;
-      map.remove(oldestKey);
+      return false;
     }
     final history = map.putIfAbsent(peerHex, () => <int>[]);
     if (history.length >= maxPerPeer) {
@@ -1328,6 +1323,13 @@ class VaultEngineCore {
     if (transport == null) return;
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _globalChallengeTimestamps.removeWhere(
+      (ts) => nowMs - ts > _challengeWindowMs,
+    );
+    if (_globalChallengeTimestamps.length >= _maxGlobalChallengesPerWindow) {
+      return;
+    }
+    _globalChallengeTimestamps.add(nowMs);
     final fromHex = encodeHex(fromPeerId);
     if (!_checkAndRecordPeerRateLimit(
       _challengeTimestampsByPeer,
@@ -1351,16 +1353,15 @@ class VaultEngineCore {
         if (entry.value.isRestoredArchive) continue;
         final group = _groups[entry.key];
         if (group == null) continue;
-        final expected = _reconnectKnockToken(
-          decodeHex(entry.key),
-          group.epoch,
-          group.activeLeaves().map((l) => l.deviceMlsPk).toList(),
-          challenge.nonce,
-        );
-        if (constantTimeEquals(token, expected)) {
-          isReconnectMatch = true;
-          break;
-        }
+        try {
+          final expected = _reconnectKnockToken(group, challenge.nonce);
+          final matched = constantTimeEquals(token, expected);
+          zeroizeBytes(expected);
+          if (matched) {
+            isReconnectMatch = true;
+            break;
+          }
+        } catch (_) {}
       }
     }
     if (!isInviteMatch && !isReconnectMatch) {
@@ -1444,8 +1445,8 @@ class VaultEngineCore {
         if (!reconnect.completer.isCompleted) {
           reconnect.completer.complete(proof.devicePk);
         }
-      } catch (e) {
-        await rejectReconnect(e.toString());
+      } catch (_) {
+        await rejectReconnect('Authentication failed');
       }
       return;
     }
@@ -1561,24 +1562,32 @@ class VaultEngineCore {
         _saveAppIndex(device);
       });
       _syncGroupCommitPeers(groupIdHex);
+      unawaited(_announceOwnRouteToPeer(groupIdHex, fromPeerId));
 
       _emit(const GroupsUpdatedEvent());
       _emit(BootstrapCompletedEvent(groupIdHex));
       if (!pending.completer.isCompleted) {
         pending.completer.complete(groupIdHex);
       }
-    } catch (e) {
+    } catch (_) {
       if (createdHandle != null) {
         createdHandle!.dispose();
       }
       if (createdGroupIdHex != null) {
         _groups.remove(createdGroupIdHex);
       }
-      await reject(e.toString());
+      await reject('Authentication failed');
     }
   }
 
   Future<void> _handleWelcome(Uint8List fromPeerId, WelcomeWire msg) async {
+    if (msg.groupId.length != 16 ||
+        (msg.groupId[0] == 0x6D &&
+            msg.groupId[1] == 0x63 &&
+            msg.groupId[2] == 0x30 &&
+            msg.groupId[3] == 0x3A)) {
+      return;
+    }
     final groupIdHex = encodeHex(msg.groupId);
     if (_groups.containsKey(groupIdHex) || _groupMeta.containsKey(groupIdHex)) {
       return;
@@ -1603,9 +1612,15 @@ class VaultEngineCore {
     });
     _solicitedWelcomePeers.remove(peerHex);
 
+    final sanitizedTitle = sanitizeDisplayText(
+      msg.title,
+      maxLen: maxWireTitleLength,
+    );
     final title = msg.isOneToOne
         ? _resolvePeerTitle(msg.rosterPersonaPks)
-        : msg.title;
+        : (sanitizedTitle.isEmpty
+              ? 'Group ${shortHex(msg.groupId)}'
+              : sanitizedTitle);
     final selfHex = _guardDevice((d) => encodeHex(d.personaPk));
     final peerMap = <String, String>{};
     for (final pk in msg.rosterPersonaPks) {
@@ -1637,9 +1652,7 @@ class VaultEngineCore {
     });
     _syncGroupCommitPeers(groupIdHex);
 
-    if (msg.peerRoutes.isNotEmpty) {
-      unawaited(_announceOwnRouteToGroup(groupIdHex, msg.peerRoutes));
-    }
+    unawaited(_announceOwnRouteToPeer(groupIdHex, fromPeerId));
 
     _emit(const GroupsUpdatedEvent());
     _emit(BootstrapCompletedEvent(groupIdHex));
@@ -1669,20 +1682,44 @@ class VaultEngineCore {
     final meta = _groupMeta[groupIdHex];
     if (meta == null) return;
     final fromPeerHex = encodeHex(fromPeerId);
-    final roster = meta.memberPersonaPksHex.map(decodeHex).toList();
-    final outcome = _guardGroup(groupIdHex, (group) {
-      return group.receiveP2pFrame(
-        frameBytes: msg.wireFrame,
-        rosterPersonaPks: roster,
-        sendReceipts: true,
-      );
-    });
-
+    if (!meta.peerDevicePksHex.contains(fromPeerHex)) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!_checkAndRecordPeerRateLimit(
+      _groupFrameTimestampsByPeer,
+      fromPeerHex,
+      nowMs,
+      windowMs: 10 * 1000,
+      maxPerPeer: 600,
+    )) {
+      return;
+    }
+    final roster = meta.memberPersonaPksHex.map(decodeHex).toList();
+    final P2pReceiveOutcome outcome;
+    try {
+      outcome = _guardGroup(groupIdHex, (group) {
+        return group.receiveP2pFrame(
+          frameBytes: msg.wireFrame,
+          rosterPersonaPks: roster,
+          sendReceipts: true,
+        );
+      });
+    } on RetryableProtocolException {
+      final alreadyQueued = _deferredGroupFrames.any(
+        (d) => constantTimeEquals(d.msg.wireFrame, msg.wireFrame),
+      );
+      if (!alreadyQueued &&
+          _deferredGroupFrames.length < _maxDeferredGroupFrames) {
+        _deferredGroupFrames.add((fromPeerId: fromPeerId, msg: msg));
+      }
+      unawaited(_flushPendingReceipts());
+      return;
+    }
+
     var messagesDirty = false;
     if (outcome is P2pProcessedOutcome) {
+      final processed = outcome;
       _guardDevice((device) {
-        for (final event in outcome.events) {
+        for (final event in processed.events) {
           if (event is ChatMessageReceivedEvent) {
             final msgIdHex = encodeHex(event.envelope.msgId);
             meta.lastMsgIdHex = msgIdHex;
@@ -1709,10 +1746,10 @@ class VaultEngineCore {
           }
         }
         meta.lastActivityMs = nowMs;
-        if (outcome.events.isNotEmpty) {
+        if (processed.events.isNotEmpty) {
           _saveGroupMeta(device, meta);
         }
-        if (outcome.events.any(
+        if (processed.events.any(
           (e) => e is CommitMergedEvent || e is MemberJoinedEvent,
         )) {
           _drainPendingDeviceRoutes(groupIdHex);
@@ -1730,6 +1767,23 @@ class VaultEngineCore {
     if (messagesDirty) {
       _emit(MessagesUpdatedEvent(groupIdHex));
       _emit(const GroupsUpdatedEvent());
+    }
+    if (outcome is P2pProcessedOutcome &&
+        outcome.events.any(
+          (e) => e is CommitMergedEvent || e is MemberJoinedEvent,
+        )) {
+      unawaited(_serialized(_replayDeferredGroupFrames));
+    }
+  }
+
+  Future<void> _replayDeferredGroupFrames() async {
+    if (_deferredGroupFrames.isEmpty) return;
+    final batch = List<({Uint8List fromPeerId, GroupFrameWire msg})>.of(
+      _deferredGroupFrames,
+    );
+    _deferredGroupFrames.clear();
+    for (final entry in batch) {
+      await _handleGroupFrame(entry.fromPeerId, entry.msg);
     }
   }
 
@@ -1826,6 +1880,9 @@ class VaultEngineCore {
         groupIdHex: encodeHex(ob.groupId),
         deliveryId: ob.deliveryId,
       );
+    }
+    if (obligations.isNotEmpty && _deferredGroupFrames.isNotEmpty) {
+      unawaited(_serialized(_replayDeferredGroupFrames));
     }
   }
 
@@ -1956,6 +2013,8 @@ class VaultEngineCore {
     }
   }
 
+  int commitSeq() => _guardDevice((d) => d.commitSeq);
+
   Future<ContactView> importInviteUri(String uri) {
     return _serialized(() async {
       final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1975,6 +2034,13 @@ class VaultEngineCore {
 
       final personaHex = encodeHex(card.personaPk);
       final cardB64 = base64Encode(card.cborBytes);
+      final sanitizedHint = sanitizeDisplayText(
+        card.displayHint,
+        maxLen: maxWireTitleLength,
+      );
+      final resolvedHint = sanitizedHint.isEmpty
+          ? 'Peer ${shortHex(card.personaPk)}'
+          : sanitizedHint;
       final safety = _guardDevice((device) {
         final existing = device.loadContacts().where(
           (c) => encodeHex(c.personaPk) == personaHex,
@@ -1985,9 +2051,7 @@ class VaultEngineCore {
         device.upsertContact(
           ContactProfile(
             personaPk: card.personaPk,
-            displayName: card.displayHint.isEmpty
-                ? 'Peer ${shortHex(card.personaPk)}'
-                : card.displayHint,
+            displayName: resolvedHint,
             trustLevel: trust,
             relayHints: card.relayHints,
             knockToken: card.knockToken,
@@ -2007,7 +2071,7 @@ class VaultEngineCore {
         orElse: () => ContactView(
           profile: ContactProfile(
             personaPk: card.personaPk,
-            displayName: card.displayHint,
+            displayName: resolvedHint,
           ),
           personaPkHex: personaHex,
           safetyNumberFormatted: formatSafetyNumber(safety.numeric),
@@ -3012,13 +3076,13 @@ class VaultEngineCore {
       return;
     }
     try {
-      final ciphertext = await file.readAsBytes();
-      final rangeBytes = BlobEncoder.serveRange(
-        ciphertext: ciphertext,
+      final rangeBytes = BlobEncoder.serveRangeFromFile(
+        filePath: auth.blobPath!,
         blobHash: decodeHex(req.blobHashHex),
         totalPlaintextBytes: auth.totalPlaintextBytes,
         startChunk: req.startChunk,
         chunkCount: req.chunkCount,
+        outboardPath: '${auth.blobPath!}.bao',
       );
       await transport.sendFrame(
         peerId: fromPeerId,
@@ -3177,13 +3241,18 @@ class VaultEngineCore {
 
       final personaHex = encodeHex(card.personaPk);
       final cardB64 = base64Encode(card.cborBytes);
+      final sanitizedHint = sanitizeDisplayText(
+        card.displayHint,
+        maxLen: maxWireTitleLength,
+      );
+      final resolvedHint = sanitizedHint.isEmpty
+          ? 'Peer ${shortHex(card.personaPk)}'
+          : sanitizedHint;
       _guardDevice((device) {
         device.upsertContact(
           ContactProfile(
             personaPk: card.personaPk,
-            displayName: card.displayHint.isEmpty
-                ? 'Peer ${shortHex(card.personaPk)}'
-                : card.displayHint,
+            displayName: resolvedHint,
             trustLevel: TrustLevel.verifiedInPersonQr,
             relayHints: card.relayHints,
             knockToken: card.knockToken,
@@ -3616,19 +3685,24 @@ class VaultEngineCore {
       final existingPeers = meta.peerDevicePksHex
           .where((pHex) => pHex != d2PeerHex)
           .toList();
-      final peerRoutes = <PeerRouteInfo>[];
+      final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final cachedRoutes = _verifiedDeviceRoutes[groupIdHex];
+      cachedRoutes?.removeWhere((_, entry) => entry.expiresAtSecs < nowSecs);
+      final relayedRouteFrames = <Uint8List>[];
       final transport = _transport;
       if (transport != null) {
-        peerRoutes.add(
-          PeerRouteInfo(peerId: transport.peerId, addr: transport.localAddr),
+        final ownRoute = _guardDevice(
+          (device) => _buildOwnDeviceRouteWire(device, groupId, transport),
         );
+        relayedRouteFrames.add(ownRoute.encode());
       }
-      for (final pHex in existingPeers) {
-        final addr =
-            _peerAddrByPeerId[pHex] ??
-            _discoveredAddrsByPeer[pHex]?.firstOrNull ??
-            '';
-        peerRoutes.add(PeerRouteInfo(peerId: decodeHex(pHex), addr: addr));
+      if (cachedRoutes != null) {
+        for (final pHex in existingPeers) {
+          final cached = cachedRoutes[pHex];
+          if (cached != null && cached.expiresAtSecs >= nowSecs) {
+            relayedRouteFrames.add(cached.msg.encode());
+          }
+        }
       }
       if (!meta.peerDevicePksHex.contains(d2PeerHex)) {
         meta.peerDevicePksHex.add(d2PeerHex);
@@ -3646,19 +3720,24 @@ class VaultEngineCore {
           isOneToOne: meta.isOneToOne,
           rosterPersonaPks: roster,
           welcomeFrame: added.welcomeFrame,
-          peerRoutes: peerRoutes,
         ).encode(),
         commitWire: GroupFrameWire(
           groupId: groupId,
           wireFrame: added.commitFrame,
         ).encode(),
         existingPeers: existingPeers,
+        relayedRouteFrames: relayedRouteFrames,
       );
     });
 
     final transport = _transport;
     if (transport != null) {
       await transport.sendFrame(peerId: d2PeerId, frame: prepared.welcomeWire);
+      for (final routeFrame in prepared.relayedRouteFrames) {
+        try {
+          await transport.sendFrame(peerId: d2PeerId, frame: routeFrame);
+        } catch (_) {}
+      }
       for (final peerHex in prepared.existingPeers) {
         try {
           await transport.sendFrame(
@@ -3702,45 +3781,25 @@ class VaultEngineCore {
     );
   }
 
-  Future<void> _announceOwnRouteToGroup(
+  Future<void> _announceOwnRouteToPeer(
     String groupIdHex,
-    List<PeerRouteInfo> routes,
+    Uint8List targetPeerId,
   ) async {
-    final transport = _transport;
-    if (transport == null) return;
-    for (final route in routes) {
-      final rHex = encodeHex(route.peerId);
-      if (rHex == encodeHex(transport.peerId)) continue;
-      if (route.addr.isNotEmpty && !_connectedPeers.contains(rHex)) {
-        try {
-          await transport.connect(route.addr, expectedPeerId: route.peerId);
-        } catch (_) {}
-      }
-    }
     final prepared = await _serialized(() async {
       final t = _transport;
       final meta = _groupMeta[groupIdHex];
-      if (t == null || meta == null) return null;
+      if (t == null || meta == null || meta.isRestoredArchive) return null;
+      if (constantTimeEquals(t.peerId, targetPeerId)) return null;
       final routeFrame = _guardDevice(
         (device) =>
             _buildOwnDeviceRouteWire(device, decodeHex(groupIdHex), t).encode(),
       );
-      return (frame: routeFrame, peers: meta.peerDevicePksHex.toList(), t: t);
+      return (frame: routeFrame, t: t);
     });
     if (prepared == null) return;
-    final selfHex = encodeHex(prepared.t.peerId);
-    final targets = <String>{
-      ...prepared.peers,
-      for (final route in routes) encodeHex(route.peerId),
-    }..remove(selfHex);
-    for (final peerHex in targets) {
-      try {
-        await prepared.t.sendFrame(
-          peerId: decodeHex(peerHex),
-          frame: prepared.frame,
-        );
-      } catch (_) {}
-    }
+    try {
+      await prepared.t.sendFrame(peerId: targetPeerId, frame: prepared.frame);
+    } catch (_) {}
   }
 
   bool _recordPeerForPersona(
@@ -3798,12 +3857,15 @@ class VaultEngineCore {
         .where((leaf) => constantTimeEquals(leaf.deviceMlsPk, proof.devicePk))
         .toList();
     if (matchingLeaves.isEmpty) {
+      final fromHex = encodeHex(fromPeerId);
       final buf = _pendingDeviceRoutes.putIfAbsent(
         gidHex,
-        () => <DeviceRouteWire>[],
+        () => <({String fromHex, int expiresAtSecs, DeviceRouteWire msg})>[],
       );
-      if (buf.length < 16) {
-        buf.add(msg);
+      buf.removeWhere((e) => e.expiresAtSecs < nowSecs);
+      final fromCount = buf.where((e) => e.fromHex == fromHex).length;
+      if (fromCount < 2 && buf.length < 16) {
+        buf.add((fromHex: fromHex, expiresAtSecs: proof.expiresAt, msg: msg));
       }
       return;
     }
@@ -3812,6 +3874,16 @@ class VaultEngineCore {
     final peerHex = encodeHex(msg.peerId);
     final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
     if (peerHex == selfPeerHex) return;
+
+    final verifiedByGroup = _verifiedDeviceRoutes.putIfAbsent(
+      gidHex,
+      () => <String, ({int expiresAtSecs, DeviceRouteWire msg})>{},
+    );
+    verifiedByGroup.removeWhere((_, entry) => entry.expiresAtSecs < nowSecs);
+    if (verifiedByGroup.containsKey(peerHex) ||
+        verifiedByGroup.length < maxWireRosterEntries) {
+      verifiedByGroup[peerHex] = (expiresAtSecs: proof.expiresAt, msg: msg);
+    }
 
     final wasNewPeer = !meta.peerDevicePksHex.contains(peerHex);
     var changed = false;
@@ -3835,7 +3907,8 @@ class VaultEngineCore {
       _emit(const GroupsUpdatedEvent());
     }
     final transport = _transport;
-    if (transport != null &&
+    if (!wasNewPeer &&
+        transport != null &&
         msg.addr.isNotEmpty &&
         !_connectedPeers.contains(peerHex)) {
       unawaited(
@@ -3859,17 +3932,21 @@ class VaultEngineCore {
           }
         }
       });
-      if (constantTimeEquals(fromPeerId, msg.peerId) &&
-          !meta.isRestoredArchive) {
+      if (!meta.isRestoredArchive) {
         final ownRouteFrame = _guardDevice(
           (device) =>
               _buildOwnDeviceRouteWire(device, msg.groupId, transport).encode(),
         );
-        unawaited(
-          transport
-              .sendFrame(peerId: fromPeerId, frame: ownRouteFrame)
-              .catchError((_) {}),
-        );
+        unawaited(() async {
+          if (msg.addr.isNotEmpty && !_connectedPeers.contains(peerHex)) {
+            try {
+              await transport.connect(msg.addr, expectedPeerId: msg.peerId);
+            } catch (_) {}
+          }
+          try {
+            await transport.sendFrame(peerId: msg.peerId, frame: ownRouteFrame);
+          } catch (_) {}
+        }());
       }
       unawaited(
         _serialized(() async {
@@ -3883,8 +3960,8 @@ class VaultEngineCore {
   void _drainPendingDeviceRoutes(String groupIdHex) {
     final pending = _pendingDeviceRoutes.remove(groupIdHex);
     if (pending == null || pending.isEmpty) return;
-    for (final msg in pending) {
-      _handleDeviceRoute(msg.peerId, msg);
+    for (final entry in pending) {
+      _handleDeviceRoute(decodeHex(entry.fromHex), entry.msg);
     }
   }
 
@@ -3905,11 +3982,10 @@ class VaultEngineCore {
         ? null
         : encodeHex(contactPersonaPk);
 
+    final nonce = generateRandomBytes(32);
     final prep = await _serialized(() async {
       final expectedDevicePksHex = <String>{};
-      String? anchorGroupIdHex;
-      var anchorEpoch = 0;
-      var anchorLeaves = const <Uint8List>[];
+      Uint8List? knockToken;
       _guardDevice((device) {
         final selfDeviceHex = encodeHex(device.deviceMlsPk);
         for (final entry in _groupMeta.entries) {
@@ -3933,38 +4009,26 @@ class VaultEngineCore {
             expectedDevicePksHex.add(devHex);
             groupHasExpected = true;
           }
-          if (groupHasExpected) {
-            if (anchorGroupIdHex == null) {
-              anchorGroupIdHex = entry.key;
-              anchorEpoch = group.epoch;
-              anchorLeaves = leaves.map((l) => l.deviceMlsPk).toList();
-            }
+          if (groupHasExpected && knockToken == null) {
+            knockToken = _reconnectKnockToken(group, nonce);
           }
         }
       });
-      if (anchorGroupIdHex == null || expectedDevicePksHex.isEmpty) {
+      if (knockToken == null || expectedDevicePksHex.isEmpty) {
         throw InvalidArgumentsException(
           'No active group members found to reconnect',
         );
       }
       return (
-        anchorGroupIdHex: anchorGroupIdHex!,
-        anchorEpoch: anchorEpoch,
-        anchorLeaves: anchorLeaves,
+        knockToken: knockToken!,
         expectedDevicePksHex: expectedDevicePksHex,
       );
     });
 
     final remotePeerId = await transport.connect(trimmedAddr);
     final remotePeerHex = encodeHex(remotePeerId);
-    final nonce = generateRandomBytes(32);
     final origin = canonicalLanOrigin(transport.peerId, remotePeerId);
-    final knockToken = _reconnectKnockToken(
-      decodeHex(prep.anchorGroupIdHex),
-      prep.anchorEpoch,
-      prep.anchorLeaves,
-      nonce,
-    );
+    final knockToken = prep.knockToken;
     final completer = Completer<Uint8List>();
     _pendingReconnects[remotePeerHex] = _PendingReconnect(
       nonce: nonce,
@@ -4166,7 +4230,7 @@ class VaultEngineCore {
         ).encode(),
       );
     } catch (_) {
-      await sendError('Failed to serve blob range');
+      await sendError('Failed to serve backfill request');
     }
   }
 
@@ -4229,7 +4293,7 @@ class VaultEngineCore {
         ).encode(),
       );
     } catch (_) {
-      await sendError('Failed to serve blob range');
+      await sendError('Failed to serve backfill range');
     }
   }
 
@@ -5137,6 +5201,7 @@ class VaultEngine {
     String? anchorPath,
     required Uint8List masterKey,
     required Uint8List p2pSeed,
+    int? minCommitSeq,
   }) async {
     if (!_isIsolate) {
       return _core!.openExisting(
@@ -5144,6 +5209,7 @@ class VaultEngine {
         anchorPath: anchorPath,
         masterKey: masterKey,
         p2pSeed: p2pSeed,
+        minCommitSeq: minCommitSeq,
       );
     }
     return _call<VaultIdentityInfo>('openExisting', {
@@ -5151,6 +5217,7 @@ class VaultEngine {
       'anchorPath': anchorPath,
       'masterKey': masterKey,
       'p2pSeed': p2pSeed,
+      'minCommitSeq': minCommitSeq,
     });
   }
 
@@ -5178,6 +5245,11 @@ class VaultEngine {
   Future<ContactView> importInviteUri(String uri) async {
     if (!_isIsolate) return _core!.importInviteUri(uri);
     return _call<ContactView>('importInviteUri', {'uri': uri});
+  }
+
+  Future<int> commitSeq() async {
+    if (!_isIsolate) return _core!.commitSeq();
+    return _call<int>('commitSeq', const {});
   }
 
   Future<List<ContactView>> loadContacts() async {
@@ -5929,6 +6001,7 @@ Future<Object?> _dispatchIsolateMethod(
           anchorPath: args['anchorPath'] as String?,
           masterKey: masterKey,
           p2pSeed: p2pSeed,
+          minCommitSeq: args['minCommitSeq'] as int?,
         );
       } finally {
         zeroizeBytes(masterKey);
@@ -5948,6 +6021,7 @@ Future<Object?> _dispatchIsolateMethod(
       }
     }(),
     'importInviteUri' => await core.importInviteUri(args['uri']! as String),
+    'commitSeq' => core._guardDevice((d) => d.commitSeq),
     'loadContacts' => core.loadContacts(),
     'setContactTrustLevel' => () async {
       await core.setContactTrustLevel(

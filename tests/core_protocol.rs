@@ -4,8 +4,9 @@ use mesh_chat::{
     Channel, DagError, DeviceAuthorization, DeviceRevocation, Envelope, EnvelopeError,
     ForkComparison, ForkSnapshotRing, MAX_CAUSAL_PARENTS, MAX_CBOR_DEPTH, MAX_ENVELOPE_BYTES,
     MAX_FORK_SNAPSHOTS, MAX_PENDING_PER_GROUP, MAX_PENDING_PER_SENDER, MAX_REPLAY_BATCH_RECORDS,
-    MAX_REVOCATION_ENTRIES, MeshIdentityRoster, RecordProvenance, RevocationRegistry, StaticRoster,
-    SyncControl, VerifiedLiveEnvelope, compare_frontier_heads, from_det_slice, to_det_vec,
+    MAX_REVOCATION_ENTRIES, MAX_REVOCATIONS_PER_PERSONA, MeshIdentityRoster, RecordProvenance,
+    RevocationRegistry, StaticRoster, SyncControl, VerifiedLiveEnvelope, compare_frontier_heads,
+    from_det_slice, to_det_vec,
 };
 use rand::rngs::OsRng;
 use std::collections::BTreeSet;
@@ -58,7 +59,15 @@ fn device_auth_and_revocation_lifecycle() {
 fn revocation_registry_checks_roster_and_enforces_limit() {
     let member = gen_key();
     let outsider = gen_key();
-    let roster = StaticRoster::from_members([member.verifying_key().to_bytes()]);
+    let num_members = MAX_REVOCATION_ENTRIES / MAX_REVOCATIONS_PER_PERSONA;
+    let members: Vec<SigningKey> = std::iter::once(member)
+        .chain((1..num_members).map(|_| gen_key()))
+        .collect();
+    let member_pks: Vec<[u8; 32]> = members
+        .iter()
+        .map(|k| k.verifying_key().to_bytes())
+        .collect();
+    let roster = StaticRoster::from_members(member_pks);
 
     let mut registry = RevocationRegistry::new();
     let outsider_rev = DeviceRevocation::sign(&outsider, [1u8; 32], 1).unwrap();
@@ -67,28 +76,39 @@ fn revocation_registry_checks_roster_and_enforces_limit() {
         Err(AuthError::NotCertifiedMember)
     );
 
-    let member_rev = DeviceRevocation::sign(&member, [2u8; 32], 1).unwrap();
+    // Single persona is capped at MAX_REVOCATIONS_PER_PERSONA (64), leaving room for others.
+    let member_rev = DeviceRevocation::sign(&members[0], [2u8; 32], 1).unwrap();
     registry
         .record_revocation_for_roster(&member_rev, &roster)
         .unwrap();
 
-    for i in 1..MAX_REVOCATION_ENTRIES {
+    for i in 1..MAX_REVOCATIONS_PER_PERSONA {
         let mut dev = [0u8; 32];
         dev[..8].copy_from_slice(&(i as u64 + 10).to_be_bytes());
-        let r = DeviceRevocation::sign(&member, dev, 1).unwrap();
+        let r = DeviceRevocation::sign(&members[0], dev, 1).unwrap();
         registry.record_revocation_for_roster(&r, &roster).unwrap();
     }
 
-    let overflow = DeviceRevocation::sign(&member, [255u8; 32], 1).unwrap();
+    let per_persona_overflow = DeviceRevocation::sign(&members[0], [254u8; 32], 1).unwrap();
     assert_eq!(
-        registry.record_revocation_for_roster(&overflow, &roster),
+        registry.record_revocation_for_roster(&per_persona_overflow, &roster),
         Err(AuthError::RegistryFull {
-            limit: MAX_REVOCATION_ENTRIES
+            limit: MAX_REVOCATIONS_PER_PERSONA
         })
     );
 
+    // Remaining personas can fill the global registry up to MAX_REVOCATION_ENTRIES.
+    for m in &members[1..] {
+        for i in 0..MAX_REVOCATIONS_PER_PERSONA {
+            let mut dev = [0u8; 32];
+            dev[..8].copy_from_slice(&(i as u64 + 10).to_be_bytes());
+            let r = DeviceRevocation::sign(m, dev, 1).unwrap();
+            registry.record_revocation_for_roster(&r, &roster).unwrap();
+        }
+    }
+
     // Updating an existing entry monotonically is still permitted at capacity.
-    let monotonic_update = DeviceRevocation::sign(&member, [2u8; 32], 9).unwrap();
+    let monotonic_update = DeviceRevocation::sign(&members[0], [2u8; 32], 9).unwrap();
     registry
         .record_revocation_for_roster(&monotonic_update, &roster)
         .unwrap();
@@ -341,6 +361,14 @@ fn causal_history_live_cascade_control_rejection_and_pending_limits() {
             limit: MAX_PENDING_PER_GROUP
         })
     );
+
+    // Evicting from heaviest sender and older epochs frees pending slots cleanly.
+    assert!(group_hist.evict_oldest_from_heaviest_sender());
+    assert_eq!(
+        group_hist.evict_older_than_epoch(3),
+        MAX_PENDING_PER_GROUP - 1
+    );
+    assert!(group_hist.missing_parents().is_empty());
 }
 
 #[test]

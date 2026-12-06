@@ -1492,3 +1492,73 @@ fn handle_transactional_backfill_import_overlaps_live_and_persists_restart() {
         RecordProvenance::LiveMlsVerified
     );
 }
+
+#[test]
+fn serve_range_from_file_matches_in_memory_and_validates_inputs() {
+    let dir = TempDir::new().unwrap();
+    let plaintext = deterministic_bytes(0x5EED, 128 * 1024 + 123);
+    let encoded =
+        BlobEncoder::encode_bytes(&plaintext, "application/octet-stream").expect("encode");
+
+    let mut source = InMemoryChunkSource::default();
+    source.insert(&encoded);
+    let expected = source
+        .serve_range(&encoded.pointer.blob_hash, 2, 3)
+        .expect("in-memory serve_range");
+
+    let ct_path = dir.path().join("blob.ct");
+    fs::write(&ct_path, &encoded.ciphertext).unwrap();
+
+    let ob_path = dir.path().join("blob.bao");
+    let from_file = mesh_chat::serve_range_from_file(
+        &ct_path,
+        &encoded.pointer.blob_hash,
+        encoded.pointer.plaintext_bytes,
+        2,
+        3,
+        Some(&ob_path),
+    )
+    .expect("serve_range_from_file");
+    assert_eq!(from_file, expected);
+    assert!(ob_path.exists());
+
+    // Second call reuses the cached outboard file.
+    let from_cached = mesh_chat::serve_range_from_file(
+        &ct_path,
+        &encoded.pointer.blob_hash,
+        encoded.pointer.plaintext_bytes,
+        2,
+        3,
+        Some(&ob_path),
+    )
+    .expect("serve_range_from_file cached");
+    assert_eq!(from_cached, expected);
+
+    // Wrong hash is rejected when uncached.
+    let mut bad_hash = encoded.pointer.blob_hash;
+    bad_hash[0] ^= 0xff;
+    assert!(
+        mesh_chat::serve_range_from_file(
+            &ct_path,
+            &bad_hash,
+            encoded.pointer.plaintext_bytes,
+            2,
+            3,
+            None,
+        )
+        .is_err()
+    );
+
+    // Missing file returns BlobNotFound.
+    assert!(matches!(
+        mesh_chat::serve_range_from_file(
+            &dir.path().join("missing.ct"),
+            &encoded.pointer.blob_hash,
+            encoded.pointer.plaintext_bytes,
+            0,
+            1,
+            None,
+        ),
+        Err(BlobError::BlobNotFound)
+    ));
+}

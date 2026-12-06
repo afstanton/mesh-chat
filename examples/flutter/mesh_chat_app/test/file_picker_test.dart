@@ -498,5 +498,26 @@ void main() {
         expect(sharedBytes, Uint8List.fromList([4, 5, 6]));
       },
     );
+
+    test('desktop saveBytes writes atomically via sibling temp file and leaves no tmp residue', () async {
+      final targetFile = File('${tempDir.path}/atomic_backup.meshbak');
+      await targetFile.writeAsBytes([1, 2, 3], flush: true);
+      fakePlatform.nextSaveLocation = FileSaveLocation(targetFile.path);
+
+      final nativePicker = NativeAppFilePicker(isMobileOverride: false);
+      final savedPath = await nativePicker.saveBytes(
+        suggestedName: 'atomic_backup.meshbak',
+        extensions: const ['meshbak'],
+        buildBytes: () => Uint8List.fromList([9, 8, 7, 6]),
+      );
+
+      expect(savedPath, targetFile.path);
+      expect(await targetFile.readAsBytes(), Uint8List.fromList([9, 8, 7, 6]));
+      final leftovers = tempDir
+          .listSync()
+          .where((e) => e.path.contains('.tmp.'))
+          .toList();
+      expect(leftovers, isEmpty);
+    });
   });
 }

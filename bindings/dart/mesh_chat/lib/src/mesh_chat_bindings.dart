@@ -81,6 +81,14 @@ external int mesh_chat_device_create_key_package(
   ffi.Pointer<ffi.Size> outLen,
 );
 
+@ffi.Native<
+  ffi.Int32 Function(ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Uint64>)
+>()
+external int mesh_chat_device_commit_seq(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Uint64> outSeq,
+);
+
 // ---------------------------------------------------------------------------
 // Group
 // ---------------------------------------------------------------------------
@@ -168,6 +176,31 @@ external int mesh_chat_group_epoch(
 >()
 external int mesh_chat_group_id(
   ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
+  ffi.Pointer<ffi.Size> outLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_group_export_secret(
+  ffi.Pointer<ffi.Void> handle,
+  ffi.Pointer<ffi.Void> deviceHandle,
+  ffi.Pointer<ffi.Uint8> labelPtr,
+  int labelLen,
+  ffi.Pointer<ffi.Uint8> contextPtr,
+  int contextLen,
+  int keyLength,
   ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBuf,
   ffi.Pointer<ffi.Size> outLen,
 );
@@ -951,6 +984,35 @@ external int mesh_chat_blob_serve_range(
   int totalPlaintextBytes,
   int startChunk,
   int chunkCount,
+  ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBaoBuf,
+  ffi.Pointer<ffi.Size> outBaoLen,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Uint64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
+    ffi.Pointer<ffi.Pointer<ffi.Uint8>>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external int mesh_chat_blob_serve_range_from_file(
+  ffi.Pointer<ffi.Uint8> pathPtr,
+  int pathLen,
+  ffi.Pointer<ffi.Uint8> blobHashPtr,
+  int blobHashLen,
+  int totalPlaintextBytes,
+  int startChunk,
+  int chunkCount,
+  ffi.Pointer<ffi.Uint8> outboardPathPtr,
+  int outboardPathLen,
   ffi.Pointer<ffi.Pointer<ffi.Uint8>> outBaoBuf,
   ffi.Pointer<ffi.Size> outBaoLen,
 );

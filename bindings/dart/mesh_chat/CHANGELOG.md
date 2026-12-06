@@ -1,3 +1,9 @@
+## 0.1.3
+
+- Upgraded native dependency to `mesh-chat 0.1.3`.
+- Added `ChatGroupHandle.exportSecret` (with zeroized secret FFI buffer and UTF-8 byte label validation), `BlobEncoder.serveRangeFromFile` (with optional `outboardPath` cache), `ChatDevice.commitSeq`, and `MailboxFrameParked`.
+- Hardened `FileAnchor` (stale `.tmp.*` cleanup and Unix parent directory `fsync` after rename) and `RelayClient` WebSocket handshake/reader (socket & iterator cleanup on timeout/reject, linear `_readExact`, negative control-frame length check, and IPv6 `Host` brackets).
+
 ## 0.1.2
 
 - Upgraded native dependency to `mesh-chat 0.1.2`.

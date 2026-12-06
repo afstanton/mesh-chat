@@ -148,6 +148,21 @@ struct FileAnchor {
 
 impl FileAnchor {
     fn new(path: PathBuf) -> Self {
+        if let (Some(parent), Some(base)) = (path.parent(), path.file_name()) {
+            let mut prefix = base.to_os_string();
+            prefix.push(".tmp.");
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&prefix.to_string_lossy().into_owned())
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
         Self {
             path,
             mu: Mutex::new(()),
@@ -220,6 +235,13 @@ impl AnchorProvider for FileAnchor {
         drop(f);
         fs::rename(&tmp_path, &self.path)
             .map_err(|e| StorageError::Anchor(format!("rename anchor failed: {e}")))?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -1637,6 +1659,39 @@ pub unsafe extern "C" fn mesh_chat_device_mls_pk(
     })
 }
 
+/// Read the device vault's authenticated monotonic `commit_seq`.
+///
+/// # Safety
+///
+/// - `handle` must be a valid `DeviceHandle`.
+/// - `out_seq` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_device_commit_seq(
+    handle: *mut DeviceHandle,
+    out_seq: *mut u64,
+) -> i32 {
+    ffi_guard_device("mesh_chat_device_commit_seq", handle, || {
+        if out_seq.is_null() {
+            set_last_error("null out_seq");
+            return MESH_CHAT_ERR_INVALID_ARG;
+        }
+        match with_device_ref(handle, |_, dev| {
+            let seq = dev.storage().commit_seq().map_err(|e| {
+                set_last_error(e.to_string());
+                MESH_CHAT_ERR_STORAGE
+            })?;
+            // SAFETY: `out_seq` checked non-null above.
+            unsafe {
+                *out_seq = seq;
+            }
+            Ok(())
+        }) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
 /// Create a serialized MLS `KeyPackage` for `handle`.
 ///
 /// # Safety
@@ -1956,6 +2011,69 @@ pub unsafe extern "C" fn mesh_chat_group_id(
             Err(code) => code,
         }
     })
+}
+
+/// Derive an epoch-bound MLS exporter secret from `handle` using `label` and `context`.
+///
+/// # Safety
+///
+/// - `handle` and `device_handle` must be valid handles.
+/// - `label_ptr`, `context_ptr`, `out_buf`, and `out_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_group_export_secret(
+    handle: *mut GroupHandle,
+    device_handle: *mut DeviceHandle,
+    label_ptr: *const u8,
+    label_len: usize,
+    context_ptr: *const u8,
+    context_len: usize,
+    key_length: usize,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    ffi_guard_group_device(
+        "mesh_chat_group_export_secret",
+        handle,
+        device_handle,
+        || {
+            let label = match read_utf8(label_ptr, label_len, 256) {
+                Ok(s) if !s.is_empty() => s,
+                Ok(_) => {
+                    set_last_error("export_secret label cannot be empty");
+                    return MESH_CHAT_ERR_INVALID_ARG;
+                }
+                Err(code) => return code,
+            };
+            let context = match read_bytes(context_ptr, context_len, 1024) {
+                Ok(b) => b,
+                Err(code) => return code,
+            };
+            if key_length == 0 || key_length > 256 {
+                set_last_error("export_secret key_length must be in 1..=256");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            match with_group_ref(handle, |owner_id, grp| {
+                with_device_ref(device_handle, |dev_id, dev| {
+                    if dev_id != owner_id {
+                        set_last_error("group handle does not belong to device_handle");
+                        return Err(MESH_CHAT_ERR_INVALID_ARG);
+                    }
+                    let mut secret = grp
+                        .export_secret(dev, &label, context, key_length)
+                        .map_err(|e| {
+                            set_last_error(e.to_string());
+                            map_handle_error(&e)
+                        })?;
+                    let res = write_owned_bytes(secret.clone(), out_buf, out_len);
+                    secret.zeroize();
+                    res
+                })
+            }) {
+                Ok(()) => MESH_CHAT_OK,
+                Err(code) => code,
+            }
+        },
+    )
 }
 
 /// Add member leaves using hex-encoded key packages JSON array, returning `{"commit_hex":...,"welcome_hex":...}`.

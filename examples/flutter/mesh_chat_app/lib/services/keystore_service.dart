@@ -26,6 +26,9 @@ abstract class KeystoreService {
   Future<void> writeWrappedMasterKey(Uint8List wrapped);
   Future<void> clearWrappedMasterKey();
 
+  Future<int?> readCommitSeqAnchor();
+  Future<void> writeCommitSeqAnchor(int seq);
+
   bool get isUsingDevFallback;
   String? get fallbackDiagnostics;
 
@@ -38,6 +41,7 @@ class PlatformKeystoreService implements KeystoreService {
   static const String _masterKeySlot = 'mesh_chat_master_key';
   static const String _personaSeedSlot = 'mesh_chat_persona_seed';
   static const String _p2pSeedSlot = 'mesh_chat_p2p_seed';
+  static const String _commitSeqAnchorSlot = 'mesh_chat_commit_seq_anchor';
   static const String _devFallbackFileName = 'dev_keystore.json';
   static const String _wrappedMasterKeyFileName = 'wrapped_master_key.bin';
 
@@ -180,6 +184,43 @@ class PlatformKeystoreService implements KeystoreService {
   @override
   Future<void> writeP2pSeed(Uint8List seed) => _writeSlot(_p2pSeedSlot, seed);
 
+  @override
+  Future<int?> readCommitSeqAnchor() async {
+    String? raw;
+    if (_isUsingDevFallback) {
+      raw = (await _readFallbackMap())[_commitSeqAnchorSlot];
+    } else {
+      try {
+        raw = await _storage.read(key: _commitSeqAnchorSlot);
+      } catch (e) {
+        if (!_canUseDevFallback(e)) rethrow;
+        _activateFallback(e);
+        raw = (await _readFallbackMap())[_commitSeqAnchorSlot];
+      }
+    }
+    return raw == null ? null : int.tryParse(raw);
+  }
+
+  @override
+  Future<void> writeCommitSeqAnchor(int seq) async {
+    final value = seq.toString();
+    if (_isUsingDevFallback) {
+      final map = await _readFallbackMap();
+      map[_commitSeqAnchorSlot] = value;
+      await _writeFallbackMap(map);
+      return;
+    }
+    try {
+      await _storage.write(key: _commitSeqAnchorSlot, value: value);
+    } catch (e) {
+      if (!_canUseDevFallback(e)) rethrow;
+      _activateFallback(e);
+      final map = await _readFallbackMap();
+      map[_commitSeqAnchorSlot] = value;
+      await _writeFallbackMap(map);
+    }
+  }
+
   Future<File> _wrappedMasterKeyFile() async {
     final dir = await _supportDirProvider();
     if (!await dir.exists()) {
@@ -223,6 +264,7 @@ class PlatformKeystoreService implements KeystoreService {
         await _storage.delete(key: _masterKeySlot);
         await _storage.delete(key: _personaSeedSlot);
         await _storage.delete(key: _p2pSeedSlot);
+        await _storage.delete(key: _commitSeqAnchorSlot);
       } catch (e) {
         if (!_canUseDevFallback(e)) rethrow;
         _activateFallback(e);
@@ -242,6 +284,7 @@ class InMemoryKeystoreService implements KeystoreService {
   Uint8List? _personaSeed;
   Uint8List? _p2pSeed;
   Uint8List? _wrappedMasterKey;
+  int? _commitSeqAnchor;
 
   @override
   bool get isUsingDevFallback => false;
@@ -301,6 +344,14 @@ class InMemoryKeystoreService implements KeystoreService {
   }
 
   @override
+  Future<int?> readCommitSeqAnchor() async => _commitSeqAnchor;
+
+  @override
+  Future<void> writeCommitSeqAnchor(int seq) async {
+    _commitSeqAnchor = seq;
+  }
+
+  @override
   Future<void> clearAll() async {
     _masterKey?.fillRange(0, _masterKey!.length, 0);
     _personaSeed?.fillRange(0, _personaSeed!.length, 0);
@@ -310,5 +361,6 @@ class InMemoryKeystoreService implements KeystoreService {
     _personaSeed = null;
     _p2pSeed = null;
     _wrappedMasterKey = null;
+    _commitSeqAnchor = null;
   }
 }

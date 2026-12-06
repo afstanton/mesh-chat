@@ -33,6 +33,9 @@ pub const MAX_PENDING_BYTES_PER_GROUP: usize = 4 * 1024 * 1024;
 /// Maximum number of revocation entries retained in [`crate::auth::RevocationRegistry`].
 pub const MAX_REVOCATION_ENTRIES: usize = 4_096;
 
+/// Maximum number of revocation entries a single persona may hold in [`crate::auth::RevocationRegistry`].
+pub const MAX_REVOCATIONS_PER_PERSONA: usize = 64;
+
 /// Maximum number of epoch fork snapshots retained in [`crate::fork::ForkSnapshotRing`].
 pub const MAX_FORK_SNAPSHOTS: usize = 8;
 
@@ -253,6 +256,15 @@ pub const MAX_CHAT_REACTION_BYTES: usize = 32;
 
 /// Maximum byte length accepted when importing `.vcf` or `.csv` contact files (`8 MiB`).
 pub const MAX_IMPORT_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of parked future-epoch frames retained per group.
+pub const MAX_PARKED_FUTURE_FRAMES: usize = 32;
+
+/// Maximum total byte length of parked future-epoch frames retained per group (`1 MiB`).
+pub const MAX_PARKED_FUTURE_BYTES: usize = 1024 * 1024;
+
+/// Maximum epoch delta ahead of current group epoch accepted for parking future-epoch frames.
+pub const MAX_PARKED_EPOCH_AHEAD: u64 = 16;
 
 /// Errors returned by chunk math and blob size limit helpers.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]

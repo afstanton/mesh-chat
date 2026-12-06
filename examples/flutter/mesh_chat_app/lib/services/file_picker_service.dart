@@ -123,6 +123,19 @@ class NativeAppFilePicker extends AppFilePicker {
         );
       }
       final tempDir = await getTemporaryDirectory();
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      try {
+        await for (final entity in tempDir.list()) {
+          if (entity is File &&
+              p.basename(entity.path).startsWith('mesh_export_')) {
+            final stat = await entity.stat();
+            if (stat.modified.isBefore(cutoff)) {
+              await entity.delete();
+            }
+          }
+        }
+      } catch (_) {}
+
       final safeName = p.basename(suggestedName);
       final tempFile = File(
         p.join(
@@ -130,6 +143,7 @@ class NativeAppFilePicker extends AppFilePicker {
           'mesh_export_${DateTime.now().microsecondsSinceEpoch}_$safeName',
         ),
       );
+      var shouldDeleteNow = true;
       try {
         await tempFile.writeAsBytes(bytes, flush: true);
         final result = await SharePlus.instance.share(
@@ -141,13 +155,21 @@ class NativeAppFilePicker extends AppFilePicker {
         if (result.status == ShareResultStatus.dismissed) {
           return null;
         }
+        // Keep the temp file briefly so slow Android share targets can finish
+        // reading it after the share sheet returns, then clean up best-effort.
+        shouldDeleteNow = false;
+        Timer(const Duration(minutes: 5), () {
+          unawaited(tempFile.delete().catchError((_) => tempFile));
+        });
         return 'Shared $safeName';
       } finally {
-        try {
-          if (await tempFile.exists()) {
-            await tempFile.delete();
-          }
-        } catch (_) {}
+        if (shouldDeleteNow) {
+          try {
+            if (await tempFile.exists()) {
+              await tempFile.delete();
+            }
+          } catch (_) {}
+        }
       }
     }
 
@@ -165,9 +187,22 @@ class NativeAppFilePicker extends AppFilePicker {
       return null;
     }
     final bytes = await buildBytes();
-    final xfile = XFile.fromData(bytes, name: suggestedName);
-    await xfile.saveTo(location.path);
-    return location.path;
+    final targetPath = location.path;
+    final tmpFile = File(
+      '$targetPath.tmp.${DateTime.now().microsecondsSinceEpoch}',
+    );
+    try {
+      await tmpFile.writeAsBytes(bytes, flush: true);
+      await tmpFile.rename(targetPath);
+    } catch (_) {
+      try {
+        if (await tmpFile.exists()) {
+          await tmpFile.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
+    return targetPath;
   }
 
   @override

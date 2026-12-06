@@ -57,24 +57,30 @@ impl RecoveryKey {
         let mut payload = [0u8; 34];
         payload[..32].copy_from_slice(&self.0);
         payload[32..34].copy_from_slice(&checksum[..2]);
-        let raw = base32_encode(&payload);
+        let mut raw = base32_encode(&payload);
         payload.zeroize();
-        raw.as_bytes()
+        let formatted = raw
+            .as_bytes()
             .chunks(5)
             .map(|c| std::str::from_utf8(c).expect("ASCII base32"))
             .collect::<Vec<_>>()
-            .join("-")
+            .join("-");
+        raw.zeroize();
+        formatted
     }
 
     /// Parse and verify a checksummed Base32 [`RecoveryKey`] (ignoring hyphens and whitespace).
     pub fn from_base32_checksummed(input: &str) -> Result<Self, QolError> {
-        let cleaned: String = input
+        let mut cleaned: String = input
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
             .collect();
-        let bytes = base32_decode(&cleaned)?;
+        let bytes_res = base32_decode(&cleaned);
+        cleaned.zeroize();
+        let mut bytes = bytes_res?;
         if bytes.len() != 34 {
+            bytes.zeroize();
             return Err(QolError::InvalidRecoveryKey(
                 "expected 34 decoded bytes (32 key + 2 checksum)".into(),
             ));
@@ -82,7 +88,9 @@ impl RecoveryKey {
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes[..32]);
         let expected_sum: [u8; 32] = Sha256::digest(key).into();
-        if expected_sum[..2] != bytes[32..34] {
+        let sum_ok = expected_sum[..2] == bytes[32..34];
+        bytes.zeroize();
+        if !sum_ok {
             key.zeroize();
             return Err(QolError::InvalidRecoveryKey(
                 "recovery key checksum mismatch".into(),

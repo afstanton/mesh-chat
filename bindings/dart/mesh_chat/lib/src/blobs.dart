@@ -241,6 +241,81 @@ abstract final class BlobEncoder {
       return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
     });
   }
+
+  /// Serves a Bao-validated range covering `[startChunk, startChunk + chunkCount)`
+  /// directly from the ciphertext file at [filePath] without loading the full
+  /// file into memory.
+  ///
+  /// When [outboardPath] is provided, the post-order Bao outboard is cached at
+  /// [outboardPath] and reused on subsequent calls.
+  static Uint8List serveRangeFromFile({
+    required String filePath,
+    required Uint8List blobHash,
+    required int totalPlaintextBytes,
+    required int startChunk,
+    required int chunkCount,
+    String? outboardPath,
+  }) {
+    if (filePath.isEmpty) {
+      throw const InvalidArgumentsException('filePath cannot be empty');
+    }
+    if (blobHash.length != 32) {
+      throw const InvalidArgumentsException(
+        'blobHash must be exactly 32 bytes',
+      );
+    }
+    if (totalPlaintextBytes < 0) {
+      throw const InvalidArgumentsException(
+        'totalPlaintextBytes must be non-negative',
+      );
+    }
+    if (totalPlaintextBytes > maxBlobBytes) {
+      throw const TooLargeException(
+        'totalPlaintextBytes exceeds maxBlobBytes (64 MiB)',
+      );
+    }
+    if (startChunk < 0) {
+      throw const InvalidArgumentsException('startChunk must be non-negative');
+    }
+    if (chunkCount <= 0) {
+      throw const InvalidArgumentsException('chunkCount must be >= 1');
+    }
+    if (chunkCount > maxRangeChunks) {
+      throw const TooLargeException('chunkCount exceeds maxRangeChunks (64)');
+    }
+    return using((Arena arena) {
+      final pathBytes = Uint8List.fromList(utf8.encode(filePath));
+      if (pathBytes.length > 4096) {
+        throw const TooLargeException('filePath exceeds 4096 UTF-8 bytes');
+      }
+      final obBytes = outboardPath == null || outboardPath.isEmpty
+          ? Uint8List(0)
+          : Uint8List.fromList(utf8.encode(outboardPath));
+      if (obBytes.length > 4096) {
+        throw const TooLargeException('outboardPath exceeds 4096 UTF-8 bytes');
+      }
+      final pathPtr = MeshChatBindings.copyBytesToArena(arena, pathBytes);
+      final hashPtr = MeshChatBindings.copyBytesToArena(arena, blobHash);
+      final obPtr = MeshChatBindings.copyBytesToArena(arena, obBytes);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_blob_serve_range_from_file(
+        pathPtr,
+        pathBytes.length,
+        hashPtr,
+        32,
+        totalPlaintextBytes,
+        startChunk,
+        chunkCount,
+        obPtr,
+        obBytes.length,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to serve Bao range from file');
+      return MeshChatBindings.takeOwnedBytes(outBuf.value, outLen.value);
+    });
+  }
 }
 
 /// Resumable, Bao-verified chunked blob puller (in-memory or `VaultChunkStore`-backed).

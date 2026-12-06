@@ -1052,12 +1052,13 @@ impl EncryptedRedbStorage {
         let t = read_tx
             .open_table(APP_MESSAGES_TABLE)
             .map_err(|e| StorageError::Redb(e.to_string()))?;
+        let effective_limit = limit.min(4_096);
         let mut out = Vec::new();
         for item in t
             .range(&start_key..=&end_key)
             .map_err(|e| StorageError::Redb(e.to_string()))?
         {
-            if out.len() >= limit {
+            if out.len() >= effective_limit {
                 break;
             }
             let (k_guard, v_guard) = item.map_err(|e| StorageError::Redb(e.to_string()))?;

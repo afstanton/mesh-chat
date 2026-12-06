@@ -42,6 +42,8 @@ final class WebDavConfig {
     if (name.isEmpty ||
         name.contains('/') ||
         name.contains('\\') ||
+        name.contains('%') ||
+        RegExp(r'[\x00-\x1F\x7F]').hasMatch(name) ||
         name == '.' ||
         name == '..') {
       throw const FormatException(

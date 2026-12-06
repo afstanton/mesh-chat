@@ -293,6 +293,57 @@ class ChatGroupHandle implements ffi.Finalizable {
     });
   }
 
+  /// Derives an epoch-bound MLS exporter secret (RFC 9420 §8.5) of
+  /// [keyLength] bytes using [label] and [context].
+  ///
+  /// The native FFI buffer is zeroized on release, and callers are responsible
+  /// for zeroizing the returned [Uint8List] copy after use.
+  Uint8List exportSecret({
+    required String label,
+    required Uint8List context,
+    int keyLength = 32,
+  }) {
+    final handle = _activeHandle;
+    final devHandle = _device._activeHandle;
+    final labelBytes = Uint8List.fromList(utf8.encode(label));
+    if (labelBytes.isEmpty || labelBytes.length > 256) {
+      throw const InvalidArgumentsException(
+        'exportSecret label must be 1..=256 UTF-8 bytes',
+      );
+    }
+    if (context.length > 1024) {
+      throw const TooLargeException('exportSecret context exceeds 1024 bytes');
+    }
+    if (keyLength <= 0 || keyLength > 256) {
+      throw const InvalidArgumentsException(
+        'exportSecret keyLength must be in 1..=256',
+      );
+    }
+    return using((Arena arena) {
+      final labelPtr = MeshChatBindings.copyBytesToArena(arena, labelBytes);
+      final ctxPtr = MeshChatBindings.copyBytesToArena(arena, context);
+      final outBuf = arena<ffi.Pointer<ffi.Uint8>>();
+      final outLen = arena<ffi.Size>();
+      final res = mesh_chat_group_export_secret(
+        handle,
+        devHandle,
+        labelPtr,
+        labelBytes.length,
+        ctxPtr,
+        context.length,
+        keyLength,
+        outBuf,
+        outLen,
+      );
+      MeshChatBindings.checkResult(res, 'Failed to export MLS secret');
+      return MeshChatBindings.takeOwnedBytes(
+        outBuf.value,
+        outLen.value,
+        secret: true,
+      );
+    });
+  }
+
   /// Add new member leaves using their serialized MLS [keyPackages].
   ///
   /// [rosterPersonaPks] represents the application's certified authorization

@@ -352,6 +352,12 @@ final class MailboxFrameRejectedPermanent extends MailboxFrameOutcome {
   final String reason;
 }
 
+final class MailboxFrameParked extends MailboxFrameOutcome {
+  const MailboxFrameParked({required this.seq, required this.msgEpoch});
+  final int seq;
+  final int msgEpoch;
+}
+
 int _frameKindCode(FrameKind kind) => switch (kind) {
   FrameKind.standard => 0,
   FrameKind.welcome => 1,
@@ -1366,6 +1372,10 @@ extension ChatGroupMailboxTransport on ChatGroupHandle {
         'rejectedPermanent' => MailboxFrameRejectedPermanent(
           seq: (map['seq'] as num).toInt(),
           reason: map['reason'] as String,
+        ),
+        'parked' => MailboxFrameParked(
+          seq: (map['seq'] as num).toInt(),
+          msgEpoch: (map['msgEpoch'] as num).toInt(),
         ),
         final other => throw ProtocolException(
           'Unknown mailbox frame outcome: $other',

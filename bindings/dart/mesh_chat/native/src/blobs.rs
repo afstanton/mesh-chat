@@ -395,6 +395,68 @@ pub unsafe extern "C" fn mesh_chat_blob_serve_range(
     })
 }
 
+/// Serve a Bao-encoded range directly from a ciphertext file on disk.
+///
+/// # Safety
+///
+/// - `path_ptr`, `blob_hash_ptr`, `out_bao_buf`, and `out_bao_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mesh_chat_blob_serve_range_from_file(
+    path_ptr: *const u8,
+    path_len: usize,
+    blob_hash_ptr: *const u8,
+    blob_hash_len: usize,
+    total_plaintext_bytes: u64,
+    start_chunk: u64,
+    chunk_count: u64,
+    outboard_path_ptr: *const u8,
+    outboard_path_len: usize,
+    out_bao_buf: *mut *mut u8,
+    out_bao_len: *mut usize,
+) -> i32 {
+    ffi_guard("mesh_chat_blob_serve_range_from_file", || {
+        let path_str = match read_utf8(path_ptr, path_len, 4096) {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                set_last_error("file_path cannot be empty");
+                return MESH_CHAT_ERR_INVALID_ARG;
+            }
+            Err(code) => return code,
+        };
+        let outboard_str = if outboard_path_len == 0 {
+            None
+        } else {
+            match read_utf8(outboard_path_ptr, outboard_path_len, 4096) {
+                Ok(s) if !s.is_empty() => Some(s),
+                Ok(_) => None,
+                Err(code) => return code,
+            }
+        };
+        let blob_hash = match read_fixed_32(blob_hash_ptr, blob_hash_len, "blob_hash") {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let bao = match mesh_chat::serve_range_from_file(
+            std::path::Path::new(&path_str),
+            &blob_hash,
+            total_plaintext_bytes,
+            start_chunk,
+            chunk_count,
+            outboard_str.as_deref().map(std::path::Path::new),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return map_blob_error(&e);
+            }
+        };
+        match write_owned_bytes(bao, out_bao_buf, out_bao_len) {
+            Ok(()) => MESH_CHAT_OK,
+            Err(code) => code,
+        }
+    })
+}
+
 /// Start a new `BlobPuller` for `ptr_cbor` (in-memory if `chunk_dir_len == 0`, or `VaultChunkStore`-backed).
 ///
 /// # Safety

@@ -29,7 +29,7 @@ pub use blobs::{
     GroupAdmissionProvider, HandleAdmissionProvider, HistoryBackfillApplied, HistoryBundle,
     HistoryOffer, InMemoryAdmissionProvider, InMemoryChunkSource, PendingBackfillRequest,
     PullManager, SparseMemoryStore, VaultChunkStore, VerifiedBaoParents, chunk_aad, chunk_nonce,
-    expected_chunk_ciphertext_len, import_history_bundle, verify_bao_range,
+    expected_chunk_ciphertext_len, import_history_bundle, serve_range_from_file, verify_bao_range,
     verify_bao_range_with_parents,
 };
 pub use cbor::{CborError, from_det_slice, to_det_vec};
@@ -47,9 +47,9 @@ pub use fork::{
 };
 pub use handle::{
     CHAT_CIPHERSUITE, ChatDevice, ChatEvent, ChatGroupHandle, ControlMessage, HandleError,
-    MAX_P2P_DEDUP_ENTRIES, MAX_PENDING_RECEIPT_OBLIGATIONS, P2P_DELIVERY_ID_DOMAIN,
-    P2pReceiveOutcome, PendingDeviceEnrollment, PendingReceiptObligation, SyncReplyWire, WireFrame,
-    compute_p2p_delivery_id,
+    MAX_P2P_DEDUP_ENTRIES, MAX_PENDING_RECEIPT_OBLIGATIONS, MailboxFrameResult,
+    P2P_DELIVERY_ID_DOMAIN, P2pReceiveOutcome, PendingDeviceEnrollment, PendingReceiptObligation,
+    SyncReplyWire, WireFrame, compute_p2p_delivery_id,
 };
 pub use limits::*;
 pub use qol::{

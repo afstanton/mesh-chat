@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mesh_chat_app/core/formatters.dart';
 import 'package:mesh_chat_app/services/app_controller.dart';
+import 'package:mesh_chat_app/services/contacts_codec.dart';
 import 'package:mesh_chat_app/services/keystore_service.dart';
 import 'package:mesh_chat_app/services/p2p_transport.dart';
 import 'package:mesh_chat_app/services/p2p_wire.dart';
@@ -551,15 +552,30 @@ void main() {
     }
   });
 
-  test('WelcomeWire.peerRoutes does not insert unauthenticated peers into peerDevicePks', () async {
+  test('WelcomeWire.peerRoutes does not insert unauthenticated peers or leak DeviceRouteWire', () async {
     final hub = InMemoryP2pHub();
     final injectedPeerId = Uint8List(32)..fillRange(0, 32, 0x99);
+    final injectedTarget = LoopbackAppP2pTransport(
+      hub: hub,
+      peerId: injectedPeerId,
+      localAddr: 'loopback://injected_target',
+    );
+    final receivedByInjected = <Uint8List>[];
+    final injectedSub = injectedTarget.events.listen((event) {
+      if (event is FrameReceivedEvent) {
+        receivedByInjected.add(event.frame);
+      }
+    });
+    await injectedTarget.start();
     final alice = VaultEngine.inProcess(
       transportFactory: (seed) => _InjectingWelcomeRouteTransport(
         hub: hub,
         peerId: seed,
         localAddr: 'loopback://alice_wr',
-        injectedRoute: PeerRouteInfo(peerId: injectedPeerId, addr: ''),
+        injectedRoute: PeerRouteInfo(
+          peerId: injectedPeerId,
+          addr: 'loopback://injected_target',
+        ),
       ),
     );
     final bob = VaultEngine.inProcess(
@@ -601,14 +617,19 @@ void main() {
         if (aliceGroups.isNotEmpty) break;
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(aliceGroups, hasLength(1));
       final peerHexes = aliceGroups.first.peerDevicePks.map(encodeHex).toList();
       expect(peerHexes, equals([encodeHex(bobInfo.p2pPeerId)]));
+      expect(receivedByInjected, isEmpty);
     } finally {
+      await injectedSub.cancel();
+      await injectedTarget.dispose();
       await alice.dispose();
       await bob.dispose();
     }
   });
+  _registerAuditPolishTests(() => tempDir);
 }
 
 class _DelayedBlobTransport extends LoopbackAppP2pTransport {
@@ -667,6 +688,529 @@ class _InjectingWelcomeRouteTransport extends LoopbackAppP2pTransport {
     } catch (_) {}
     await super.sendFrame(peerId: peerId, frame: frame);
   }
+}
+
+// Appended regression tests for ContactsCodec & P2pWireMessage JSON depth.
+void _registerAuditPolishTests(Directory Function() getTempDir) {
+  test('ContactsCodec strips bidi/control chars, caps lengths, and round-trips CSV formula prefixes', () {
+    final pkHex = encodeHex(Uint8List(32)..fillRange(0, 32, 0xAB));
+    final longName = 'A' * 200;
+    final vcf = [
+      'BEGIN:VCARD',
+      'VERSION:3.0',
+      'FN:\u202Eevil\u200F$longName',
+      'NICKNAME:nick\u0007\u2066name',
+      'NOTE:line1\\nline2\u202E',
+      'X-MESH-PERSONA:$pkHex',
+      'END:VCARD',
+    ].join('\n');
+
+    final parsedVcf = ContactsCodec.parseVcf(vcf);
+    expect(parsedVcf, hasLength(1));
+    expect(
+      parsedVcf.first.displayName.length,
+      ContactsCodec.maxDisplayNameLength,
+    );
+    expect(parsedVcf.first.displayName, isNot(contains('\u202E')));
+    expect(parsedVcf.first.displayName, isNot(contains('\u200F')));
+    expect(parsedVcf.first.nickname, 'nickname');
+    expect(parsedVcf.first.notes, 'line1\nline2');
+    expect(parsedVcf.first.trustLevel, TrustLevel.unverifiedTofu);
+
+    final contact = ContactProfile(
+      personaPk: Uint8List(32)..fillRange(0, 32, 0xCD),
+      displayName: '+1-555-0100',
+      nickname: '=SUM(A1)',
+      notes: '@cmd',
+    );
+    final csv = ContactsCodec.exportCsv([contact]);
+    expect(csv, contains("'+1-555-0100"));
+    final reimported = ContactsCodec.parseCsv(csv);
+    expect(reimported, hasLength(1));
+    expect(reimported.first.displayName, '+1-555-0100');
+    expect(reimported.first.nickname, '=SUM(A1)');
+    expect(reimported.first.notes, '@cmd');
+  });
+
+  test('P2pWireMessage.decode rejects JSON exceeding max nesting depth', () {
+    const depth = 24;
+    final nested = '${'{"a":' * depth}1${'}' * depth}';
+    final bytes = Uint8List.fromList([0x01, ...utf8.encode(nested)]);
+    expect(() => P2pWireMessage.decode(bytes), throwsA(isA<FormatException>()));
+  });
+
+  test(
+    'AuthRejectWire truncates oversized reason on encode and round-trips',
+    () {
+      final wire = AuthRejectWire(reason: 'x' * 500);
+      final decoded = P2pWireMessage.decode(wire.encode()) as AuthRejectWire;
+      expect(decoded.reason.length, maxWireReasonLength);
+      expect(decoded.reason, 'x' * maxWireReasonLength);
+    },
+  );
+
+  test(
+    'sanitizeDisplayText and importInviteUri strip bidi and zero-width chars',
+    () async {
+      expect(
+        sanitizeDisplayText(
+          ' \u202EAlice\u200B\u2028\uFEFF\u0007 ',
+          maxLen: 64,
+        ),
+        'Alice',
+      );
+
+      final tempDir = getTempDir();
+      final hub = InMemoryP2pHub();
+      final alice = VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://alice_n3',
+        ),
+      );
+      final bob = VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://bob_n3',
+        ),
+      );
+      final bobSeed = generateRandomBytes(32);
+      await alice.openOrCreate(
+        dbPath: p.join(tempDir.path, 'alice_n3.redb'),
+        masterKey: generateRandomBytes(32),
+        personaSeed: generateRandomBytes(32),
+        p2pSeed: generateRandomBytes(32),
+        displayName: 'Alice',
+      );
+      await bob.openOrCreate(
+        dbPath: p.join(tempDir.path, 'bob_n3.redb'),
+        masterKey: generateRandomBytes(32),
+        personaSeed: bobSeed,
+        p2pSeed: generateRandomBytes(32),
+        displayName: '\u202EBob\u200B\uFEFF',
+      );
+
+      final bobInvite = await bob.generateInviteUri(personaSeed: bobSeed);
+      final contact = await alice.importInviteUri(bobInvite);
+      expect(contact.profile.displayName, 'Bob');
+
+      await bob.dispose();
+      await alice.dispose();
+    },
+  );
+
+  test('WelcomeWire rejects non-16-byte and mc0:-prefixed group IDs', () async {
+    final tempDir = getTempDir();
+    final hub = InMemoryP2pHub();
+    final bob = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loopback://bob_n5',
+      ),
+    );
+    final bobSeed = generateRandomBytes(32);
+    final bobInfo = await bob.openOrCreate(
+      dbPath: p.join(tempDir.path, 'bob_n5.redb'),
+      masterKey: generateRandomBytes(32),
+      personaSeed: bobSeed,
+      p2pSeed: generateRandomBytes(32),
+      displayName: 'Bob',
+    );
+    final inviteUri = await bob.generateInviteUri(personaSeed: bobSeed);
+    final card = TransportProtocol.contactCardFromInviteUri(
+      inviteUri,
+      now: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+    );
+
+    final attacker = LoopbackAppP2pTransport(
+      hub: hub,
+      peerId: generateRandomBytes(32),
+      localAddr: 'loopback://attacker_n5',
+    );
+    await attacker.start();
+    await attacker.connect('loopback://bob_n5');
+
+    // Solicit Welcome window using Bob's knock token.
+    await attacker.sendFrame(
+      peerId: bobInfo.p2pPeerId,
+      frame: AuthChallengeWire(
+        nonce: generateRandomBytes(32),
+        knockToken: card.knockToken,
+      ).encode(),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Short reserved key ('mc0:app') and 16-byte 'mc0:'-prefixed group ID.
+    await attacker.sendFrame(
+      peerId: bobInfo.p2pPeerId,
+      frame: WelcomeWire(
+        groupId: Uint8List.fromList(utf8.encode('mc0:app')),
+        title: 'Bad Short',
+        isOneToOne: false,
+        rosterPersonaPks: [bobInfo.personaPk],
+        welcomeFrame: Uint8List.fromList([1, 2, 3]),
+      ).encode(),
+    );
+    await attacker.sendFrame(
+      peerId: bobInfo.p2pPeerId,
+      frame: WelcomeWire(
+        groupId: Uint8List.fromList([
+          ...utf8.encode('mc0:'),
+          ...List<int>.filled(12, 0x11),
+        ]),
+        title: 'Bad Prefix',
+        isOneToOne: false,
+        rosterPersonaPks: [bobInfo.personaPk],
+        welcomeFrame: Uint8List.fromList([1, 2, 3]),
+      ).encode(),
+    );
+
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(await bob.listGroups(), isEmpty);
+
+    await attacker.dispose();
+    await bob.dispose();
+  });
+
+  test('_pendingDeviceRoutes caps entries per sender so one peer cannot starve others', () async {
+    final tempDir = getTempDir();
+    final hub = InMemoryP2pHub();
+    final alice = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loopback://alice_n6',
+      ),
+    );
+    final bob = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loopback://bob_n6',
+      ),
+    );
+    final alicePersonaSeed = generateRandomBytes(32);
+    final aliceInfo = await alice.openOrCreate(
+      dbPath: p.join(tempDir.path, 'alice_n6.redb'),
+      masterKey: generateRandomBytes(32),
+      personaSeed: alicePersonaSeed,
+      p2pSeed: generateRandomBytes(32),
+      displayName: 'Alice',
+    );
+    final bobPersonaSeed = generateRandomBytes(32);
+    await bob.openOrCreate(
+      dbPath: p.join(tempDir.path, 'bob_n6.redb'),
+      masterKey: generateRandomBytes(32),
+      personaSeed: bobPersonaSeed,
+      p2pSeed: generateRandomBytes(32),
+      displayName: 'Bob',
+    );
+    final aliceInvite = await alice.generateInviteUri(
+      personaSeed: alicePersonaSeed,
+    );
+    final aliceContact = await bob.importInviteUri(aliceInvite);
+    final groupIdHex = await bob.connectAndBootstrapContact(
+      addr: 'loopback://alice_n6',
+      contactPersonaPk: aliceContact.profile.personaPk,
+      groupTitle: 'Route Cap Test',
+    );
+    final groupId = decodeHex(groupIdHex);
+
+    // Wait until Alice has joined the group.
+    final joinDeadline = DateTime.now().add(const Duration(seconds: 2));
+    while (DateTime.now().isBefore(joinDeadline)) {
+      if ((await alice.listGroups()).any((g) => g.groupIdHex == groupIdHex)) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+
+    // Create an unrelated device to sign 20 unknown DeviceRouteWire messages
+    // from a single sender.
+    final dummyDevice = ChatDevice.openOrCreate(
+      dbPath: p.join(tempDir.path, 'dummy_n6.redb'),
+      anchorPath: p.join(tempDir.path, 'dummy_n6.anchor'),
+      masterKey: generateRandomBytes(32),
+      personaSeed: generateRandomBytes(32),
+    );
+    final senderA = LoopbackAppP2pTransport(
+      hub: hub,
+      peerId: generateRandomBytes(32),
+      localAddr: 'loopback://senderA_n6',
+    );
+    await senderA.start();
+    await senderA.connect('loopback://alice_n6');
+
+    final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    for (var i = 0; i < 20; i++) {
+      final peerId = generateRandomBytes(32);
+      final addr = 'loopback://spam_$i';
+      final nonce = ChatGroupHandle.computeP2pDeliveryId(
+        groupId: groupId,
+        frameBytes: Uint8List.fromList(
+          utf8.encode('mc0:route:${encodeHex(peerId)}:$addr'),
+        ),
+      );
+      final proof = dummyDevice.signAuthProof(
+        nonce: nonce,
+        relayOrigin: 'mc0:route:$groupIdHex:${encodeHex(peerId)}',
+        expiresAt: nowSecs + 300,
+      );
+      await senderA.sendFrame(
+        peerId: aliceInfo.p2pPeerId,
+        frame: DeviceRouteWire(
+          groupId: groupId,
+          peerId: peerId,
+          addr: addr,
+          authProofCbor: proof,
+        ).encode(),
+      );
+    }
+    dummyDevice.dispose();
+
+    // Pre-create Bob's secondary device so senderB can sign a valid route
+    // for Bob2's device key before Bob2 is linked into the group.
+    final bob2DbPath = p.join(tempDir.path, 'bob2_n6.redb');
+    final bob2AnchorPath = '$bob2DbPath.anchor';
+    final bob2MasterKey = generateRandomBytes(32);
+    final bob2PreDevice = ChatDevice.openOrCreate(
+      dbPath: bob2DbPath,
+      anchorPath: bob2AnchorPath,
+      masterKey: bob2MasterKey,
+      personaSeed: bobPersonaSeed,
+    );
+    final bob2RoutedPeerId = generateRandomBytes(32);
+    const bob2RoutedAddr = 'loopback://bob2_routed_n6';
+    final bob2Nonce = ChatGroupHandle.computeP2pDeliveryId(
+      groupId: groupId,
+      frameBytes: Uint8List.fromList(
+        utf8.encode('mc0:route:${encodeHex(bob2RoutedPeerId)}:$bob2RoutedAddr'),
+      ),
+    );
+    final bob2Proof = bob2PreDevice.signAuthProof(
+      nonce: bob2Nonce,
+      relayOrigin: 'mc0:route:$groupIdHex:${encodeHex(bob2RoutedPeerId)}',
+      expiresAt: nowSecs + 300,
+    );
+    bob2PreDevice.dispose();
+
+    final senderB = LoopbackAppP2pTransport(
+      hub: hub,
+      peerId: generateRandomBytes(32),
+      localAddr: 'loopback://senderB_n6',
+    );
+    await senderB.start();
+    await senderB.connect('loopback://alice_n6');
+    await senderB.sendFrame(
+      peerId: aliceInfo.p2pPeerId,
+      frame: DeviceRouteWire(
+        groupId: groupId,
+        peerId: bob2RoutedPeerId,
+        addr: bob2RoutedAddr,
+        authProofCbor: bob2Proof,
+      ).encode(),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Open Bob2 and have Bob link Bob2 to the group; Alice processes the
+    // commit and drains _pendingDeviceRoutes, surfacing bob2RoutedPeerId.
+    final bob2 = VaultEngine.inProcess(
+      transportFactory: (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loopback://bob2_n6',
+      ),
+    );
+    final bob2Info = await bob2.openOrCreate(
+      dbPath: bob2DbPath,
+      masterKey: bob2MasterKey,
+      personaSeed: bobPersonaSeed,
+      p2pSeed: generateRandomBytes(32),
+      displayName: 'Bob2',
+    );
+    final bob2Kp = await bob2.createKeyPackage();
+    final bobInfo = await bob.identityInfo();
+    await bob2.expectWelcomeFromPeer(
+      peerId: bobInfo.p2pPeerId,
+      addr: bobInfo.p2pLocalAddr,
+    );
+    await bob.linkSecondaryDeviceToGroup(
+      groupIdHex: groupIdHex,
+      d2KeyPackage: bob2Kp,
+      d2PeerId: bob2Info.p2pPeerId,
+      d2Addr: bob2Info.p2pLocalAddr,
+    );
+
+    final deadline = DateTime.now().add(const Duration(seconds: 2));
+    var found = false;
+    while (DateTime.now().isBefore(deadline)) {
+      final aliceGroups = await alice.listGroups();
+      final match = aliceGroups.where((g) => g.groupIdHex == groupIdHex);
+      if (match.isNotEmpty &&
+          match.first.peerDevicePks.any(
+            (pk) => encodeHex(pk) == encodeHex(bob2RoutedPeerId),
+          )) {
+        found = true;
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(found, isTrue);
+
+    await senderA.dispose();
+    await senderB.dispose();
+    await bob2.dispose();
+    await bob.dispose();
+    await alice.dispose();
+  });
+
+  test(
+    'removed member cannot reconnect with stale epoch knock token',
+    () async {
+      final tempDir = getTempDir();
+      final hub = InMemoryP2pHub();
+      final alice = VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://alice_n1',
+        ),
+      );
+      final bob = VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://bob_n1',
+        ),
+      );
+      final alicePersonaSeed = generateRandomBytes(32);
+      await alice.openOrCreate(
+        dbPath: p.join(tempDir.path, 'alice_n1.redb'),
+        masterKey: generateRandomBytes(32),
+        personaSeed: alicePersonaSeed,
+        p2pSeed: generateRandomBytes(32),
+        displayName: 'Alice',
+      );
+      final bobPersonaSeed = generateRandomBytes(32);
+      final bobInfo = await bob.openOrCreate(
+        dbPath: p.join(tempDir.path, 'bob_n1.redb'),
+        masterKey: generateRandomBytes(32),
+        personaSeed: bobPersonaSeed,
+        p2pSeed: generateRandomBytes(32),
+        displayName: 'Bob',
+      );
+      final aliceInvite = await alice.generateInviteUri(
+        personaSeed: alicePersonaSeed,
+      );
+      final aliceContact = await bob.importInviteUri(aliceInvite);
+      final groupIdHex = await bob.connectAndBootstrapContact(
+        addr: 'loopback://alice_n1',
+        contactPersonaPk: aliceContact.profile.personaPk,
+        groupTitle: 'Reconnect Secret Test',
+      );
+
+      final deadline = DateTime.now().add(const Duration(seconds: 2));
+      while (DateTime.now().isBefore(deadline)) {
+        if ((await alice.listGroups()).any((g) => g.groupIdHex == groupIdHex)) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      // Active member Bob can reconnect to Alice.
+      final verifiedPk = await bob.reconnectPeerAddress(
+        addr: 'loopback://alice_n1',
+        contactPersonaPk: aliceContact.profile.personaPk,
+      );
+      expect(verifiedPk, isNotEmpty);
+
+      // Alice removes Bob from the group, advancing Alice's MLS epoch.
+      await alice.removePersonaFromGroup(
+        groupIdHex: groupIdHex,
+        targetPersonaPk: bobInfo.personaPk,
+      );
+
+      // Bob (still in the old epoch) can no longer compute Alice's knock token.
+      await expectLater(
+        () => bob.reconnectPeerAddress(
+          addr: 'loopback://alice_n1',
+          contactPersonaPk: aliceContact.profile.personaPk,
+        ),
+        throwsA(isA<AuthProofRejectedException>()),
+      );
+
+      await bob.dispose();
+      await alice.dispose();
+    },
+  );
+
+  test('AppController.initialize detects full DB + anchor rollback via keystore commitSeq', () async {
+    final tempDir = getTempDir();
+    final keystore = InMemoryKeystoreService();
+    final hub = InMemoryP2pHub();
+
+    final controller1 = AppController(
+      keystore: keystore,
+      supportDirProvider: () async => tempDir,
+      engineFactory: () async => VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://r1_1',
+        ),
+      ),
+    );
+    await controller1.initialize();
+    await controller1.createIdentity(displayName: 'Alice');
+    controller1.dispose();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Snapshot clean DB + .anchor before advancing commit_seq.
+    final dbFile = File(p.join(tempDir.path, 'mesh_chat.redb'));
+    final anchorFile = File('${dbFile.path}.anchor');
+    final dbSnapshot = dbFile.readAsBytesSync();
+    final anchorSnapshot = anchorFile.readAsBytesSync();
+
+    // Reopen, advance DB and keystore commit_seq anchor, and close cleanly.
+    final controller1b = AppController(
+      keystore: keystore,
+      supportDirProvider: () async => tempDir,
+      engineFactory: () async => VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://r1_1b',
+        ),
+      ),
+    );
+    await controller1b.initialize();
+    await controller1b.createLocalGroup('Advance Seq');
+    controller1b.dispose();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Roll back both DB and sibling .anchor file to the earlier snapshot.
+    dbFile.writeAsBytesSync(dbSnapshot, flush: true);
+    anchorFile.writeAsBytesSync(anchorSnapshot, flush: true);
+
+    final controller2 = AppController(
+      keystore: keystore,
+      supportDirProvider: () async => tempDir,
+      engineFactory: () async => VaultEngine.inProcess(
+        transportFactory: (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loopback://r1_2',
+        ),
+      ),
+    );
+    await controller2.initialize();
+    expect(controller2.phase, AppLifecyclePhase.error);
+    expect(controller2.errorMessage, contains('Vault rollback detected'));
+    controller2.dispose();
+  });
 }
 
 bool _containsSublist(Uint8List haystack, List<int> needle) {

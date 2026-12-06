@@ -122,6 +122,7 @@ pub struct CausalHistory {
     released: Vec<[u8; 32]>,
     released_set: BTreeSet<[u8; 32]>,
     pending: BTreeMap<[u8; 32], StoredEnvelope>,
+    pending_order: VecDeque<[u8; 32]>,
     pending_bytes: usize,
     pending_by_sender: BTreeMap<[u8; 32], usize>,
     waiting_on: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
@@ -139,6 +140,7 @@ impl CausalHistory {
             released: Vec::new(),
             released_set: BTreeSet::new(),
             pending: BTreeMap::new(),
+            pending_order: VecDeque::new(),
             pending_bytes: 0,
             pending_by_sender: BTreeMap::new(),
             waiting_on: BTreeMap::new(),
@@ -250,6 +252,7 @@ impl CausalHistory {
             }
 
             let stored = self.pending.remove(&msg_id).expect("checked above");
+            self.pending_order.retain(|id| *id != msg_id);
             self.pending_bytes = self
                 .pending_bytes
                 .saturating_sub(stored.envelope.body.len());
@@ -292,7 +295,79 @@ impl CausalHistory {
             }
         }
         *self.pending_by_sender.entry(sender).or_insert(0) += 1;
+        self.pending_order.push_back(msg_id);
         self.pending.insert(msg_id, stored);
+    }
+
+    fn remove_pending_entry(&mut self, msg_id: &[u8; 32]) -> bool {
+        let Some(stored) = self.pending.remove(msg_id) else {
+            return false;
+        };
+        self.pending_order.retain(|id| id != msg_id);
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(stored.envelope.body.len());
+        let sender = stored.envelope.author_persona;
+        if let Some(count) = self.pending_by_sender.get_mut(&sender) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_by_sender.remove(&sender);
+            }
+        }
+        for parent in &stored.envelope.parents {
+            if let Some(waiters) = self.waiting_on.get_mut(parent) {
+                waiters.remove(msg_id);
+                if waiters.is_empty() {
+                    self.waiting_on.remove(parent);
+                }
+            }
+        }
+        true
+    }
+
+    /// Evict all pending entries whose epoch is strictly less than `min_epoch`.
+    pub fn evict_older_than_epoch(&mut self, min_epoch: u64) -> usize {
+        let stale: Vec<[u8; 32]> = self
+            .pending
+            .iter()
+            .filter(|(_, s)| s.envelope.epoch < min_epoch)
+            .map(|(id, _)| *id)
+            .collect();
+        let count = stale.len();
+        for id in stale {
+            self.remove_pending_entry(&id);
+        }
+        count
+    }
+
+    /// Evict the oldest pending entry authored by `sender`, returning `true` if one was removed.
+    pub fn evict_oldest_for_sender(&mut self, sender: &[u8; 32]) -> bool {
+        let target = self
+            .pending_order
+            .iter()
+            .find(|id| {
+                self.pending
+                    .get(*id)
+                    .is_some_and(|s| &s.envelope.author_persona == sender)
+            })
+            .copied();
+        if let Some(id) = target {
+            self.remove_pending_entry(&id)
+        } else {
+            false
+        }
+    }
+
+    /// Evict the oldest pending entry from the sender holding the most pending slots.
+    pub fn evict_oldest_from_heaviest_sender(&mut self) -> bool {
+        let Some((&heaviest, _)) = self
+            .pending_by_sender
+            .iter()
+            .max_by(|(k1, c1), (k2, c2)| c1.cmp(c2).then_with(|| k1.cmp(k2)))
+        else {
+            return false;
+        };
+        self.evict_oldest_for_sender(&heaviest)
     }
 
     /// Validate and insert a live MLS-verified [`VerifiedLiveEnvelope`], returning newly released IDs.

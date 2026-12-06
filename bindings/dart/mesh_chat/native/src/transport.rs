@@ -15,10 +15,10 @@ use zeroize::Zeroizing;
 use crate::{
     ChatEventDto, DeviceHandle, GroupHandle, MAX_ROSTER_MEMBERS, MESH_CHAT_ERR_AUTH,
     MESH_CHAT_ERR_INTERNAL, MESH_CHAT_ERR_INVALID_ARG, MESH_CHAT_ERR_PROTOCOL,
-    MESH_CHAT_ERR_RETRYABLE, MESH_CHAT_ERR_STORAGE, MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK,
-    decode_hex, decode_hex_32, encode_hex, ffi_guard, ffi_guard_device, ffi_guard_group_device,
-    read_bytes, read_fixed_32, read_key_list_32, read_utf8, set_last_error, with_device_mut,
-    with_device_ref, with_group_mut_checked, write_owned_bytes, write_two_owned_bytes,
+    MESH_CHAT_ERR_STORAGE, MESH_CHAT_ERR_TOO_LARGE, MESH_CHAT_OK, decode_hex, decode_hex_32,
+    encode_hex, ffi_guard, ffi_guard_device, ffi_guard_group_device, map_handle_error, read_bytes,
+    read_fixed_32, read_key_list_32, read_utf8, set_last_error, with_device_mut, with_device_ref,
+    with_group_mut_checked, write_owned_bytes, write_two_owned_bytes,
 };
 
 const MAX_TOKEN_BYTES: usize = 4096;
@@ -284,6 +284,8 @@ enum MailboxFrameOutcomeDto {
     AlreadyProcessed,
     #[serde(rename_all = "camelCase")]
     RejectedPermanent { seq: u64, reason: String },
+    #[serde(rename_all = "camelCase")]
+    Parked { seq: u64, msg_epoch: u64 },
 }
 
 fn load_tracker(dev: &mesh_chat::ChatDevice) -> Result<OutboxTracker, i32> {
@@ -1685,86 +1687,34 @@ pub unsafe extern "C" fn mesh_chat_group_process_mailbox_frame(
                 };
             let out = with_group_mut_checked(handle, device_handle, |grp| {
                 with_device_mut(device_handle, |_, dev| {
-                    let cursor_key = relay_cursor_meta_key(&mbox);
-                    if let Some(existing) = load_relay_cursor(dev, &mbox)? {
-                        if existing.boot_id == boot_id {
-                            if seq <= existing.last_seq {
-                                let json =
-                                    serde_json::to_vec(&MailboxFrameOutcomeDto::AlreadyProcessed)
-                                        .map_err(|e| {
-                                        set_last_error(e.to_string());
-                                        MESH_CHAT_ERR_INTERNAL
-                                    })?;
-                                return write_owned_bytes(json, out_json_buf, out_json_len);
-                            }
-                            let expected = existing.last_seq.saturating_add(1);
-                            if seq > expected {
-                                set_last_error(format!(
-                                    "mailbox sequence gap: expected {expected}, got {seq}"
-                                ));
-                                return Err(MESH_CHAT_ERR_PROTOCOL);
-                            }
-                        } else if seq > expected_next_seq {
-                            set_last_error(format!(
-                                "mailbox sequence gap: expected {expected_next_seq}, got {seq}"
-                            ));
-                            return Err(MESH_CHAT_ERR_PROTOCOL);
-                        }
-                    } else if seq > expected_next_seq {
-                        set_last_error(format!(
-                            "mailbox sequence gap: expected {expected_next_seq}, got {seq}"
-                        ));
-                        return Err(MESH_CHAT_ERR_PROTOCOL);
-                    }
-
-                    let next_cursor = RelayCursor {
-                        boot_id,
-                        last_seq: seq,
-                    };
                     let mut roster = StaticRoster::from_members(roster_pks);
                     roster.insert(dev.persona_pk());
-                    let outcome = match grp.receive_frame_with_relay_cursor(
+                    let outcome = match grp.process_mailbox_frame(
                         dev,
+                        &mbox,
+                        boot_id,
+                        expected_next_seq,
+                        seq,
                         frame,
                         &roster,
-                        &mbox,
-                        &next_cursor,
                     ) {
-                        Ok(primary) => {
-                            let mut events = Vec::new();
-                            events.push(ChatEventDto::from_domain(&primary));
-                            for extra in grp.drain_events() {
-                                events.push(ChatEventDto::from_domain(&extra));
+                        Ok(mesh_chat::MailboxFrameResult::Processed(events)) => {
+                            MailboxFrameOutcomeDto::Processed {
+                                events: events.iter().map(ChatEventDto::from_domain).collect(),
                             }
-                            MailboxFrameOutcomeDto::Processed { events }
                         }
-                        Err(err) if err.is_retryable() => {
+                        Ok(mesh_chat::MailboxFrameResult::AlreadyProcessed) => {
+                            MailboxFrameOutcomeDto::AlreadyProcessed
+                        }
+                        Ok(mesh_chat::MailboxFrameResult::Parked { seq, msg_epoch }) => {
+                            MailboxFrameOutcomeDto::Parked { seq, msg_epoch }
+                        }
+                        Ok(mesh_chat::MailboxFrameResult::RejectedPermanent { seq, reason }) => {
+                            MailboxFrameOutcomeDto::RejectedPermanent { seq, reason }
+                        }
+                        Err(err) => {
                             set_last_error(err.to_string());
-                            return Err(MESH_CHAT_ERR_RETRYABLE);
-                        }
-                        Err(perm_err) => {
-                            let cursor_bytes = to_det_vec(&next_cursor).map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_PROTOCOL
-                            })?;
-                            let tx = dev.storage().begin_tx().map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
-                            dev.storage()
-                                .put_group_meta(&cursor_key, cursor_bytes)
-                                .map_err(|e| {
-                                    set_last_error(e.to_string());
-                                    MESH_CHAT_ERR_STORAGE
-                                })?;
-                            tx.commit().map_err(|e| {
-                                set_last_error(e.to_string());
-                                MESH_CHAT_ERR_STORAGE
-                            })?;
-                            MailboxFrameOutcomeDto::RejectedPermanent {
-                                seq,
-                                reason: perm_err.to_string(),
-                            }
+                            return Err(map_handle_error(&err));
                         }
                     };
                     let json = serde_json::to_vec(&outcome).map_err(|e| {

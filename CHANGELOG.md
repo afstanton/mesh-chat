@@ -2,6 +2,19 @@
 
 All notable changes to `mesh-chat` will be documented in this file.
 
+## [0.1.3] - 2026-12-06
+
+### Added
+- `ChatGroupHandle::export_secret` for epoch-bound RFC 9420 §8.5 MLS exporter secrets.
+- `serve_range_from_file` (under `blobs`) with optional cached post-order Bao outboard file (`outboard_path`) to stream blob ranges from disk without loading the full ciphertext into memory.
+- O(1) indexed P2P deduplication ring in `ChatGroupHandle::receive_p2p_frame` with backward-compatible legacy lookup and atomic FIFO eviction.
+- Future-epoch park-and-ack (`park_future_epoch_frame_with_meta`, `replay_parked_future_frames`, `process_mailbox_frame`, `MailboxFrameResult`, `WsFrameOutcome::Parked`, `ChatTransportDriver::recover_parked_frames`) with crash-recovery replay and retryable-error retention.
+- Causal DAG pending eviction helpers (`CausalHistory::evict_older_than_epoch`, `evict_oldest_for_sender`, `evict_oldest_from_heaviest_sender`).
+
+### Security & Hardening
+- Added per-persona revocation cap (`MAX_REVOCATIONS_PER_PERSONA = 64`) in `RevocationRegistry`.
+- Added pre-transaction `group_id` validation in `receive_frame_tx_core`, strict `WsServerMsg` subscribe validation in `connect_ws`, Base32 intermediate zeroization in `RecoveryKey`, pagination cap in `list_messages_paginated`, and saturating arithmetic in `FsChunkStore::sweep_tmp_and_reconcile`.
+
 ## [0.1.2] - 2026-12-01
 
 ### Added

@@ -398,7 +398,7 @@ impl RelayClient {
             )
             .await?;
             let chal_msg = read_ws_server_msg(&mut ws).await?;
-            let (nonce, expires_at, chal_boot_id) = match chal_msg {
+            let (nonce, expires_at, _chal_boot_id) = match chal_msg {
                 WsServerMsg::Challenge {
                     nonce,
                     expires_at,
@@ -439,7 +439,7 @@ impl RelayClient {
                     oldest_seq,
                     ..
                 } => (*boot_id, (*oldest_seq).max(1)),
-                _ => (chal_boot_id, 1),
+                other => return Err(ClientError::Unexpected(format!("{other:?}"))),
             };
             Ok((
                 WsMailboxSession {
@@ -540,6 +540,14 @@ pub enum WsFrameOutcome {
         seq: u64,
         /// Human-readable rejection reason.
         reason: String,
+    },
+    /// Future-epoch frame was parked for replay after the epoch commit arrives; cursor
+    /// advanced and frame acknowledged so subsequent frames on the mailbox are not stalled.
+    Parked {
+        /// Relay mailbox sequence number of the parked frame.
+        seq: u64,
+        /// Future epoch declared on the parked frame.
+        msg_epoch: u64,
     },
 }
 
@@ -861,6 +869,28 @@ impl ChatTransportDriver {
     }
 
     /// Process an inbound MLS frame on `spawn_blocking` and forward resulting [`ChatEvent`]s.
+    /// Replay any parked future-epoch frames that are now ready after a restart/commit.
+    pub async fn recover_parked_frames<R: CertifiedRoster + Send + 'static>(
+        &self,
+        roster: R,
+    ) -> Result<Vec<ChatEvent>, ClientError> {
+        let device = Arc::clone(&self.device);
+        let group = Arc::clone(&self.group);
+        let replayed =
+            tokio::task::spawn_blocking(move || -> Result<Vec<ChatEvent>, ClientError> {
+                let mut dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
+                let mut grp = group.lock().map_err(|_| ClientError::LockPoisoned)?;
+                Ok(grp.replay_parked_future_frames(&mut dev, &roster)?)
+            })
+            .await
+            .map_err(|e| ClientError::Join(e.to_string()))??;
+        for ev in &replayed {
+            let _ = self.event_tx.send(ev.clone()).await;
+        }
+        Ok(replayed)
+    }
+
+    /// Process an inbound MLS wire frame directly against the group handle and emit events.
     pub async fn handle_inbound_frame<R: CertifiedRoster + Send + 'static>(
         &self,
         frame_bytes: Vec<u8>,
@@ -872,8 +902,18 @@ impl ChatTransportDriver {
             move || -> Result<(ChatEvent, Vec<ChatEvent>), ClientError> {
                 let mut dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
                 let mut grp = group.lock().map_err(|_| ClientError::LockPoisoned)?;
+                let mut drained = grp
+                    .replay_parked_future_frames(&mut dev, &roster)
+                    .unwrap_or_default();
                 let ev = grp.receive_frame(&mut dev, &frame_bytes, &roster)?;
-                let drained = grp.drain_events();
+                drained.extend(grp.drain_events());
+                if matches!(
+                    ev,
+                    ChatEvent::CommitMerged { .. } | ChatEvent::MemberJoined { .. }
+                ) && let Ok(replayed) = grp.replay_parked_future_frames(&mut dev, &roster)
+                {
+                    drained.extend(replayed);
+                }
                 Ok((ev, drained))
             },
         )
@@ -911,62 +951,39 @@ impl ChatTransportDriver {
         let boot_id = session.boot_id();
         let expected_next_seq = session.expected_next_seq();
 
-        let (outcome, drained) = tokio::task::spawn_blocking(
+        let (outcome, events) = tokio::task::spawn_blocking(
             move || -> Result<(WsFrameOutcome, Vec<ChatEvent>), ClientError> {
                 let mut dev = device.lock().map_err(|_| ClientError::LockPoisoned)?;
                 let mut grp = group.lock().map_err(|_| ClientError::LockPoisoned)?;
-                let cursor_key = relay_cursor_meta_key(&mailbox_id);
-                if let Some(bytes) = dev.storage().get_group_meta(&cursor_key)? {
-                    let existing: RelayCursor = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
-                    if existing.boot_id == boot_id {
-                        if seq <= existing.last_seq {
-                            return Ok((WsFrameOutcome::AlreadyProcessed, Vec::new()));
-                        }
-                        let expected = existing.last_seq.saturating_add(1);
-                        if seq > expected {
-                            return Err(ClientError::SequenceGap { expected, got: seq });
-                        }
-                    } else if seq > expected_next_seq {
-                        return Err(ClientError::SequenceGap {
-                            expected: expected_next_seq,
-                            got: seq,
-                        });
-                    }
-                } else if seq > expected_next_seq {
-                    return Err(ClientError::SequenceGap {
-                        expected: expected_next_seq,
-                        got: seq,
-                    });
-                }
-
-                let next_cursor = RelayCursor {
-                    boot_id,
-                    last_seq: seq,
-                };
-                let cursor_bytes = to_det_vec(&next_cursor)?;
-                match grp.receive_frame_with_metas_internal(
+                match grp.process_mailbox_frame(
                     &mut dev,
+                    &mailbox_id,
+                    boot_id,
+                    expected_next_seq,
+                    seq,
                     &frame_bytes,
                     &roster,
-                    &[(cursor_key.clone(), cursor_bytes.clone())],
                 ) {
-                    Ok(ev) => {
-                        let drained = grp.drain_events();
-                        Ok((WsFrameOutcome::Processed(Box::new(ev)), drained))
+                    Ok(crate::handle::MailboxFrameResult::Processed(mut evs)) => {
+                        let primary = evs.remove(0);
+                        Ok((WsFrameOutcome::Processed(Box::new(primary)), evs))
                     }
-                    Err(err) if err.is_retryable() => Err(ClientError::Handle(err)),
-                    Err(perm_err) => {
-                        let tx = dev.storage().begin_tx()?;
-                        dev.storage().put_group_meta(&cursor_key, cursor_bytes)?;
-                        tx.commit()?;
+                    Ok(crate::handle::MailboxFrameResult::AlreadyProcessed) => {
+                        Ok((WsFrameOutcome::AlreadyProcessed, Vec::new()))
+                    }
+                    Ok(crate::handle::MailboxFrameResult::Parked { seq, msg_epoch }) => {
+                        Ok((WsFrameOutcome::Parked { seq, msg_epoch }, Vec::new()))
+                    }
+                    Ok(crate::handle::MailboxFrameResult::RejectedPermanent { seq, reason }) => {
                         Ok((
-                            WsFrameOutcome::RejectedPermanent {
-                                seq,
-                                reason: perm_err.to_string(),
-                            },
+                            WsFrameOutcome::RejectedPermanent { seq, reason },
                             Vec::new(),
                         ))
                     }
+                    Err(HandleError::SequenceGap { expected, got }) => {
+                        Err(ClientError::SequenceGap { expected, got })
+                    }
+                    Err(err) => Err(ClientError::Handle(err)),
                 }
             },
         )
@@ -975,7 +992,7 @@ impl ChatTransportDriver {
 
         if let WsFrameOutcome::Processed(ref ev) = outcome {
             let _ = self.event_tx.send((**ev).clone()).await;
-            for extra in drained {
+            for extra in events {
                 let _ = self.event_tx.send(extra).await;
             }
         }

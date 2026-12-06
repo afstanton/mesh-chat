@@ -5,6 +5,7 @@ import '../core/formatters.dart';
 
 /// Maximum allowed wire payload size (1 MiB) before decoding untrusted input.
 const int maxP2pWirePayloadBytes = 1024 * 1024;
+const int maxP2pWireJsonDepth = 16;
 const int maxWireTitleLength = 128;
 const int maxWireRosterEntries = 64;
 const int maxWireOriginLength = 256;
@@ -77,6 +78,37 @@ sealed class P2pWireMessage {
     return out;
   }
 
+  static void _checkJsonNestingDepth(String jsonStr, int maxDepth) {
+    var depth = 0;
+    var inString = false;
+    var escaped = false;
+    for (var i = 0; i < jsonStr.length; i++) {
+      final code = jsonStr.codeUnitAt(i);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (code == 0x5C /* \ */ ) {
+          escaped = true;
+        } else if (code == 0x22 /* " */ ) {
+          inString = false;
+        }
+        continue;
+      }
+      if (code == 0x22 /* " */ ) {
+        inString = true;
+      } else if (code == 0x7B /* { */ || code == 0x5B /* [ */ ) {
+        depth++;
+        if (depth > maxDepth) {
+          throw FormatException(
+            'P2P wire JSON exceeds max nesting depth ($maxDepth)',
+          );
+        }
+      } else if (code == 0x7D /* } */ || code == 0x5D /* ] */ ) {
+        if (depth > 0) depth--;
+      }
+    }
+  }
+
   static P2pWireMessage decode(Uint8List bytes) {
     if (bytes.isEmpty) {
       throw const FormatException('Empty P2P wire message');
@@ -88,6 +120,7 @@ sealed class P2pWireMessage {
     }
     final tag = bytes[0];
     final jsonStr = utf8.decode(Uint8List.sublistView(bytes, 1));
+    _checkJsonNestingDepth(jsonStr, maxP2pWireJsonDepth);
     final decoded = jsonDecode(jsonStr);
     if (decoded is! Map<String, Object?>) {
       throw const FormatException('P2P wire payload must be a JSON object');
@@ -368,7 +401,11 @@ final class AuthRejectWire extends P2pWireMessage {
   int get tag => wireTag;
 
   @override
-  Map<String, Object?> toJson() => {'reason': reason};
+  Map<String, Object?> toJson() => {
+    'reason': reason.length > maxWireReasonLength
+        ? reason.substring(0, maxWireReasonLength)
+        : reason,
+  };
 
   factory AuthRejectWire.fromJson(Map<String, Object?> json) {
     return AuthRejectWire(

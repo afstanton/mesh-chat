@@ -401,10 +401,10 @@ packages:
     dependency: "direct main"
     description:
       name: mesh_chat_dart
-      sha256: b125aba8118bd9aceb602febd5f9cf2253d11d456855a022e1604ed16312a936
+      sha256: "566c4723d102d56e057b1f4a2d228b5aeda9eaadc3cc4be729f8aaeed35700dc"
       url: "https://pub.dev"
     source: hosted
-    version: "0.1.2"
+    version: "0.1.3"
   mesh_chat_p2p_dart:
     dependency: "direct main"
     description:

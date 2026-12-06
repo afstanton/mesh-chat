@@ -1,6 +1,6 @@
 name: mesh_chat_dart
 description: Pure-Dart bindings for mesh-chat (offline-first causal messaging, MLS group encryption, and encrypted storage).
-version: 0.1.2
+version: 0.1.3
 repository: https://github.com/afstanton/mesh-chat
 
 environment:

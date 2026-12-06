@@ -28,7 +28,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use mesh_chat::auth::{RevocationRegistry, StaticRoster};
-use mesh_chat::handle::{ChatDevice, ChatEvent, ChatGroupHandle, HandleError};
+use mesh_chat::handle::{ChatDevice, ChatEvent, ChatGroupHandle};
 use mesh_chat::limits::{
     CIPHERTEXT_CHUNK_BYTES, MAX_CONTACT_CARD_BYTES, MAX_RANGE_CHUNKS, MAX_RANGE_RESPONSE_BYTES,
     MAX_STD_FRAME_BYTES, MAX_WELCOME_FRAME_BYTES,
@@ -2064,7 +2064,7 @@ async fn process_ws_frame_rejects_sequence_gap_and_defers_future_epoch() {
             .unwrap();
     }
 
-    let (driver, _) = ChatTransportDriver::new(
+    let (driver, mut rx) = ChatTransportDriver::new(
         client,
         Arc::new(Mutex::new(bob_dev)),
         Arc::new(Mutex::new(bob_grp)),
@@ -2123,9 +2123,10 @@ async fn process_ws_frame_rejects_sequence_gap_and_defers_future_epoch() {
         1
     );
 
-    // 3. Process seq 2 (epoch 2 message before epoch 2 commit) -> must fail as retryable
-    // FutureEpoch WITHOUT advancing cursor past 1 or acknowledging seq 2.
-    let fe_err = driver
+    // 3. Process seq 2 (epoch 2 message before epoch 2 commit) -> must park & ack
+    //    and advance cursor to 2 so the mailbox is not wedged, then seq 3 (commit_2)
+    //    replays the parked frame and delivers e2.
+    let parked = driver
         .process_ws_frame(
             &mut session,
             frames[1].0,
@@ -2133,36 +2134,13 @@ async fn process_ws_frame_rejects_sequence_gap_and_defers_future_epoch() {
             roster.clone(),
         )
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(matches!(
-        fe_err,
-        ClientError::Handle(HandleError::FutureEpoch {
-            current_epoch: 1,
+        parked,
+        WsFrameOutcome::Parked {
+            seq: 2,
             msg_epoch: 2
-        })
-    ));
-    assert_eq!(
-        driver
-            .relay_cursor(bob_mbox)
-            .await
-            .unwrap()
-            .unwrap()
-            .last_seq,
-        1
-    );
-
-    // Verify if commit_2 is applied directly (or via handle), f2 succeeds afterwards.
-    driver
-        .handle_inbound_frame(commit_2, roster.clone())
-        .await
-        .unwrap();
-    let o2 = driver
-        .process_ws_frame(&mut session, frames[1].0, frames[1].1.clone(), roster)
-        .await
-        .unwrap();
-    assert!(matches!(
-        o2,
-        WsFrameOutcome::Processed(ev) if matches!(&*ev, ChatEvent::ChatMessageReceived(e) if e.msg_id == e2.msg_id)
+        }
     ));
     assert_eq!(
         driver
@@ -2173,4 +2151,28 @@ async fn process_ws_frame_rejects_sequence_gap_and_defers_future_epoch() {
             .last_seq,
         2
     );
+
+    // Process seq 3 (commit_2) on the same mailbox; parked seq 2 replays automatically.
+    let o3 = driver
+        .process_ws_frame(&mut session, frames[2].0, frames[2].1.clone(), roster)
+        .await
+        .unwrap();
+    assert!(matches!(o3, WsFrameOutcome::Processed(_)));
+    assert_eq!(
+        driver
+            .relay_cursor(bob_mbox)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seq,
+        3
+    );
+
+    let mut received_ids = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let ChatEvent::ChatMessageReceived(env) = ev {
+            received_ids.push(env.msg_id);
+        }
+    }
+    assert!(received_ids.contains(&e2.msg_id));
 }

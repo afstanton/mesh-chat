@@ -1,14 +1,18 @@
 //! Chunked ChaCha20Poly1305 encryption, `bao-tree` verified streaming,
 //! and transport-agnostic resumable [`BlobPuller`].
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bao_tree::io::BaoContentItem;
 use bao_tree::io::outboard::PostOrderMemOutboard;
-use bao_tree::io::sync::{DecodeResponseIter, Outboard, ReadAt, encode_ranges_validated};
+use bao_tree::io::sync::{
+    DecodeResponseIter, Outboard, ReadAt, encode_ranges_validated, outboard_post_order,
+};
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges, TreeNode};
 use cbor2::Value;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -428,6 +432,115 @@ impl ChunkSource for InMemoryChunkSource {
             .map_err(|e| BlobError::BaoVerify(e.to_string()))?;
         Ok(out)
     }
+}
+
+struct FileReadAt(RefCell<std::fs::File>);
+
+impl ReadAt for FileReadAt {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = self.0.borrow_mut();
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(buf)
+    }
+}
+
+/// Serve a Bao-validated range directly from a ciphertext file on disk without
+/// loading the entire file into memory.
+///
+/// When `outboard_path` is provided, the post-order Bao outboard is loaded from
+/// `outboard_path` if present with the expected byte length; otherwise it is
+/// computed from `path`, verified against `blob_hash`, and atomically cached at
+/// `outboard_path`.
+pub fn serve_range_from_file(
+    path: &Path,
+    blob_hash: &[u8; 32],
+    total_plaintext_bytes: u64,
+    chunk_start: u64,
+    chunk_count: u64,
+    outboard_path: Option<&Path>,
+) -> Result<Vec<u8>, BlobError> {
+    let expected_ct = expected_ciphertext_len(total_plaintext_bytes)?;
+    let total = total_chunks(total_plaintext_bytes)?;
+    if chunk_count == 0 {
+        return Err(BlobError::InvalidChunkRange {
+            start: chunk_start,
+            count: chunk_count,
+            total,
+        });
+    }
+    if chunk_count > MAX_RANGE_CHUNKS {
+        return Err(BlobError::RangeTooLarge(chunk_count));
+    }
+    if chunk_start >= total
+        || chunk_start
+            .checked_add(chunk_count)
+            .is_none_or(|end| end > total)
+    {
+        return Err(BlobError::InvalidChunkRange {
+            start: chunk_start,
+            count: chunk_count,
+            total,
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            BlobError::BlobNotFound
+        } else {
+            BlobError::BaoVerify(e.to_string())
+        }
+    })?;
+    let actual_ct = file
+        .metadata()
+        .map_err(|e| BlobError::BaoVerify(e.to_string()))?
+        .len();
+    if actual_ct != expected_ct {
+        return Err(BlobError::CiphertextLenMismatch {
+            expected: expected_ct,
+            got: actual_ct,
+        });
+    }
+
+    let tree = BaoTree::new(expected_ct, BAO_BLOCK_SIZE);
+    let expected_ob_len = usize::try_from(tree.outboard_size())
+        .map_err(|_| BlobError::BaoVerify("outboard size overflow".to_owned()))?;
+    let cached_ob = outboard_path
+        .and_then(|ob| std::fs::read(ob).ok())
+        .filter(|bytes| bytes.len() == expected_ob_len);
+
+    let outboard = if let Some(outboard_data) = cached_ob {
+        PostOrderMemOutboard {
+            root: bao_tree::blake3::Hash::from_bytes(*blob_hash),
+            tree,
+            data: outboard_data,
+        }
+    } else {
+        let mut outboard_data = Vec::new();
+        let root = outboard_post_order(&file, tree, &mut outboard_data)
+            .map_err(|e| BlobError::BaoVerify(e.to_string()))?;
+        if root.as_bytes() != blob_hash {
+            return Err(BlobError::BaoVerify(
+                "ciphertext hash does not match blob_hash".to_owned(),
+            ));
+        }
+        if let Some(ob) = outboard_path {
+            let tmp = ob.with_extension("bao.tmp");
+            if std::fs::write(&tmp, &outboard_data).is_ok() {
+                let _ = std::fs::rename(&tmp, ob);
+            }
+        }
+        PostOrderMemOutboard {
+            root,
+            tree,
+            data: outboard_data,
+        }
+    };
+
+    let reader = FileReadAt(RefCell::new(file));
+    let ranges = bao_chunk_ranges(chunk_start, chunk_count);
+    let mut out = Vec::new();
+    encode_ranges_validated(&reader, &outboard, &ranges, &mut out)
+        .map_err(|e| BlobError::BaoVerify(e.to_string()))?;
+    Ok(out)
 }
 
 /// Verified Merkle parent node pairs returned by [`verify_bao_range_with_parents`].

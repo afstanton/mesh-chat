@@ -184,7 +184,9 @@ impl FsChunkStore {
                         continue;
                     }
                     if fname.ends_with(".chunk") {
-                        blob_bytes += file_entry.metadata()?.len() as usize;
+                        let len =
+                            usize::try_from(file_entry.metadata()?.len()).unwrap_or(usize::MAX);
+                        blob_bytes = blob_bytes.saturating_add(len);
                     }
                 }
                 if blob_bytes > 0 {
@@ -196,7 +198,7 @@ impl FsChunkStore {
                             last_access: state.access_tick,
                         },
                     );
-                    total += blob_bytes;
+                    total = total.saturating_add(blob_bytes);
                 }
             }
         }

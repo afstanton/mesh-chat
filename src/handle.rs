@@ -144,6 +144,14 @@ pub enum HandleError {
         /// Configured capacity ceiling.
         limit: usize,
     },
+    /// Relay mailbox sequence number skipped ahead of the expected next sequence.
+    #[error("mailbox sequence gap: expected {expected}, got {got}")]
+    SequenceGap {
+        /// Next contiguous sequence number expected.
+        expected: u64,
+        /// Sequence number received from the relay.
+        got: u64,
+    },
 }
 
 impl HandleError {
@@ -1105,6 +1113,38 @@ struct StagedHistoryDelta {
     next_pending_seq: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ParkedFutureFrame {
+    msg_epoch: u64,
+    #[serde(with = "serde_bytes")]
+    frame_bytes: Vec<u8>,
+}
+
+/// Outcome of processing a single ordered relay mailbox frame via
+/// [`ChatGroupHandle::process_mailbox_frame`].
+#[derive(Clone, Debug)]
+pub enum MailboxFrameResult {
+    /// Frame was newly processed and committed alongside any drained/replayed events.
+    Processed(Vec<ChatEvent>),
+    /// Frame `(boot_id, seq)` was already durably committed.
+    AlreadyProcessed,
+    /// Future-epoch frame was parked for replay after the epoch commit arrives,
+    /// and the relay cursor was advanced so the mailbox is not wedged.
+    Parked {
+        /// Relay mailbox sequence number of the parked frame.
+        seq: u64,
+        /// Future epoch declared on the parked frame.
+        msg_epoch: u64,
+    },
+    /// Frame failed permanent validation; cursor advanced so subsequent frames are not stalled.
+    RejectedPermanent {
+        /// Relay mailbox sequence number of the rejected frame.
+        seq: u64,
+        /// Human-readable rejection reason.
+        reason: String,
+    },
+}
+
 /// Transactional encrypted group handle backed by [`EncryptedRedbStorage`].
 pub struct ChatGroupHandle {
     group: MlsGroup,
@@ -1675,9 +1715,270 @@ impl ChatGroupHandle {
         self.pending_events.drain(..).collect()
     }
 
+    fn future_epoch_park_key(group_id: &[u8]) -> Vec<u8> {
+        const PREFIX: &[u8] = b"mesh/chat/future_epoch_park/v1/";
+        let mut key = Vec::with_capacity(PREFIX.len() + group_id.len());
+        key.extend_from_slice(PREFIX);
+        key.extend_from_slice(group_id);
+        key
+    }
+
+    /// Park a `FutureEpoch` wire frame in a bounded per-group buffer and atomically
+    /// commit optional caller metadata (e.g. a [`crate::transport::RelayCursor`]).
+    ///
+    /// Returns `Ok(false)` without mutating storage if `msg_epoch` is not within
+    /// `1..=MAX_PARKED_EPOCH_AHEAD` ahead of `self.epoch()` or `frame_bytes` exceeds
+    /// [`crate::limits::MAX_PARKED_FUTURE_BYTES`].
+    pub fn park_future_epoch_frame_with_meta(
+        &self,
+        device: &ChatDevice,
+        msg_epoch: u64,
+        frame_bytes: &[u8],
+        extra_meta: Option<(&[u8], Vec<u8>)>,
+    ) -> Result<bool, HandleError> {
+        let cur = self.epoch();
+        if msg_epoch <= cur
+            || msg_epoch > cur.saturating_add(crate::limits::MAX_PARKED_EPOCH_AHEAD)
+            || frame_bytes.len() > crate::limits::MAX_PARKED_FUTURE_BYTES
+        {
+            return Ok(false);
+        }
+        let park_key = Self::future_epoch_park_key(self.group_id());
+        let mut parked: Vec<ParkedFutureFrame> =
+            if let Some(bytes) = device.storage().get_group_meta(&park_key)? {
+                from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
+            } else {
+                Vec::new()
+            };
+
+        if !parked.iter().any(|p| p.frame_bytes == frame_bytes) {
+            let mut total_bytes: usize = parked.iter().map(|p| p.frame_bytes.len()).sum();
+            while parked.len() >= crate::limits::MAX_PARKED_FUTURE_FRAMES
+                || total_bytes.saturating_add(frame_bytes.len())
+                    > crate::limits::MAX_PARKED_FUTURE_BYTES
+            {
+                if parked.is_empty() {
+                    break;
+                }
+                let removed = parked.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.frame_bytes.len());
+            }
+            parked.push(ParkedFutureFrame {
+                msg_epoch,
+                frame_bytes: frame_bytes.to_vec(),
+            });
+        }
+
+        let tx = device.storage().begin_tx()?;
+        device
+            .storage()
+            .put_group_meta(&park_key, to_det_vec(&parked)?)?;
+        if let Some((k, v)) = extra_meta {
+            device.storage().put_group_meta(k, v)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Replay any parked future-epoch frames that now match `self.epoch()`.
+    ///
+    /// Invalid or stale (`msg_epoch < self.epoch()`) frames are dropped; frames
+    /// still in a future epoch remain parked.
+    pub fn replay_parked_future_frames(
+        &mut self,
+        device: &mut ChatDevice,
+        target_roster: &impl CertifiedRoster,
+    ) -> Result<Vec<ChatEvent>, HandleError> {
+        let park_key = Self::future_epoch_park_key(self.group_id());
+        let Some(bytes) = device.storage().get_group_meta(&park_key)? else {
+            return Ok(Vec::new());
+        };
+        let mut parked: Vec<ParkedFutureFrame> = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+        if parked.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let initial_len = parked.len();
+        let mut replayed = Vec::new();
+        loop {
+            let cur_epoch = self.epoch();
+            let mut next_parked = Vec::with_capacity(parked.len());
+            let mut progressed = false;
+            for entry in parked {
+                if entry.msg_epoch < cur_epoch {
+                    progressed = true;
+                    continue;
+                }
+                if entry.msg_epoch > cur_epoch {
+                    next_parked.push(entry);
+                    continue;
+                }
+                match self.receive_frame(device, &entry.frame_bytes, target_roster) {
+                    Ok(ev) => {
+                        replayed.push(ev);
+                        replayed.extend(self.drain_events());
+                        progressed = true;
+                    }
+                    Err(err) if err.is_retryable() => {
+                        next_parked.push(entry);
+                    }
+                    Err(_) => {
+                        progressed = true;
+                    }
+                }
+            }
+            parked = next_parked;
+            if !progressed || parked.is_empty() {
+                break;
+            }
+        }
+
+        if parked.len() != initial_len {
+            let tx = device.storage().begin_tx()?;
+            if parked.is_empty() {
+                device.storage().delete_group_meta(&park_key)?;
+            } else {
+                device
+                    .storage()
+                    .put_group_meta(&park_key, to_det_vec(&parked)?)?;
+            }
+            tx.commit()?;
+        }
+        Ok(replayed)
+    }
+
+    /// Shared mailbox frame processor for both Rust `ChatTransportDriver` and FFI bindings.
+    #[cfg(feature = "transport-protocol")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_mailbox_frame(
+        &mut self,
+        device: &mut ChatDevice,
+        mailbox_id: &[u8; 32],
+        boot_id: [u8; 16],
+        expected_next_seq: u64,
+        seq: u64,
+        frame_bytes: &[u8],
+        roster: &impl CertifiedRoster,
+    ) -> Result<MailboxFrameResult, HandleError> {
+        let cursor_key = crate::transport::relay_cursor_meta_key(mailbox_id);
+        if let Some(bytes) = device.storage().get_group_meta(&cursor_key)? {
+            let existing: crate::transport::RelayCursor =
+                from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+            if existing.boot_id == boot_id {
+                if seq <= existing.last_seq {
+                    if let Ok(replayed) = self.replay_parked_future_frames(device, roster)
+                        && !replayed.is_empty()
+                    {
+                        return Ok(MailboxFrameResult::Processed(replayed));
+                    }
+                    return Ok(MailboxFrameResult::AlreadyProcessed);
+                }
+                let expected = existing.last_seq.saturating_add(1);
+                if seq > expected {
+                    return Err(HandleError::SequenceGap { expected, got: seq });
+                }
+            } else if seq > expected_next_seq {
+                return Err(HandleError::SequenceGap {
+                    expected: expected_next_seq,
+                    got: seq,
+                });
+            }
+        } else if seq > expected_next_seq {
+            return Err(HandleError::SequenceGap {
+                expected: expected_next_seq,
+                got: seq,
+            });
+        }
+
+        let mut pre_replayed = self
+            .replay_parked_future_frames(device, roster)
+            .unwrap_or_default();
+        let next_cursor = crate::transport::RelayCursor {
+            boot_id,
+            last_seq: seq,
+        };
+        let cursor_bytes = to_det_vec(&next_cursor)?;
+        match self.receive_frame_with_relay_cursor(
+            device,
+            frame_bytes,
+            roster,
+            mailbox_id,
+            &next_cursor,
+        ) {
+            Ok(primary) => {
+                let mut events = std::mem::take(&mut pre_replayed);
+                events.push(primary.clone());
+                events.extend(self.drain_events());
+                if matches!(
+                    primary,
+                    ChatEvent::CommitMerged { .. } | ChatEvent::MemberJoined { .. }
+                ) && let Ok(replayed) = self.replay_parked_future_frames(device, roster)
+                {
+                    events.extend(replayed);
+                }
+                Ok(MailboxFrameResult::Processed(events))
+            }
+            Err(HandleError::FutureEpoch { msg_epoch, .. }) => {
+                if self.park_future_epoch_frame_with_meta(
+                    device,
+                    msg_epoch,
+                    frame_bytes,
+                    Some((&cursor_key, cursor_bytes.clone())),
+                )? {
+                    Ok(MailboxFrameResult::Parked { seq, msg_epoch })
+                } else {
+                    let tx = device.storage().begin_tx()?;
+                    device.storage().put_group_meta(&cursor_key, cursor_bytes)?;
+                    tx.commit()?;
+                    Ok(MailboxFrameResult::RejectedPermanent {
+                        seq,
+                        reason: format!(
+                            "future epoch {msg_epoch} outside park window from {}",
+                            self.epoch()
+                        ),
+                    })
+                }
+            }
+            Err(err) if err.is_retryable() => Err(err),
+            Err(perm_err) => {
+                let tx = device.storage().begin_tx()?;
+                device.storage().put_group_meta(&cursor_key, cursor_bytes)?;
+                tx.commit()?;
+                Ok(MailboxFrameResult::RejectedPermanent {
+                    seq,
+                    reason: perm_err.to_string(),
+                })
+            }
+        }
+    }
+
     /// Return all active MLS leaf indices paired with their verified [`DeviceAuthorization`].
     pub fn active_leaves(&self) -> Result<Vec<(LeafNodeIndex, DeviceAuthorization)>, HandleError> {
         active_leaves_of(&self.group)
+    }
+
+    /// Derive an epoch-bound MLS exporter secret (RFC 9420 §8.5) of `key_length`
+    /// bytes using `label` and `context`.
+    pub fn export_secret(
+        &self,
+        device: &ChatDevice,
+        label: &str,
+        context: &[u8],
+        key_length: usize,
+    ) -> Result<Vec<u8>, HandleError> {
+        if label.is_empty() || label.len() > 256 || context.len() > 1024 {
+            return Err(HandleError::OpenMls(
+                "invalid export_secret label or context length".to_owned(),
+            ));
+        }
+        if key_length == 0 || key_length > 256 {
+            return Err(HandleError::OpenMls(
+                "export_secret key_length must be in 1..=256".to_owned(),
+            ));
+        }
+        self.group
+            .export_secret(device.provider.crypto(), label, context, key_length)
+            .map_err(|e| HandleError::OpenMls(e.to_string()))
     }
 
     /// Look up the admitted join epoch for `(persona_pk, device_pk)` in this group.
@@ -2748,6 +3049,32 @@ impl ChatGroupHandle {
         key
     }
 
+    fn p2p_dedup_ring_key(group_id: &[u8]) -> Vec<u8> {
+        const PREFIX: &[u8] = b"mesh/chat/p2p_dedup_ring/v2/";
+        let mut key = Vec::with_capacity(PREFIX.len() + group_id.len());
+        key.extend_from_slice(PREFIX);
+        key.extend_from_slice(group_id);
+        key
+    }
+
+    fn p2p_dedup_entry_key(group_id: &[u8], delivery_id: &[u8; 32]) -> Vec<u8> {
+        const PREFIX: &[u8] = b"mesh/chat/p2p_dedup_id/v2/";
+        let mut key = Vec::with_capacity(PREFIX.len() + group_id.len() + delivery_id.len());
+        key.extend_from_slice(PREFIX);
+        key.extend_from_slice(group_id);
+        key.extend_from_slice(delivery_id);
+        key
+    }
+
+    fn p2p_dedup_slot_key(group_id: &[u8], slot: u64) -> Vec<u8> {
+        const PREFIX: &[u8] = b"mesh/chat/p2p_dedup_slot/v2/";
+        let mut key = Vec::with_capacity(PREFIX.len() + group_id.len() + 8);
+        key.extend_from_slice(PREFIX);
+        key.extend_from_slice(group_id);
+        key.extend_from_slice(&slot.to_be_bytes());
+        key
+    }
+
     /// Process an inbound P2P [`WireFrame`] with frame-scoped `delivery_id` deduplication and
     /// crash-safe receipt obligation persistence committed in the same `redb` transaction.
     ///
@@ -2771,22 +3098,53 @@ impl ChatGroupHandle {
             receipt_eligible: bool,
         }
 
+        #[derive(Default, Serialize, Deserialize)]
+        struct P2pDedupRing {
+            next_slot: u64,
+            count: u64,
+        }
+
         let group_id = self.group_id().to_vec();
         let delivery_id = compute_p2p_delivery_id(&group_id, frame_bytes);
-        let dedup_key = Self::p2p_dedup_key(&group_id);
-        let mut dedup: Vec<P2pDedupEntry> =
-            if let Some(bytes) = device.storage().get_group_meta(&dedup_key)? {
-                from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
-            } else {
-                Vec::new()
-            };
-
-        if let Some(existing) = dedup.iter().find(|e| e.delivery_id == delivery_id) {
+        let entry_key = Self::p2p_dedup_entry_key(&group_id, &delivery_id);
+        if let Some(flag) = device.storage().get_group_meta(&entry_key)?
+            && !flag.is_empty()
+        {
             return Ok(P2pReceiveOutcome::AlreadyProcessed {
                 delivery_id,
-                receipt_needed: send_receipts && existing.receipt_eligible,
+                receipt_needed: send_receipts && flag[0] != 0,
             });
         }
+
+        let ring_key = Self::p2p_dedup_ring_key(&group_id);
+        let ring: P2pDedupRing = if let Some(bytes) = device.storage().get_group_meta(&ring_key)? {
+            from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?
+        } else {
+            P2pDedupRing::default()
+        };
+
+        let legacy_key = Self::p2p_dedup_key(&group_id);
+        let mut has_legacy = false;
+        if ring.count < MAX_P2P_DEDUP_ENTRIES as u64
+            && let Some(bytes) = device.storage().get_group_meta(&legacy_key)?
+        {
+            has_legacy = true;
+            let legacy: Vec<P2pDedupEntry> = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+            if let Some(existing) = legacy.iter().find(|e| e.delivery_id == delivery_id) {
+                return Ok(P2pReceiveOutcome::AlreadyProcessed {
+                    delivery_id,
+                    receipt_needed: send_receipts && existing.receipt_eligible,
+                });
+            }
+        }
+
+        let slot = ring.next_slot % (MAX_P2P_DEDUP_ENTRIES as u64);
+        let slot_key = Self::p2p_dedup_slot_key(&group_id, slot);
+        let evicted_id = if ring.count >= MAX_P2P_DEDUP_ENTRIES as u64 {
+            device.storage().get_group_meta(&slot_key)?
+        } else {
+            None
+        };
 
         let wire = WireFrame::decode_bounded(frame_bytes)?;
         let (mls_bytes, pending_revocation) = match wire {
@@ -2829,18 +3187,27 @@ impl ChatGroupHandle {
                     });
                     tx_metas.push((
                         P2P_PENDING_RECEIPTS_META_KEY.to_vec(),
-                        to_det_vec(&obligations)?,
+                        Some(to_det_vec(&obligations)?),
                     ));
                 }
-                dedup.push(P2pDedupEntry {
-                    delivery_id,
-                    receipt_eligible,
-                });
-                if dedup.len() > MAX_P2P_DEDUP_ENTRIES {
-                    let excess = dedup.len() - MAX_P2P_DEDUP_ENTRIES;
-                    dedup.drain(0..excess);
+                if let Some(old_bytes) = evicted_id.as_ref()
+                    && old_bytes.len() == 32
+                    && old_bytes.as_slice() != delivery_id.as_slice()
+                {
+                    let mut old_arr = [0u8; 32];
+                    old_arr.copy_from_slice(old_bytes);
+                    tx_metas.push((Self::p2p_dedup_entry_key(&group_id, &old_arr), None));
                 }
-                tx_metas.push((dedup_key.clone(), to_det_vec(&dedup)?));
+                tx_metas.push((entry_key.clone(), Some(vec![u8::from(receipt_eligible)])));
+                tx_metas.push((slot_key.clone(), Some(delivery_id.to_vec())));
+                let next_ring = P2pDedupRing {
+                    next_slot: ring.next_slot.wrapping_add(1),
+                    count: (ring.count + 1).min(MAX_P2P_DEDUP_ENTRIES as u64),
+                };
+                if has_legacy && next_ring.count >= MAX_P2P_DEDUP_ENTRIES as u64 {
+                    tx_metas.push((legacy_key.clone(), None));
+                }
+                tx_metas.push((ring_key.clone(), Some(to_det_vec(&next_ring)?)));
                 Ok(tx_metas)
             },
         )?;
@@ -2930,7 +3297,12 @@ impl ChatGroupHandle {
             &mls_bytes,
             pending_revocation,
             target_roster,
-            |_| Ok(extra_metas.to_vec()),
+            |_| {
+                Ok(extra_metas
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect())
+            },
         )
     }
 
@@ -2944,7 +3316,7 @@ impl ChatGroupHandle {
         build_metas: F,
     ) -> Result<ChatEvent, HandleError>
     where
-        F: FnOnce(&ChatEvent) -> Result<Vec<(Vec<u8>, Vec<u8>)>, HandleError>,
+        F: FnOnce(&ChatEvent) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>, HandleError>,
     {
         device.storage().ensure_fresh_handle(&self.tracked)?;
 
@@ -2953,6 +3325,12 @@ impl ChatGroupHandle {
         let proto_msg = msg_in
             .try_into_protocol_message()
             .map_err(|e| HandleError::OpenMls(format!("try_into_protocol_message: {e:?}")))?;
+
+        if proto_msg.group_id().as_slice() != self.group_id() {
+            return Err(HandleError::OpenMls(
+                "protocol message group_id does not match group handle".into(),
+            ));
+        }
 
         let msg_epoch = proto_msg.epoch().as_u64();
         let tx = device.storage().begin_tx()?;
@@ -3040,9 +3418,38 @@ impl ChatGroupHandle {
                         .history
                         .get(&env.msg_id)
                         .is_some_and(|s| s.provenance == RecordProvenance::LiveMlsVerified);
-                    let released_ids = self
-                        .history
-                        .insert_live(VerifiedLiveEnvelope::from_authenticated_mls(env.clone()))?;
+                    self.history
+                        .evict_older_than_epoch(current_epoch.saturating_sub(8));
+                    let released_ids = loop {
+                        match self
+                            .history
+                            .insert_live(VerifiedLiveEnvelope::from_authenticated_mls(env.clone()))
+                        {
+                            Ok(ids) => break ids,
+                            Err(DagError::SenderPendingFull { .. }) => {
+                                if !self.history.evict_oldest_for_sender(&env.author_persona) {
+                                    return Err(HandleError::Dag(DagError::SenderPendingFull {
+                                        limit: crate::limits::MAX_PENDING_PER_SENDER,
+                                    }));
+                                }
+                            }
+                            Err(DagError::GroupPendingFull { limit }) => {
+                                if !self.history.evict_oldest_from_heaviest_sender() {
+                                    return Err(HandleError::Dag(DagError::GroupPendingFull {
+                                        limit,
+                                    }));
+                                }
+                            }
+                            Err(DagError::GroupPendingBytesFull { limit }) => {
+                                if !self.history.evict_oldest_from_heaviest_sender() {
+                                    return Err(HandleError::Dag(
+                                        DagError::GroupPendingBytesFull { limit },
+                                    ));
+                                }
+                            }
+                            Err(other) => return Err(HandleError::Dag(other)),
+                        }
+                    };
 
                     if already_seen && released_ids.is_empty() {
                         return Ok(ChatEvent::DuplicateIgnored(env.msg_id));
@@ -3161,7 +3568,11 @@ impl ChatGroupHandle {
                 };
                 let extra_metas = build_metas(&ev)?;
                 for (meta_key, meta_val) in extra_metas {
-                    device.storage().put_group_meta(&meta_key, meta_val)?;
+                    if let Some(val) = meta_val {
+                        device.storage().put_group_meta(&meta_key, val)?;
+                    } else {
+                        device.storage().delete_group_meta(&meta_key)?;
+                    }
                 }
                 tx.commit()?;
                 if let Some(delta) = delta {
@@ -3260,6 +3671,177 @@ mod tests {
         assert_eq!(
             bob.pending_receipt_obligations().unwrap().len(),
             MAX_PENDING_RECEIPT_OBLIGATIONS
+        );
+    }
+
+    #[test]
+    fn legacy_dedup_entries_survive_new_v2_ring_commits() {
+        #[derive(Serialize)]
+        struct LegacyDedupEntry {
+            #[serde(with = "serde_bytes")]
+            delivery_id: [u8; 32],
+            receipt_eligible: bool,
+        }
+
+        let dir = TempDir::new().unwrap();
+        let alice_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let bob_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let alice = ChatDevice::open_or_create(
+            dir.path().join("alice_leg.redb"),
+            &MasterKey([1u8; 32]),
+            None,
+            &alice_key,
+            1,
+        )
+        .unwrap();
+        let mut bob = ChatDevice::open_or_create(
+            dir.path().join("bob_leg.redb"),
+            &MasterKey([2u8; 32]),
+            None,
+            &bob_key,
+            1,
+        )
+        .unwrap();
+
+        let roster = StaticRoster::from_members([alice.persona_pk(), bob.persona_pk()]);
+        let group_id = b"legacy-dedup-grp".to_vec();
+        let mut alice_grp =
+            ChatGroupHandle::create_group(&alice, &group_id, true, &roster).unwrap();
+        let bob_kp = bob.create_key_package().unwrap();
+        let (_, welcome) = alice_grp.add_leaves(&alice, &[&bob_kp], &roster).unwrap();
+        let mut bob_grp =
+            ChatGroupHandle::join_from_welcome(&bob, &welcome, Some(&group_id), true, &roster)
+                .unwrap();
+
+        // Seed a legacy dedup entry for frame1 without populating the v2 ring.
+        let (_, frame1) = alice_grp
+            .send_chat(&alice, "legacy msg", Vec::new())
+            .unwrap();
+        let legacy_id = compute_p2p_delivery_id(&group_id, &frame1);
+        let legacy_key = ChatGroupHandle::p2p_dedup_key(&group_id);
+        let tx = bob.storage().begin_tx().unwrap();
+        bob.storage()
+            .put_group_meta(
+                &legacy_key,
+                to_det_vec(&vec![LegacyDedupEntry {
+                    delivery_id: legacy_id,
+                    receipt_eligible: true,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+
+        // Receive a brand-new frame2 so ring.count advances to 1.
+        let (_, frame2) = alice_grp.send_chat(&alice, "new msg", Vec::new()).unwrap();
+        assert!(matches!(
+            bob_grp
+                .receive_p2p_frame(&mut bob, &frame2, &roster, true)
+                .unwrap(),
+            P2pReceiveOutcome::Processed { .. }
+        ));
+
+        // Redelivering legacy frame1 must still return AlreadyProcessed.
+        let outcome = bob_grp
+            .receive_p2p_frame(&mut bob, &frame1, &roster, true)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            P2pReceiveOutcome::AlreadyProcessed {
+                receipt_needed: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parked_frames_recover_after_restart_before_next_epoch_commit() {
+        let dir = TempDir::new().unwrap();
+        let alice_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let bob_key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let alice = ChatDevice::open_or_create(
+            dir.path().join("alice_rec.redb"),
+            &MasterKey([1u8; 32]),
+            None,
+            &alice_key,
+            1,
+        )
+        .unwrap();
+        let mut bob = ChatDevice::open_or_create(
+            dir.path().join("bob_rec.redb"),
+            &MasterKey([2u8; 32]),
+            None,
+            &bob_key,
+            1,
+        )
+        .unwrap();
+
+        let roster = StaticRoster::from_members([alice.persona_pk(), bob.persona_pk()]);
+        let group_id = b"park-recover-grp".to_vec();
+        let mut alice_grp =
+            ChatGroupHandle::create_group(&alice, &group_id, true, &roster).unwrap();
+        let bob_kp = bob.create_key_package().unwrap();
+        let (_, welcome) = alice_grp.add_leaves(&alice, &[&bob_kp], &roster).unwrap();
+        let mut bob_grp =
+            ChatGroupHandle::join_from_welcome(&bob, &welcome, Some(&group_id), true, &roster)
+                .unwrap();
+
+        // Advance Alice to epoch 2 and send msg_e2, then advance Alice to epoch 3.
+        let commit_2 = alice_grp.self_update_commit(&alice, &roster).unwrap();
+        let (env_e2, msg_e2) = alice_grp
+            .send_chat(&alice, "parked before restart", Vec::new())
+            .unwrap();
+        let commit_3 = alice_grp.self_update_commit(&alice, &roster).unwrap();
+
+        // Park msg_e2 while Bob is at epoch 1.
+        let mbox = [0x42u8; 32];
+        let boot_id = [0x11u8; 16];
+        assert!(matches!(
+            bob_grp
+                .process_mailbox_frame(&mut bob, &mbox, boot_id, 1, 1, &msg_e2, &roster)
+                .unwrap(),
+            MailboxFrameResult::Parked {
+                seq: 1,
+                msg_epoch: 2
+            }
+        ));
+
+        // Simulate commit_2 committing to epoch 2 followed by a crash before replay runs.
+        bob_grp.receive_frame(&mut bob, &commit_2, &roster).unwrap();
+        assert_eq!(bob_grp.epoch(), 2);
+        drop(bob_grp);
+        drop(bob);
+
+        // Reopen Bob and process commit_3 (epoch 2 -> 3); parked msg_e2 must recover first.
+        let mut bob_reopened = ChatDevice::open_or_create(
+            dir.path().join("bob_rec.redb"),
+            &MasterKey([2u8; 32]),
+            None,
+            &bob_key,
+            1,
+        )
+        .unwrap();
+        let mut bob_grp_reopened =
+            ChatGroupHandle::load_from_storage(&bob_reopened, &group_id, true)
+                .unwrap()
+                .expect("persisted group");
+        let res = bob_grp_reopened
+            .process_mailbox_frame(&mut bob_reopened, &mbox, boot_id, 1, 2, &commit_3, &roster)
+            .unwrap();
+        match res {
+            MailboxFrameResult::Processed(events) => {
+                assert!(events.iter().any(|ev| matches!(
+                    ev,
+                    ChatEvent::ChatMessageReceived(e) if e.msg_id == env_e2.msg_id
+                )));
+            }
+            other => panic!("expected Processed with recovered event, got {other:?}"),
+        }
+        assert!(
+            bob_grp_reopened
+                .chat_archive()
+                .iter()
+                .any(|e| e.msg_id == env_e2.msg_id)
         );
     }
 }

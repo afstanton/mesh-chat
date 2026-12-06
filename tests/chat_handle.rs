@@ -1271,3 +1271,44 @@ fn revocation_persists_across_restart_and_blocks_stale_auth() {
         Err(HandleError::Auth(_))
     ));
 }
+
+#[test]
+fn export_secret_matches_within_epoch_and_diverges_after_removal() {
+    let dir = TempDir::new().unwrap();
+    let alice_key = key_from_byte(0x71);
+    let bob_key = key_from_byte(0x72);
+    let alice_dev = open_device(&dir, "alice-exp", &alice_key, 1);
+    let bob_dev = open_device(&dir, "bob-exp", &bob_key, 1);
+    let roster = StaticRoster::from_members([
+        alice_key.verifying_key().to_bytes(),
+        bob_key.verifying_key().to_bytes(),
+    ]);
+
+    let group_id = b"grp-export-sec";
+    let mut alice = ChatGroupHandle::create_group(&alice_dev, group_id, false, &roster).unwrap();
+    let bob_kp = bob_dev.create_key_package().unwrap();
+    let (_, welcome) = alice.add_leaves(&alice_dev, &[&bob_kp], &roster).unwrap();
+    let bob =
+        ChatGroupHandle::join_from_welcome(&bob_dev, &welcome, Some(group_id), false, &roster)
+            .unwrap();
+
+    let s_alice_1 = alice
+        .export_secret(&alice_dev, "mesh-chat:reconnect-knock:v3", b"nonce-1", 16)
+        .unwrap();
+    let s_bob_1 = bob
+        .export_secret(&bob_dev, "mesh-chat:reconnect-knock:v3", b"nonce-1", 16)
+        .unwrap();
+    assert_eq!(s_alice_1.len(), 16);
+    assert_eq!(s_alice_1, s_bob_1);
+
+    // After Alice removes Bob, Alice's new epoch secret differs from Bob's old epoch secret.
+    let updated_roster = StaticRoster::from_members([alice_key.verifying_key().to_bytes()]);
+    let bob_pk = bob_key.verifying_key().to_bytes();
+    alice
+        .remove_persona(&alice_dev, bob_pk, &updated_roster)
+        .unwrap();
+    let s_alice_2 = alice
+        .export_secret(&alice_dev, "mesh-chat:reconnect-knock:v3", b"nonce-1", 16)
+        .unwrap();
+    assert_ne!(s_alice_2, s_bob_1);
+}

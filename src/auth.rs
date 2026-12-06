@@ -1,7 +1,7 @@
 //! Device authorization, revocation, and certified group roster checks.
 
 use crate::cbor::{CborError, from_det_slice, to_det_vec};
-use crate::limits::{MAX_ENVELOPE_BYTES, MAX_REVOCATION_ENTRIES};
+use crate::limits::{MAX_ENVELOPE_BYTES, MAX_REVOCATION_ENTRIES, MAX_REVOCATIONS_PER_PERSONA};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use mesh_identity::groups::evidence::VouchedGroup;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -304,6 +304,16 @@ impl RevocationRegistry {
                 *seq = rev.revoked_seq;
             }
             return Ok(());
+        }
+        let persona_count = self
+            .revoked
+            .keys()
+            .filter(|(p, _)| *p == rev.persona_pk)
+            .count();
+        if persona_count >= MAX_REVOCATIONS_PER_PERSONA {
+            return Err(AuthError::RegistryFull {
+                limit: MAX_REVOCATIONS_PER_PERSONA,
+            });
         }
         if self.revoked.len() >= MAX_REVOCATION_ENTRIES {
             return Err(AuthError::RegistryFull {

@@ -129,3 +129,26 @@ Uint8List generateRandomBytes(int length) {
   }
   return out;
 }
+
+final RegExp _displayUnsafeSingleLine = RegExp(
+  r'[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]',
+);
+final RegExp _displayUnsafeMultiLine = RegExp(
+  r'[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]',
+);
+
+/// Strips control, bidi-override, zero-width, and line/paragraph separator
+/// characters from untrusted display text and enforces [maxLen].
+String sanitizeDisplayText(
+  String raw, {
+  required int maxLen,
+  bool allowNewlines = false,
+}) {
+  final cleaned = raw.replaceAll(
+    allowNewlines ? _displayUnsafeMultiLine : _displayUnsafeSingleLine,
+    '',
+  );
+  final normalized = allowNewlines ? cleaned : cleaned.trim();
+  if (normalized.length <= maxLen) return normalized;
+  return normalized.substring(0, maxLen);
+}

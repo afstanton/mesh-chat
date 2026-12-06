@@ -45,6 +45,7 @@ class AppController extends ChangeNotifier {
   AppLifecyclePhase _phase = AppLifecyclePhase.loading;
   String? _errorMessage;
   bool _needsDeviceRestart = false;
+  int _lastKeystoreCommitSeq = 0;
   bool _hasPassphraseRecovery = false;
   DelegatedEnrollmentRequest? _pendingEnrollment;
   WebDavStatus _webDavStatus = WebDavStatus.disconnected;
@@ -106,6 +107,16 @@ class AppController extends ChangeNotifier {
       await dir.create(recursive: true);
     }
     return p.join(dir.path, 'mesh_chat.redb');
+  }
+
+  Future<void> _syncCommitSeqAnchor() async {
+    final engine = _engine;
+    if (engine == null) return;
+    final seq = await engine.commitSeq();
+    if (seq > _lastKeystoreCommitSeq) {
+      await keystore.writeCommitSeqAnchor(seq);
+      _lastKeystoreCommitSeq = seq;
+    }
   }
 
   Future<void> initialize() async {
@@ -175,6 +186,7 @@ class AppController extends ChangeNotifier {
         await keystore.writeP2pSeed(p2pSeed);
       }
 
+      final anchorSeq = await keystore.readCommitSeqAnchor();
       await _startEngine();
       try {
         _identity = await _engine!.openExisting(
@@ -182,15 +194,20 @@ class AppController extends ChangeNotifier {
           anchorPath: '$dbPath.anchor',
           masterKey: masterKey,
           p2pSeed: p2pSeed,
+          minCommitSeq: anchorSeq,
         );
       } finally {
         zeroizeBytes(masterKey);
         zeroizeBytes(p2pSeed);
       }
+      _lastKeystoreCommitSeq = anchorSeq ?? 0;
+      await _syncCommitSeqAnchor();
       await _refreshAll();
       _phase = AppLifecyclePhase.ready;
       notifyListeners();
     } catch (e) {
+      await _engine?.dispose();
+      _engine = null;
       _errorMessage = e.toString();
       _phase = AppLifecyclePhase.error;
       notifyListeners();
@@ -229,6 +246,7 @@ class AppController extends ChangeNotifier {
         p2pSeed: p2pSeed,
         displayName: displayName,
       );
+      await _syncCommitSeqAnchor();
       await _refreshAll();
       _phase = AppLifecyclePhase.ready;
       notifyListeners();
@@ -320,6 +338,9 @@ class AppController extends ChangeNotifier {
     if (_selectedGroupIdHex != null) {
       await _refreshMessages(_selectedGroupIdHex!);
     }
+    try {
+      await _syncCommitSeqAnchor();
+    } catch (_) {}
   }
 
   Future<void> _refreshIdentity() async {
@@ -333,6 +354,9 @@ class AppController extends ChangeNotifier {
     final engine = _engine;
     if (engine == null) return;
     _groups = await engine.listGroups();
+    try {
+      await _syncCommitSeqAnchor();
+    } catch (_) {}
     notifyListeners();
   }
 

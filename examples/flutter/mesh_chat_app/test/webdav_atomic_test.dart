@@ -189,4 +189,25 @@ void main() {
     expect(ops[2].method, 'DELETE');
     expect(ops[2].path, ops[0].path);
   });
+
+  test('WebDavConfig.resolveBackupUri rejects percent-encoded traversal and control chars', () {
+    for (final badName in [
+      'foo%2Fbar.meshbak',
+      '%2e%2e/secret.meshbak',
+      'foo%5Cbar.meshbak',
+      'bad\nname.meshbak',
+    ]) {
+      final cfg = WebDavConfig(
+        baseUrl: 'https://dav.example.com/backups',
+        username: 'u',
+        password: 'p',
+        remoteFileName: badName,
+      );
+      expect(
+        cfg.resolveBackupUri,
+        throwsA(isA<FormatException>()),
+        reason: 'expected $badName to be rejected',
+      );
+    }
+  });
 }

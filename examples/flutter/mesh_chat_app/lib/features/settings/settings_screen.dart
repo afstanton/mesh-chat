@@ -622,16 +622,19 @@ class SettingsScreen extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (controller.transportMode == AppTransportMode.tor)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                    child: Text(
-                      'Tor hides your IP address and uses a separate Tor-only PeerId. After switching transports, reconnect existing contacts with their new address. Your .onion address is stored locally and changes after restore.',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Text(
+                    switch (controller.transportMode) {
+                      AppTransportMode.lan => 'LAN mode listens on all local network interfaces (0.0.0.0) for mDNS peer discovery. On public or untrusted Wi-Fi, switch to Iroh or Tor.',
+                      AppTransportMode.iroh => 'Iroh uses public relay servers by default so peers can connect across NATs. Relay operators can see IP addresses, endpoint IDs, and traffic timing (message contents remain end-to-end encrypted).',
+                      AppTransportMode.tor => 'Tor hides your IP address and uses a separate Tor-only PeerId. After switching transports, reconnect existing contacts with their new address. Your .onion address is stored locally and changes after restore.',
+                    },
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
+                ),
               ],
             ),
           ),

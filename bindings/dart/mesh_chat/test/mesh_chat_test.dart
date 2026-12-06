@@ -2355,4 +2355,133 @@ void main() {
       d1.dispose();
     },
   );
+
+  test(
+    'ChatGroupHandle.exportSecret matches in epoch and diverges on removal',
+    () {
+      final dir = Directory.systemTemp.createTempSync('mesh_chat_exp_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+
+      final alice = ChatDevice.openOrCreate(
+        dbPath: '${dir.path}/alice.redb',
+        masterKey: Uint8List(32)..fillRange(0, 32, 0x11),
+        personaSeed: Uint8List(32)..fillRange(0, 32, 0x21),
+      );
+      final bob = ChatDevice.openOrCreate(
+        dbPath: '${dir.path}/bob.redb',
+        masterKey: Uint8List(32)..fillRange(0, 32, 0x12),
+        personaSeed: Uint8List(32)..fillRange(0, 32, 0x22),
+      );
+      final roster = [alice.personaPk, bob.personaPk];
+      final groupId = Uint8List.fromList(utf8.encode('exp-secret-test!'));
+      final seqBefore = alice.commitSeq;
+      final gAlice = ChatGroupHandle.create(
+        device: alice,
+        groupId: groupId,
+        isOneToOne: false,
+        rosterPersonaPks: roster,
+      );
+      expect(alice.commitSeq, greaterThan(seqBefore));
+      final bobKp = bob.createKeyPackage();
+      final addRes = gAlice.addLeaves(
+        keyPackages: [bobKp],
+        rosterPersonaPks: roster,
+      );
+      final gBob = ChatGroupHandle.joinFromWelcome(
+        device: bob,
+        welcomeFrame: addRes.welcomeFrame,
+        expectedGroupId: groupId,
+        isOneToOne: false,
+        rosterPersonaPks: roster,
+      );
+
+      final ctx = Uint8List.fromList(utf8.encode('nonce-1'));
+      final sAlice1 = gAlice.exportSecret(
+        label: 'mesh-chat:reconnect-knock:v3',
+        context: ctx,
+        keyLength: 16,
+      );
+      final sBob1 = gBob.exportSecret(
+        label: 'mesh-chat:reconnect-knock:v3',
+        context: ctx,
+        keyLength: 16,
+      );
+      expect(sAlice1.length, 16);
+      expect(sAlice1, equals(sBob1));
+
+      gAlice.removePersona(
+        targetPersonaPk: bob.personaPk,
+        rosterPersonaPks: [alice.personaPk],
+      );
+      final sAlice2 = gAlice.exportSecret(
+        label: 'mesh-chat:reconnect-knock:v3',
+        context: ctx,
+        keyLength: 16,
+      );
+      expect(sAlice2, isNot(equals(sBob1)));
+
+      gBob.dispose();
+      gAlice.dispose();
+      bob.dispose();
+      alice.dispose();
+    },
+  );
+
+  test('BlobEncoder.serveRangeFromFile matches serveRange and checks hash', () {
+    final dir = Directory.systemTemp.createTempSync('mesh_chat_range_file_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+
+    final plaintext = Uint8List.fromList(
+      List<int>.generate(128 * 1024 + 77, (i) => i & 0xff),
+    );
+    final encoded = BlobEncoder.encodeBytes(
+      plaintext: plaintext,
+      mimeType: 'application/octet-stream',
+    );
+    final meta = BlobEncoder.inspectPointer(encoded.pointerCbor);
+    final expected = BlobEncoder.serveRange(
+      ciphertext: encoded.ciphertext,
+      blobHash: meta.blobHash,
+      totalPlaintextBytes: meta.totalPlaintextBytes,
+      startChunk: 2,
+      chunkCount: 3,
+    );
+
+    final ctFile = File('${dir.path}/blob.ct');
+    ctFile.writeAsBytesSync(encoded.ciphertext);
+
+    final obFile = File('${dir.path}/blob.bao');
+    final actual = BlobEncoder.serveRangeFromFile(
+      filePath: ctFile.path,
+      blobHash: meta.blobHash,
+      totalPlaintextBytes: meta.totalPlaintextBytes,
+      startChunk: 2,
+      chunkCount: 3,
+      outboardPath: obFile.path,
+    );
+    expect(actual, equals(expected));
+    expect(obFile.existsSync(), isTrue);
+
+    final cached = BlobEncoder.serveRangeFromFile(
+      filePath: ctFile.path,
+      blobHash: meta.blobHash,
+      totalPlaintextBytes: meta.totalPlaintextBytes,
+      startChunk: 2,
+      chunkCount: 3,
+      outboardPath: obFile.path,
+    );
+    expect(cached, equals(expected));
+
+    final badHash = Uint8List.fromList(meta.blobHash)..[0] ^= 0xff;
+    expect(
+      () => BlobEncoder.serveRangeFromFile(
+        filePath: ctFile.path,
+        blobHash: badHash,
+        totalPlaintextBytes: meta.totalPlaintextBytes,
+        startChunk: 2,
+        chunkCount: 3,
+      ),
+      throwsA(isA<ProtocolException>()),
+    );
+  });
 }

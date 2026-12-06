@@ -12,6 +12,30 @@ import '../core/formatters.dart';
 abstract final class ContactsCodec {
   static const int maxImportBytes = 1024 * 1024;
   static const int maxImportContacts = ChatDevice.maxContacts;
+  static const int maxDisplayNameLength = 128;
+  static const int maxNicknameLength = 128;
+  static const int maxNotesLength = 2048;
+
+  static String _sanitizeField(
+    String raw, {
+    required int maxLen,
+    bool allowNewlines = false,
+  }) => sanitizeDisplayText(raw, maxLen: maxLen, allowNewlines: allowNewlines);
+
+  static String _unescapeCsvFormulaPrefix(String value) {
+    if (value.length >= 2 && value[0] == "'") {
+      final second = value[1];
+      if (second == '=' ||
+          second == '+' ||
+          second == '-' ||
+          second == '@' ||
+          second == '\t' ||
+          second == '\r') {
+        return value.substring(1);
+      }
+    }
+    return value;
+  }
 
   static void _checkSize(String input) {
     final byteLen = utf8.encode(input).length;
@@ -81,17 +105,27 @@ abstract final class ContactsCodec {
       }
       if (upper == 'END:VCARD') {
         if (inCard && personaPk != null) {
-          final display = (fn == null || fn.trim().isEmpty)
-              ? 'Peer ${shortHex(personaPk)}'
-              : fn.trim();
+          final cleanName = _sanitizeField(
+            fn ?? '',
+            maxLen: maxDisplayNameLength,
+          );
+          final cleanNick = _sanitizeField(
+            nickname ?? '',
+            maxLen: maxNicknameLength,
+          );
+          final cleanNotes = _sanitizeField(
+            notes,
+            maxLen: maxNotesLength,
+            allowNewlines: true,
+          );
           out.add(
             ContactProfile(
               personaPk: personaPk,
-              displayName: display,
-              nickname: (nickname == null || nickname.trim().isEmpty)
-                  ? null
-                  : nickname.trim(),
-              notes: notes,
+              displayName: cleanName.isEmpty
+                  ? 'Peer ${shortHex(personaPk)}'
+                  : cleanName,
+              nickname: cleanNick.isEmpty ? null : cleanNick,
+              notes: cleanNotes,
               trustLevel: TrustLevel.unverifiedTofu,
             ),
           );
@@ -248,20 +282,27 @@ abstract final class ContactsCodec {
         continue;
       }
       final rawName = (nameIdx >= 0 && nameIdx < r.length)
-          ? r[nameIdx].trim()
+          ? _unescapeCsvFormulaPrefix(r[nameIdx])
           : '';
       final rawNick = (nickIdx >= 0 && nickIdx < r.length)
-          ? r[nickIdx].trim()
+          ? _unescapeCsvFormulaPrefix(r[nickIdx])
           : '';
       final rawNotes = (notesIdx >= 0 && notesIdx < r.length)
-          ? r[notesIdx]
+          ? _unescapeCsvFormulaPrefix(r[notesIdx])
           : '';
+      final cleanName = _sanitizeField(rawName, maxLen: maxDisplayNameLength);
+      final cleanNick = _sanitizeField(rawNick, maxLen: maxNicknameLength);
+      final cleanNotes = _sanitizeField(
+        rawNotes,
+        maxLen: maxNotesLength,
+        allowNewlines: true,
+      );
       out.add(
         ContactProfile(
           personaPk: pk,
-          displayName: rawName.isEmpty ? 'Peer ${shortHex(pk)}' : rawName,
-          nickname: rawNick.isEmpty ? null : rawNick,
-          notes: rawNotes,
+          displayName: cleanName.isEmpty ? 'Peer ${shortHex(pk)}' : cleanName,
+          nickname: cleanNick.isEmpty ? null : cleanNick,
+          notes: cleanNotes,
           trustLevel: TrustLevel.unverifiedTofu,
         ),
       );

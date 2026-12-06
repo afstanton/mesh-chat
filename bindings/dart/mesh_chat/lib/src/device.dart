@@ -238,6 +238,17 @@ class ChatDevice implements ffi.Finalizable {
     });
   }
 
+  /// Authenticated monotonic storage commit sequence number (`commit_seq`).
+  int get commitSeq {
+    final handle = _activeHandle;
+    return using((Arena arena) {
+      final outSeq = arena<ffi.Uint64>();
+      final res = mesh_chat_device_commit_seq(handle, outSeq);
+      MeshChatBindings.checkResult(res, 'Failed to read commitSeq');
+      return outSeq.value;
+    });
+  }
+
   /// Create a serialized MLS `KeyPackage` for joining groups.
   Uint8List createKeyPackage() {
     final handle = _activeHandle;
