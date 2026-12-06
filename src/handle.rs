@@ -3754,6 +3754,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "transport-protocol")]
     #[test]
     fn parked_frames_recover_after_restart_before_next_epoch_commit() {
         let dir = TempDir::new().unwrap();
