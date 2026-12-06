@@ -195,4 +195,59 @@ void main() {
       expect(field.controller?.text, 'loopback://bob_autofill');
     },
   );
+
+  testWidgets(
+    'VaultEngine.sanitizeErrorMessage redacts paths and SettingsScreen ChoiceChip shows sanitized error SnackBar',
+    (WidgetTester tester) async {
+      final sanitized = VaultEngine.sanitizeErrorMessage(
+        r'Failed at /Users/alice/tor_state and C:\Users\Alice Smith\tor_state (https://example.org/docs/tor)',
+      );
+      expect(sanitized, isNot(contains('/Users/alice')));
+      expect(sanitized, isNot(contains('Alice Smith')));
+      expect(sanitized, contains('<path>'));
+      expect(sanitized, contains('https://example.org/docs/tor'));
+
+      final registry = AppTransportRegistry()
+        ..register(
+          AppTransportMode.lan,
+          (seed) => LoopbackAppP2pTransport(
+            hub: hub,
+            peerId: seed,
+            localAddr: 'loopback://slice5_lan',
+          ),
+        )
+        ..register(AppTransportMode.tor, (seed) {
+          throw StateError(
+            'Tor failed at /Users/alice/Library/Application Support/tor_state',
+          );
+        });
+
+      final controller = AppController(
+        keystore: InMemoryKeystoreService(),
+        supportDirProvider: () async => tempDir,
+        engineFactory: () async =>
+            VaultEngine.inProcess(transportRegistry: registry),
+      );
+
+      await tester.runAsync(() async {
+        await controller.initialize();
+        await controller.createIdentity(displayName: 'Alice');
+      });
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(home: SettingsScreen(controller: controller)),
+      );
+      await tester.pump();
+
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Tor (Arti .onion)'));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+
+      expect(find.textContaining('<path>'), findsOneWidget);
+      expect(find.textContaining('/Users/alice'), findsNothing);
+    },
+  );
 }

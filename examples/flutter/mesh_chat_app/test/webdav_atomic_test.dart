@@ -151,4 +151,42 @@ void main() {
     expect(ops[2].method, 'DELETE');
     expect(ops[2].path, ops[0].path);
   });
+
+  test('WebDavBackupClient uploadBackup deletes temp file without direct PUT when MOVE returns 500', () async {
+    final ops = <({String method, String path})>[];
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    server.listen((req) async {
+      await req.drain<void>();
+      ops.add((method: req.method, path: req.uri.path));
+      if (req.method == 'MOVE') {
+        req.response.statusCode = HttpStatus.internalServerError;
+      } else {
+        req.response.statusCode = HttpStatus.created;
+      }
+      await req.response.close();
+    });
+
+    final client = WebDavBackupClient();
+    await expectLater(
+      client.uploadBackup(
+        WebDavConfig(
+          baseUrl: 'http://127.0.0.1:${server.port}/dav',
+          username: 'u',
+          password: 'p',
+          remoteFileName: 'mesh_chat.meshbak',
+        ),
+        Uint8List.fromList([1, 2, 3, 4]),
+      ),
+      throwsA(isA<HttpException>()),
+    );
+
+    expect(ops.length, 3);
+    expect(ops[0].method, 'PUT');
+    expect(ops[0].path, startsWith('/dav/mesh_chat.meshbak.tmp.'));
+    expect(ops[1].method, 'MOVE');
+    expect(ops[2].method, 'DELETE');
+    expect(ops[2].path, ops[0].path);
+  });
 }

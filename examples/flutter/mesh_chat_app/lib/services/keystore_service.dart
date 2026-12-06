@@ -91,12 +91,13 @@ class PlatformKeystoreService implements KeystoreService {
   Future<void> _writeFallbackMap(Map<String, String> map) async {
     final file = await _fallbackFile();
     final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(jsonEncode(map), flush: true);
-    if (!Platform.isWindows) {
+    await tmp.create();
+    if (Platform.isMacOS || Platform.isLinux) {
       try {
         Process.runSync('chmod', ['600', tmp.path]);
       } catch (_) {}
     }
+    await tmp.writeAsString(jsonEncode(map), flush: true);
     await tmp.rename(file.path);
   }
 
@@ -117,7 +118,9 @@ class PlatformKeystoreService implements KeystoreService {
     if (_isUsingDevFallback) {
       final map = await _readFallbackMap();
       final b64 = map[slot];
-      return b64 == null ? null : Uint8List.fromList(base64Decode(b64));
+      if (b64 == null) return null;
+      final bytes = Uint8List.fromList(base64Decode(b64));
+      return bytes.length == 32 ? bytes : null;
     }
     try {
       final b64 = await _storage.read(key: slot);

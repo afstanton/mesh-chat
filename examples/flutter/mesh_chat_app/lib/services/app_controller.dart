@@ -138,11 +138,19 @@ class AppController extends ChangeNotifier {
         } catch (e) {
           debugPrint('Pending enrollment marker invalid, cleaning up: $e');
         }
-        if (masterKey != null) zeroizeBytes(masterKey);
-        await _cleanupPartialVault(dbPath);
-        _phase = AppLifecyclePhase.onboarding;
-        notifyListeners();
-        return;
+        if (dbExists && masterKey != null) {
+          // Never wipe an existing vault with a valid master key if only the
+          // enrollment marker was corrupted; remove the corrupt marker instead.
+          try {
+            await markerFile.delete();
+          } catch (_) {}
+        } else {
+          if (masterKey != null) zeroizeBytes(masterKey);
+          await _cleanupPartialVault(dbPath);
+          _phase = AppLifecyclePhase.onboarding;
+          notifyListeners();
+          return;
+        }
       }
 
       if (!dbExists) {
@@ -726,7 +734,9 @@ class AppController extends ChangeNotifier {
         anchorPath: '$dbPath.anchor',
         masterKey: masterKey,
       );
-      await markerFile.writeAsString(req.encodeToken(), flush: true);
+      final markerTmp = File('${markerFile.path}.tmp');
+      await markerTmp.writeAsString(req.encodeToken(), flush: true);
+      await markerTmp.rename(markerFile.path);
       _pendingEnrollment = req;
       notifyListeners();
       return req;

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../core/formatters.dart';
 import '../../services/app_controller.dart';
 import '../../services/p2p_transport.dart';
+import '../../services/vault_engine.dart';
 import '../../services/vault_protocol.dart';
 import '../../services/webdav_client.dart';
 
@@ -20,6 +21,31 @@ class SettingsScreen extends StatelessWidget {
     AppTransportMode.iroh => 'Iroh (Internet P2P)',
     AppTransportMode.tor => 'Tor (Arti .onion)',
   };
+
+  Future<void> _switchTransport(
+    BuildContext context,
+    AppTransportMode mode,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await controller.switchTransportMode(mode);
+      if (!context.mounted) return;
+      if (controller.groups.any((g) => !g.isRestoredArchive)) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              'Switched to ${_modeLabel(mode)}. Reconnect existing contacts with their updated address.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!context.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text(VaultEngine.sanitizeErrorMessage(e))),
+      );
+    }
+  }
 
   Future<void> _showPassphraseDialog(BuildContext context) async {
     final textController = TextEditingController();
@@ -588,7 +614,7 @@ class SettingsScreen extends StatelessWidget {
                               ? (selected) {
                                   if (selected &&
                                       controller.transportMode != mode) {
-                                    controller.switchTransportMode(mode);
+                                    unawaited(_switchTransport(context, mode));
                                   }
                                 }
                               : null,
@@ -600,7 +626,7 @@ class SettingsScreen extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                     child: Text(
-                      'Tor hides your IP address (PeerId is shared across modes). Your .onion address is stored locally and changes after restore.',
+                      'Tor hides your IP address and uses a separate Tor-only PeerId. After switching transports, reconnect existing contacts with their new address. Your .onion address is stored locally and changes after restore.',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),

@@ -29,11 +29,29 @@ class _PendingReconnect {
   final Completer<Uint8List> completer;
 }
 
-Uint8List _reconnectKnockToken(Uint8List groupId, Uint8List nonce) {
+Uint8List _reconnectKnockToken(
+  Uint8List groupId,
+  int epoch,
+  List<Uint8List> activeDevicePks,
+  Uint8List nonce,
+) {
+  final sorted = List<Uint8List>.of(activeDevicePks)
+    ..sort((a, b) {
+      final minLen = a.length < b.length ? a.length : b.length;
+      for (var i = 0; i < minLen; i++) {
+        if (a[i] != b[i]) return a[i].compareTo(b[i]);
+      }
+      return a.length.compareTo(b.length);
+    });
+  final epochBytes = ByteData(8)..setUint64(0, epoch);
   final builder = BytesBuilder(copy: false)
-    ..add(utf8.encode('mesh-chat:reconnect-knock:v1'))
+    ..add(utf8.encode('mesh-chat:reconnect-knock:v2'))
     ..add(groupId)
+    ..add(epochBytes.buffer.asUint8List())
     ..add(nonce);
+  for (final pk in sorted) {
+    builder.add(pk);
+  }
   return Uint8List.fromList(
     sha256.convert(builder.takeBytes()).bytes.sublist(0, 16),
   );
@@ -299,7 +317,8 @@ class VaultEngineCore {
   final Map<String, ({String groupIdHex, int totalPlaintextBytes})>
   _blobMetaByHash = {};
   final Map<String, List<int>> _blobRequestTimestampsByPeer = {};
-  final Map<int, Completer<Uint8List>> _pendingBlobRequests = {};
+  final Map<int, ({String expectedPeerHex, Completer<Uint8List> completer})>
+  _pendingBlobRequests = {};
   int _nextBlobReqId = 1;
   final Map<int, ({String expectedPeerHex, Completer<Uint8List> completer})>
   _pendingBackfillOffers = {};
@@ -1217,7 +1236,9 @@ class VaultEngineCore {
                 AuthProofRejectedException(msg.reason),
               );
             }
-            _emit(BootstrapFailedEvent(msg.reason));
+            if (pending != null || pendingReconnect != null) {
+              _emit(BootstrapFailedEvent(msg.reason));
+            }
           case WelcomeWire():
             await _handleWelcome(event.from, msg);
           case GroupFrameWire():
@@ -1227,14 +1248,20 @@ class VaultEngineCore {
           case BlobRangeRequestWire():
             break;
           case BlobRangeResponseWire():
-            final completer = _pendingBlobRequests.remove(msg.requestId);
-            if (completer != null && !completer.isCompleted) {
+            final fromHex = encodeHex(event.from);
+            final pending = _pendingBlobRequests[msg.requestId];
+            if (pending != null &&
+                pending.expectedPeerHex == fromHex &&
+                !pending.completer.isCompleted) {
+              _pendingBlobRequests.remove(msg.requestId);
               if (msg.error != null) {
-                completer.completeError(ProtocolP2pException(msg.error!));
+                pending.completer.completeError(
+                  ProtocolP2pException(msg.error!),
+                );
               } else if (msg.rangeBytes != null) {
-                completer.complete(msg.rangeBytes!);
+                pending.completer.complete(msg.rangeBytes!);
               } else {
-                completer.completeError(
+                pending.completer.completeError(
                   const ProtocolP2pException('Empty blob range response'),
                 );
               }
@@ -1263,6 +1290,36 @@ class VaultEngineCore {
     }
   }
 
+  bool _checkAndRecordPeerRateLimit(
+    Map<String, List<int>> map,
+    String peerHex,
+    int nowMs, {
+    required int windowMs,
+    required int maxPerPeer,
+    int maxPeers = 256,
+  }) {
+    final staleKeys = <String>[];
+    map.forEach((k, list) {
+      list.removeWhere((ts) => nowMs - ts > windowMs);
+      if (list.isEmpty) {
+        staleKeys.add(k);
+      }
+    });
+    for (final k in staleKeys) {
+      map.remove(k);
+    }
+    if (!map.containsKey(peerHex) && map.length >= maxPeers) {
+      final oldestKey = map.keys.first;
+      map.remove(oldestKey);
+    }
+    final history = map.putIfAbsent(peerHex, () => <int>[]);
+    if (history.length >= maxPerPeer) {
+      return false;
+    }
+    history.add(nowMs);
+    return true;
+  }
+
   Future<void> _handleAuthChallenge(
     Uint8List fromPeerId,
     AuthChallengeWire challenge,
@@ -1272,15 +1329,15 @@ class VaultEngineCore {
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final fromHex = encodeHex(fromPeerId);
-    final history = _challengeTimestampsByPeer.putIfAbsent(
+    if (!_checkAndRecordPeerRateLimit(
+      _challengeTimestampsByPeer,
       fromHex,
-      () => <int>[],
-    );
-    history.removeWhere((ts) => nowMs - ts > _challengeWindowMs);
-    if (history.length >= _maxChallengesPerWindow) {
+      nowMs,
+      windowMs: _challengeWindowMs,
+      maxPerPeer: _maxChallengesPerWindow,
+    )) {
       return;
     }
-    history.add(nowMs);
 
     final nowSecs = nowMs ~/ 1000;
     _pruneIssuedKnockTokens(nowSecs);
@@ -1292,8 +1349,12 @@ class VaultEngineCore {
     if (!isInviteMatch && token != null && token.length == 16) {
       for (final entry in _groupMeta.entries) {
         if (entry.value.isRestoredArchive) continue;
+        final group = _groups[entry.key];
+        if (group == null) continue;
         final expected = _reconnectKnockToken(
           decodeHex(entry.key),
+          group.epoch,
+          group.activeLeaves().map((l) => l.deviceMlsPk).toList(),
           challenge.nonce,
         );
         if (constantTimeEquals(token, expected)) {
@@ -1313,6 +1374,11 @@ class VaultEngineCore {
       return;
     }
 
+    if (isInviteMatch && tokenHex != null) {
+      _issuedKnockTokens.remove(tokenHex);
+      _guardDevice(_saveAppIndex);
+    }
+
     // Derive canonical origin from transport-authenticated peer IDs rather
     // than trusting any challenger-supplied origin string.
     final canonicalOrigin = canonicalLanOrigin(fromPeerId, transport.peerId);
@@ -1322,7 +1388,9 @@ class VaultEngineCore {
         relayOrigin: canonicalOrigin,
         expiresAt: nowSecs + 300,
       );
-      final kp = device.createKeyPackage();
+      final kp = isInviteMatch
+          ? device.createKeyPackage()
+          : Uint8List.fromList([0]);
       return AuthResponseWire(authProofCbor: proof, keyPackageBytes: kp);
     });
 
@@ -1546,19 +1614,7 @@ class VaultEngineCore {
         peerMap[pHex] = peerHex;
       }
     }
-    final selfPeerHex = _transport == null ? '' : encodeHex(_transport!.peerId);
     final peerDevicePks = <String>[peerHex];
-    for (final route in msg.peerRoutes) {
-      final rHex = encodeHex(route.peerId);
-      if (rHex != selfPeerHex &&
-          !peerDevicePks.contains(rHex) &&
-          peerDevicePks.length < maxWireRosterEntries) {
-        peerDevicePks.add(rHex);
-      }
-      if (route.addr.isNotEmpty) {
-        _peerAddrByPeerId[rHex] = route.addr;
-      }
-    }
     final meta = _StoredGroupMeta(
       groupIdHex: groupIdHex,
       title: title,
@@ -2822,7 +2878,10 @@ class VaultEngineCore {
           for (final peerHex in orderedPeers) {
             final reqId = _nextBlobReqId++;
             final completer = Completer<Uint8List>();
-            _pendingBlobRequests[reqId] = completer;
+            _pendingBlobRequests[reqId] = (
+              expectedPeerHex: peerHex,
+              completer: completer,
+            );
             try {
               await transport.sendFrame(
                 peerId: decodeHex(peerHex),
@@ -2884,12 +2943,15 @@ class VaultEngineCore {
     final gidHex = encodeHex(req.groupId);
 
     Future<void> sendError(String err) async {
+      final trimmed = err.length > maxWireReasonLength
+          ? err.substring(0, maxWireReasonLength)
+          : err;
       try {
         await transport.sendFrame(
           peerId: fromPeerId,
           frame: BlobRangeResponseWire(
             requestId: req.requestId,
-            error: err,
+            error: trimmed,
           ).encode(),
         );
       } catch (_) {}
@@ -2897,12 +2959,13 @@ class VaultEngineCore {
 
     final auth = await _serialized(() async {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final history = _blobRequestTimestampsByPeer.putIfAbsent(
+      if (!_checkAndRecordPeerRateLimit(
+        _blobRequestTimestampsByPeer,
         fromHex,
-        () => <int>[],
-      );
-      history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
-      if (history.length >= _maxBlobRequestsPerWindow) {
+        nowMs,
+        windowMs: _blobRateWindowMs,
+        maxPerPeer: _maxBlobRequestsPerWindow,
+      )) {
         return (
           allowed: false,
           error: 'Blob range rate limit exceeded',
@@ -2910,7 +2973,6 @@ class VaultEngineCore {
           blobPath: null as String?,
         );
       }
-      history.add(nowMs);
 
       final meta = _groupMeta[gidHex];
       final device = _device;
@@ -2965,8 +3027,8 @@ class VaultEngineCore {
           rangeBytes: rangeBytes,
         ).encode(),
       );
-    } catch (e) {
-      await sendError(e.toString());
+    } catch (_) {
+      await sendError('Failed to serve blob range');
     }
   }
 
@@ -3666,7 +3728,12 @@ class VaultEngineCore {
       return (frame: routeFrame, peers: meta.peerDevicePksHex.toList(), t: t);
     });
     if (prepared == null) return;
-    for (final peerHex in prepared.peers) {
+    final selfHex = encodeHex(prepared.t.peerId);
+    final targets = <String>{
+      ...prepared.peers,
+      for (final route in routes) encodeHex(route.peerId),
+    }..remove(selfHex);
+    for (final peerHex in targets) {
       try {
         await prepared.t.sendFrame(
           peerId: decodeHex(peerHex),
@@ -3841,6 +3908,8 @@ class VaultEngineCore {
     final prep = await _serialized(() async {
       final expectedDevicePksHex = <String>{};
       String? anchorGroupIdHex;
+      var anchorEpoch = 0;
+      var anchorLeaves = const <Uint8List>[];
       _guardDevice((device) {
         final selfDeviceHex = encodeHex(device.deviceMlsPk);
         for (final entry in _groupMeta.entries) {
@@ -3852,8 +3921,9 @@ class VaultEngineCore {
           }
           final group = _groups[entry.key];
           if (group == null) continue;
+          final leaves = group.activeLeaves();
           var groupHasExpected = false;
-          for (final leaf in group.activeLeaves()) {
+          for (final leaf in leaves) {
             final devHex = encodeHex(leaf.deviceMlsPk);
             if (devHex == selfDeviceHex) continue;
             if (targetPersonaHex != null &&
@@ -3864,7 +3934,11 @@ class VaultEngineCore {
             groupHasExpected = true;
           }
           if (groupHasExpected) {
-            anchorGroupIdHex ??= entry.key;
+            if (anchorGroupIdHex == null) {
+              anchorGroupIdHex = entry.key;
+              anchorEpoch = group.epoch;
+              anchorLeaves = leaves.map((l) => l.deviceMlsPk).toList();
+            }
           }
         }
       });
@@ -3875,6 +3949,8 @@ class VaultEngineCore {
       }
       return (
         anchorGroupIdHex: anchorGroupIdHex!,
+        anchorEpoch: anchorEpoch,
+        anchorLeaves: anchorLeaves,
         expectedDevicePksHex: expectedDevicePksHex,
       );
     });
@@ -3885,6 +3961,8 @@ class VaultEngineCore {
     final origin = canonicalLanOrigin(transport.peerId, remotePeerId);
     final knockToken = _reconnectKnockToken(
       decodeHex(prep.anchorGroupIdHex),
+      prep.anchorEpoch,
+      prep.anchorLeaves,
       nonce,
     );
     final completer = Completer<Uint8List>();
@@ -4040,16 +4118,16 @@ class VaultEngineCore {
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final history = _blobRequestTimestampsByPeer.putIfAbsent(
+    if (!_checkAndRecordPeerRateLimit(
+      _blobRequestTimestampsByPeer,
       fromHex,
-      () => <int>[],
-    );
-    history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
-    if (history.length >= _maxBlobRequestsPerWindow) {
+      nowMs,
+      windowMs: _blobRateWindowMs,
+      maxPerPeer: _maxBlobRequestsPerWindow,
+    )) {
       await sendError('Backfill rate limit exceeded');
       return;
     }
-    history.add(nowMs);
 
     final meta = _groupMeta[gidHex];
     if (meta == null || !meta.peerDevicePksHex.contains(fromHex)) {
@@ -4087,8 +4165,8 @@ class VaultEngineCore {
           offerBytes: offerBytes,
         ).encode(),
       );
-    } catch (e) {
-      await sendError(e.toString());
+    } catch (_) {
+      await sendError('Failed to serve blob range');
     }
   }
 
@@ -4117,16 +4195,16 @@ class VaultEngineCore {
     }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final history = _blobRequestTimestampsByPeer.putIfAbsent(
+    if (!_checkAndRecordPeerRateLimit(
+      _blobRequestTimestampsByPeer,
       fromHex,
-      () => <int>[],
-    );
-    history.removeWhere((ts) => nowMs - ts > _blobRateWindowMs);
-    if (history.length >= _maxBlobRequestsPerWindow) {
+      nowMs,
+      windowMs: _blobRateWindowMs,
+      maxPerPeer: _maxBlobRequestsPerWindow,
+    )) {
       await sendError('Backfill range rate limit exceeded');
       return;
     }
-    history.add(nowMs);
 
     final meta = _groupMeta[gidHex];
     final exporter = _backfillExporter;
@@ -4150,8 +4228,8 @@ class VaultEngineCore {
           rangeBytes: rangeBytes,
         ).encode(),
       );
-    } catch (e) {
-      await sendError(e.toString());
+    } catch (_) {
+      await sendError('Failed to serve blob range');
     }
   }
 
@@ -4791,11 +4869,21 @@ class VaultEngineCore {
     }
     _pendingBootstraps.clear();
     for (final pending in _pendingBlobRequests.values) {
-      if (!pending.isCompleted) {
-        pending.completeError(const DisposedException('VaultEngine disposed'));
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(
+          const DisposedException('VaultEngine disposed'),
+        );
       }
     }
     _pendingBlobRequests.clear();
+    for (final pending in _pendingReconnects.values) {
+      if (!pending.completer.isCompleted) {
+        pending.completer.completeError(
+          const DisposedException('VaultEngine disposed'),
+        );
+      }
+    }
+    _pendingReconnects.clear();
     for (final pending in _pendingBackfillOffers.values) {
       if (!pending.completer.isCompleted) {
         pending.completer.completeError(
@@ -4837,6 +4925,9 @@ class VaultEngineCore {
 /// Public facade that runs [VaultEngineCore] in a dedicated background [Isolate]
 /// in production, or in-process for fast deterministic tests.
 class VaultEngine {
+  static String sanitizeErrorMessage(Object error) =>
+      VaultEngineCore._sanitizeTransportError(error);
+
   VaultEngine._inProcess(this._core)
     : _isIsolate = false,
       _sendPort = null,
