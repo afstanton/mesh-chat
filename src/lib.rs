@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod fork;
 pub mod handle;
 pub mod limits;
+pub mod p2p_wire;
 pub mod qol;
 pub mod storage;
 #[cfg(feature = "transport-protocol")]
@@ -52,6 +53,10 @@ pub use handle::{
     SyncReplyWire, WireFrame, compute_p2p_delivery_id,
 };
 pub use limits::*;
+pub use p2p_wire::{
+    KnockTokenRegistry, P2pWireError, P2pWireMessage, PeerRateLimiter, PeerRouteInfo,
+    sanitize_transport_error,
+};
 pub use qol::{
     BACKUP_SCHEMA_VERSION, BackupArchive, BackupGroupMetadata, ChatContent, ContactBook,
     ContactProfile, MuteSetting, NotificationPrefs, PresenceControl, QolError, RecoveryKey,

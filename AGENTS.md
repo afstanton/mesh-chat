@@ -33,7 +33,7 @@
 
 ```
 mesh-chat
-├── Core (always built)           -> limits, cbor, auth, envelope, dag, fork, storage, handle, qol
+├── Core (always built)           -> limits, cbor, auth, envelope, dag, fork, storage, handle, p2p_wire, qol
 ├── Feature "blobs" (default)     -> ChaCha20Poly1305 + bao-tree lazy blobs, VaultChunkStore, HPKE backfill
 ├── Feature "transport-protocol"  -> ContactCard, AuthProof, PostFrameReq, WsClientMsg/WsServerMsg, OutboxTracker, RelayCursor
 ├── Feature "transport-client"    -> Async RelayClient (rustls, redirects disabled), WsMailboxSession, ChatTransportDriver
@@ -47,6 +47,7 @@ mesh-chat
 * **`envelope` & `dag` & `fork`:** Content-addressed `Envelope`, `group_id`-bound `AppArtifact`, `CausalHistory` with pending caps and `RecordProvenance` (`LiveMlsVerified` vs. `BackfilledUnverified`), deterministic epoch-fork selection and `ForkSnapshotRing`.
 * **`storage`:** `EncryptedRedbStorage` (ACID `redb` with per-record ChaCha20Poly1305 AEAD, HMAC-tagged keys, `AnchorProvider` rollback protection, persist-before-send `outbox`, `TxGuard`, `TrackedGroupHandle`), plus `FsChunkStore` atomic chunk cache.
 * **`handle`:** Transactional `ChatDevice` and `ChatGroupHandle` binding OpenMLS `0.9.2` to `EncryptedRedbStorage`. Group state metadata is namespaced under `mesh/chat/group-state/v1/` so arbitrary `group_id`s can never collide with reserved vault metadata keys.
+* **`p2p_wire`:** Canonical CBOR (and legacy `[tag][JSON]` parity under `transport-protocol`) application-level P2P wire message set (`0x01`–`0x0E`), bounded rate-limiting/knock-token helpers, and transport error sanitization (transport-agnostic; zero dependency on `mesh-chat-p2p`).
 * **`qol`:** `RecoveryKey` (checksummed Base32) and `.meshbak` encrypted archives (`BACKUP_SCHEMA_VERSION = 1`), `ContactProfile` / `ContactBook` + pure-Rust `.vcf`/`.csv` import/export, `ChatContent`, `SafetyNumber`, `NotificationPrefs`, `PresenceControl`, drafts, retention pruning, and local search.
 
 ---
