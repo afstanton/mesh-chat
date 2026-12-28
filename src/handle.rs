@@ -1847,6 +1847,89 @@ impl ChatGroupHandle {
         Ok(replayed)
     }
 
+    /// Replay any parked future-epoch frames that now match `self.epoch()` through the
+    /// durable P2P receive path (`receive_p2p_frame`), preserving P2P deduplication and
+    /// receipt obligation persistence.
+    pub fn replay_parked_p2p_frames(
+        &mut self,
+        device: &mut ChatDevice,
+        target_roster: &impl CertifiedRoster,
+        send_receipts: bool,
+    ) -> Result<Vec<P2pReceiveOutcome>, HandleError> {
+        let park_key = Self::future_epoch_park_key(self.group_id());
+        let Some(bytes) = device.storage().get_group_meta(&park_key)? else {
+            return Ok(Vec::new());
+        };
+        let mut parked: Vec<ParkedFutureFrame> = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+        if parked.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let initial_len = parked.len();
+        let mut replayed = Vec::new();
+        loop {
+            let cur_epoch = self.epoch();
+            let mut next_parked = Vec::with_capacity(parked.len());
+            let mut progressed = false;
+            for entry in parked {
+                if entry.msg_epoch < cur_epoch {
+                    progressed = true;
+                    continue;
+                }
+                if entry.msg_epoch > cur_epoch {
+                    next_parked.push(entry);
+                    continue;
+                }
+                match self.receive_p2p_frame(
+                    device,
+                    &entry.frame_bytes,
+                    target_roster,
+                    send_receipts,
+                ) {
+                    Ok(outcome) => {
+                        replayed.push(outcome);
+                        progressed = true;
+                    }
+                    Err(err) if err.is_retryable() => {
+                        next_parked.push(entry);
+                    }
+                    Err(_) => {
+                        progressed = true;
+                    }
+                }
+            }
+            parked = next_parked;
+            if !progressed || parked.is_empty() {
+                break;
+            }
+        }
+
+        if parked.len() != initial_len {
+            let tx = device.storage().begin_tx()?;
+            if parked.is_empty() {
+                device.storage().delete_group_meta(&park_key)?;
+            } else {
+                device
+                    .storage()
+                    .put_group_meta(&park_key, to_det_vec(&parked)?)?;
+            }
+            tx.commit()?;
+        }
+        Ok(replayed)
+    }
+
+    /// Return the sorted epochs of any currently parked future-epoch frames for this group.
+    pub fn parked_future_frame_epochs(&self, device: &ChatDevice) -> Result<Vec<u64>, HandleError> {
+        let park_key = Self::future_epoch_park_key(self.group_id());
+        let Some(bytes) = device.storage().get_group_meta(&park_key)? else {
+            return Ok(Vec::new());
+        };
+        let parked: Vec<ParkedFutureFrame> = from_det_slice(&bytes, MAX_STORAGE_VALUE_BYTES)?;
+        let mut epochs: Vec<u64> = parked.into_iter().map(|p| p.msg_epoch).collect();
+        epochs.sort_unstable();
+        Ok(epochs)
+    }
+
     /// Shared mailbox frame processor for both Rust `ChatTransportDriver` and FFI bindings.
     #[cfg(feature = "transport-protocol")]
     #[allow(clippy::too_many_arguments)]

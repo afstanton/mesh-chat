@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod fork;
 pub mod handle;
 pub mod limits;
+pub mod p2p_session;
 pub mod p2p_wire;
 pub mod qol;
 pub mod storage;
