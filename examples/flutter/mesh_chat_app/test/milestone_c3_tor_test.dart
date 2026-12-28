@@ -807,17 +807,22 @@ void main() {
           ),
         );
       await tester.runAsync(() async {
+        late final VaultEngine desktopEngine;
         final desktopCtrl = AppController(
           keystore: keystore,
           supportDirProvider: () async => supportDir,
-          engineFactory: () async => VaultEngine.inProcess(
-            transportRegistry: desktopRegistry,
-            initialTransportMode: AppTransportMode.tor,
-          ),
+          engineFactory: () async {
+            desktopEngine = VaultEngine.inProcess(
+              transportRegistry: desktopRegistry,
+              initialTransportMode: AppTransportMode.tor,
+            );
+            return desktopEngine;
+          },
         );
         await desktopCtrl.initialize();
         await desktopCtrl.createIdentity(displayName: 'Alice');
         desktopCtrl.dispose();
+        await desktopEngine.dispose();
       });
 
       // Step 2: Reopen in AppController with an iOS-like registry (no Tor).
