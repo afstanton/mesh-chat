@@ -27,17 +27,22 @@ class AppController extends ChangeNotifier {
     Future<Directory> Function()? supportDirProvider,
     AppFilePicker? filePicker,
     SensitiveClipboard? sensitiveClipboard,
+    Set<AppTransportMode>? availableTransportModes,
   }) : _engineFactory = engineFactory ?? VaultEngine.spawn,
        _supportDirProvider =
            supportDirProvider ?? getApplicationSupportDirectory,
        filePicker = filePicker ?? const NativeAppFilePicker(),
-       sensitiveClipboard = sensitiveClipboard ?? SensitiveClipboard();
+       sensitiveClipboard = sensitiveClipboard ?? SensitiveClipboard(),
+       availableTransportModes =
+           availableTransportModes ??
+           AppTransportRegistry.defaults().availableModes;
 
   final KeystoreService keystore;
   final AppFilePicker filePicker;
   final SensitiveClipboard sensitiveClipboard;
   final Future<VaultEngine> Function() _engineFactory;
   final Future<Directory> Function() _supportDirProvider;
+  final Set<AppTransportMode> availableTransportModes;
 
   VaultEngine? _engine;
   StreamSubscription<VaultEvent>? _eventSub;
@@ -68,8 +73,6 @@ class AppController extends ChangeNotifier {
   WebDavStatus get webDavStatus => _webDavStatus;
   AppTransportMode get transportMode =>
       _identity?.transportMode ?? AppTransportMode.lan;
-  Set<AppTransportMode> get availableTransportModes =>
-      AppTransportRegistry.defaults().availableModes;
   VaultIdentityInfo? get identity => _identity;
   List<GroupSummary> get groups => _groups;
   List<ContactView> get contacts => _contacts;

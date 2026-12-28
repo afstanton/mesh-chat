@@ -556,7 +556,11 @@ class SettingsScreen extends StatelessWidget {
                           ? (controller.transportMode == AppTransportMode.tor
                                 ? (identity.transportStatus ==
                                           AppTransportStatus.failed
-                                      ? 'Tor failed to start — tap Retry Tor or switch transport'
+                                      ? (controller.availableTransportModes
+                                                .contains(AppTransportMode.tor)
+                                            ? 'Tor failed to start — tap Retry Tor or switch transport'
+                                            : (identity.transportError ??
+                                                  'Tor transport is not supported on this platform. Switch transport below.'))
                                       : 'Tor connecting…')
                                 : 'Not bound')
                           : identity.p2pLocalAddr,
@@ -566,7 +570,10 @@ class SettingsScreen extends StatelessWidget {
                     trailing: identity.p2pLocalAddr.isEmpty
                         ? (controller.transportMode == AppTransportMode.tor &&
                                   identity.transportStatus ==
-                                      AppTransportStatus.failed
+                                      AppTransportStatus.failed &&
+                                  controller.availableTransportModes.contains(
+                                    AppTransportMode.tor,
+                                  )
                               ? _RetryTorButton(controller: controller)
                               : null)
                         : IconButton(

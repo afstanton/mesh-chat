@@ -1312,3 +1312,136 @@ fn export_secret_matches_within_epoch_and_diverges_after_removal() {
         .unwrap();
     assert_ne!(s_alice_2, s_bob_1);
 }
+
+/// Core `mesh-chat` fixture for cross-epoch delivery, mixed `Chat`/`AppState`
+/// provenance, and restart deduplication (transport-level `CarrierCache` /
+/// `fetch_commits` reconnect is tested separately).
+#[test]
+fn phase0_cross_epoch_reconnect_and_mixed_channel_baseline() {
+    let dir = TempDir::new().unwrap();
+    let group_id = b"grp-phase0-baseline";
+    let (keys, mut devs, mut handles, roster) = setup_group(&dir, "p0", 0x90, 2, group_id);
+
+    let (alice_dev, mut bob_dev) = {
+        let mut it = devs.drain(..);
+        (it.next().unwrap(), it.next().unwrap())
+    };
+    let (mut alice, mut bob) = {
+        let mut it = handles.drain(..);
+        (it.next().unwrap(), it.next().unwrap())
+    };
+    let initial_epoch = alice.epoch();
+    assert_eq!(bob.epoch(), initial_epoch);
+
+    // Bob goes offline. Alice enrolls a secondary device (A2) to advance the MLS epoch.
+    let alice_2_dev = open_device(&dir, "p0-a2", &keys[0], 2);
+    let alice_2_kp = alice_2_dev.create_key_package().unwrap();
+    let (commit_wire, _welcome_a2) = alice
+        .add_leaves(&alice_dev, &[&alice_2_kp], &roster)
+        .unwrap();
+    let new_epoch = alice.epoch();
+    assert!(new_epoch > initial_epoch);
+
+    // In the new epoch, Alice sends both an encrypted Chat message and an encrypted AppState
+    // game observation.
+    let (_, chat_wire) = alice
+        .send_chat(&alice_dev, "hello across epoch", alice.history().frontier())
+        .unwrap();
+    let game_obs = AppArtifact::sign(
+        &keys[0],
+        group_id.to_vec(),
+        "mesh.game.obs".to_string(),
+        b"tile:12,34:discovered".to_vec(),
+    )
+    .unwrap();
+    let (_, app_wire) = alice
+        .send_app_state(&alice_dev, &game_obs, alice.history().frontier())
+        .unwrap();
+
+    // Before Bob receives the missed commit (e.g., if a sender restarted and lost its
+    // volatile commit cache), new-epoch frames cannot be decrypted or delivered and
+    // must surface a retryable `FutureEpoch` error.
+    let chat_err = bob
+        .receive_p2p_frame(&mut bob_dev, &chat_wire, &roster, true)
+        .unwrap_err();
+    assert!(matches!(chat_err, HandleError::FutureEpoch { .. }));
+    assert!(chat_err.is_retryable());
+    let app_err = bob
+        .receive_p2p_frame(&mut bob_dev, &app_wire, &roster, true)
+        .unwrap_err();
+    assert!(matches!(app_err, HandleError::FutureEpoch { .. }));
+    assert!(app_err.is_retryable());
+    assert_eq!(bob.epoch(), initial_epoch);
+    assert_eq!(bob.history().delivered_ids().len(), 0);
+
+    // Bob reconnects and fetches/applies the missed commit frame.
+    let commit_outcome = bob
+        .receive_p2p_frame(&mut bob_dev, &commit_wire, &roster, false)
+        .unwrap();
+    assert!(matches!(
+        commit_outcome,
+        mesh_chat::P2pReceiveOutcome::Processed { .. }
+    ));
+    assert_eq!(bob.epoch(), new_epoch);
+
+    // Bob now receives both the Chat and AppState frames cleanly with LiveMlsVerified provenance.
+    let chat_outcome = bob
+        .receive_p2p_frame(&mut bob_dev, &chat_wire, &roster, true)
+        .unwrap();
+    assert!(matches!(
+        chat_outcome,
+        mesh_chat::P2pReceiveOutcome::Processed {
+            receipt_needed: true,
+            ..
+        }
+    ));
+    let app_outcome = bob
+        .receive_p2p_frame(&mut bob_dev, &app_wire, &roster, true)
+        .unwrap();
+    assert!(matches!(
+        app_outcome,
+        mesh_chat::P2pReceiveOutcome::Processed {
+            receipt_needed: true,
+            ..
+        }
+    ));
+    assert_eq!(bob.history().delivered_ids().len(), 2);
+    assert_eq!(bob.chat_archive().len(), 1);
+    assert_eq!(bob.chat_archive()[0].body, b"hello across epoch");
+    assert_eq!(bob.app_artifacts().len(), 1);
+    assert_eq!(bob.app_artifacts()[0].namespace, "mesh.game.obs");
+    assert_eq!(
+        bob.app_artifacts()[0].payload,
+        b"tile:12,34:discovered".to_vec()
+    );
+    for id in bob.history().delivered_ids() {
+        let rec = bob.history().get(&id).unwrap();
+        assert_eq!(rec.provenance, mesh_chat::RecordProvenance::LiveMlsVerified);
+    }
+
+    // Simulate Bob restarting from persisted vault storage and receiving duplicates.
+    drop(bob);
+    drop(bob_dev);
+    let bob_master = MasterKey([keys[1].to_bytes()[0]; 32]);
+    let mut bob_reopened =
+        ChatDevice::open_existing(dir.path().join("p0-1.redb"), &bob_master, None).unwrap();
+    let mut h_bob_reopened = ChatGroupHandle::load_from_storage(&bob_reopened, group_id, false)
+        .unwrap()
+        .expect("persisted group");
+
+    let dup_chat = h_bob_reopened
+        .receive_p2p_frame(&mut bob_reopened, &chat_wire, &roster, true)
+        .unwrap();
+    assert!(matches!(
+        dup_chat,
+        mesh_chat::P2pReceiveOutcome::AlreadyProcessed { .. }
+    ));
+    let dup_app = h_bob_reopened
+        .receive_p2p_frame(&mut bob_reopened, &app_wire, &roster, true)
+        .unwrap();
+    assert!(matches!(
+        dup_app,
+        mesh_chat::P2pReceiveOutcome::AlreadyProcessed { .. }
+    ));
+    assert_eq!(h_bob_reopened.history().delivered_ids().len(), 2);
+}

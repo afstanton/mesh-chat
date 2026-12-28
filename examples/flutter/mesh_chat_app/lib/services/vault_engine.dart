@@ -742,7 +742,7 @@ class VaultEngineCore {
       final parsed = AppTransportMode.values
           .where((m) => m.name == storedMode)
           .firstOrNull;
-      if (parsed != null && _transportRegistry.isAvailable(parsed)) {
+      if (parsed != null) {
         _transportMode = parsed;
       }
     }
@@ -950,6 +950,14 @@ class VaultEngineCore {
     _p2pSeed = Uint8List.fromList(p2pSeed);
     _discoveredAddrsByPeer.clear();
     _connectedPeers.clear();
+    if (_transportFactory == null &&
+        !_transportRegistry.isAvailable(_transportMode)) {
+      _transport = null;
+      _transportStatus = AppTransportStatus.failed;
+      _transportError =
+          '${_transportMode.name.toUpperCase()} transport is not supported on this platform. Switch to an available transport in Settings.';
+      return;
+    }
     final transport = _transportFactory != null
         ? _transportFactory(_p2pSeed!)
         : _transportRegistry.create(_transportMode, _p2pSeed!);

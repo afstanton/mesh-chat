@@ -80,10 +80,11 @@ class AppTransportRegistry {
   }
 
   /// Creates a registry pre-populated with Stage 1 (`lan`), Stage 2 (`iroh`),
-  /// and Stage 3 (`tor`).
+  /// and (unless disabled or running on iOS) Stage 3 (`tor`).
   factory AppTransportRegistry.defaults({
     List<String> irohRelayUrls = const [],
     String? dataDir,
+    bool? includeTor,
   }) {
     final effectiveRelays = irohRelayUrls.isNotEmpty
         ? irohRelayUrls
@@ -108,24 +109,27 @@ class AppTransportRegistry {
         customRelayUrls: effectiveRelays,
       ),
     );
-    registry.register(AppTransportMode.tor, (seed) {
-      final baseDir = registry._dataDir;
-      if (baseDir == null || baseDir.isEmpty) {
-        throw StateError(
-          'Tor transport requires a persistent vault data directory (call setDataDir first)',
-        );
-      }
-      final torSeed = TorP2pTransport.deriveTorSeed(seed);
-      try {
-        return TorAppP2pTransport(
-          seed: torSeed,
-          stateDir: p.join(baseDir, 'tor_state'),
-          cacheDir: p.join(baseDir, 'tor_cache'),
-        );
-      } finally {
-        torSeed.fillRange(0, torSeed.length, 0);
-      }
-    });
+    final enableTor = includeTor ?? !Platform.isIOS;
+    if (enableTor) {
+      registry.register(AppTransportMode.tor, (seed) {
+        final baseDir = registry._dataDir;
+        if (baseDir == null || baseDir.isEmpty) {
+          throw StateError(
+            'Tor transport requires a persistent vault data directory (call setDataDir first)',
+          );
+        }
+        final torSeed = TorP2pTransport.deriveTorSeed(seed);
+        try {
+          return TorAppP2pTransport(
+            seed: torSeed,
+            stateDir: p.join(baseDir, 'tor_state'),
+            cacheDir: p.join(baseDir, 'tor_cache'),
+          );
+        } finally {
+          torSeed.fillRange(0, torSeed.length, 0);
+        }
+      });
+    }
     return registry;
   }
 

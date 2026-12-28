@@ -3358,7 +3358,7 @@ impl ChatGroupHandle {
                     .group
                     .members()
                     .find(|m| m.index == *idx)
-                    .map(|m| m.signature_key.as_slice().to_vec()),
+                    .map(|m| m.signature_key.to_vec()),
                 _ => None,
             };
 

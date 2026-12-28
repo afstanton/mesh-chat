@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mesh_chat_app/features/contacts/contacts_screen.dart';
+import 'package:mesh_chat_app/features/settings/settings_screen.dart';
 import 'package:mesh_chat_app/services/app_controller.dart';
 import 'package:mesh_chat_app/services/keystore_service.dart';
 import 'package:mesh_chat_app/services/p2p_transport.dart';
@@ -673,4 +674,193 @@ void main() {
       await carol.dispose();
     }
   });
+
+  test('Persisted Tor vault opens offline with failed status when Tor is excluded (iOS gating)', () async {
+    final hub = InMemoryP2pHub();
+    final dbPath = '${tempDir.path}/ios_tor_gate.redb';
+    final anchorPath = '$dbPath.anchor';
+    final masterKey = _fill32(0x71);
+    final personaSeed = _fill32(0x72);
+    final p2pSeed = _fill32(0x73);
+
+    // Step 1: Create vault in Tor mode on a desktop/Android-like registry.
+    final desktopRegistry = AppTransportRegistry()
+      ..register(
+        AppTransportMode.lan,
+        (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loop://lan-gate',
+          mode: AppTransportMode.lan,
+        ),
+      )
+      ..register(
+        AppTransportMode.tor,
+        (seed) => LoopbackAppP2pTransport(
+          hub: hub,
+          peerId: TorP2pTransport.deriveTorSeed(seed),
+          localAddr: 'loop://tor-gate',
+          mode: AppTransportMode.tor,
+        ),
+      );
+    final desktopEngine = VaultEngine.inProcess(
+      transportRegistry: desktopRegistry,
+      initialTransportMode: AppTransportMode.tor,
+    );
+    try {
+      await desktopEngine.openOrCreate(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: masterKey,
+        personaSeed: personaSeed,
+        p2pSeed: p2pSeed,
+        displayName: 'Alice',
+      );
+      final group = await desktopEngine.createLocalGroup(
+        title: 'Local Note',
+        isOneToOne: false,
+      );
+      await desktopEngine.sendMessage(
+        groupIdHex: group.groupIdHex,
+        text: 'readable offline on iOS',
+      );
+    } finally {
+      await desktopEngine.dispose();
+    }
+
+    // Step 2: Reopen on an iOS-like registry (includeTor: false; LAN only).
+    final iosRegistry = AppTransportRegistry.defaults(
+      dataDir: tempDir.path,
+      includeTor: false,
+    );
+    expect(iosRegistry.availableModes, isNot(contains(AppTransportMode.tor)));
+
+    // Override LAN with loopback so switching to LAN does not bind real sockets.
+    iosRegistry.register(
+      AppTransportMode.lan,
+      (seed) => LoopbackAppP2pTransport(
+        hub: hub,
+        peerId: seed,
+        localAddr: 'loop://lan-ios-recovered',
+        mode: AppTransportMode.lan,
+      ),
+    );
+
+    final iosEngine = VaultEngine.inProcess(transportRegistry: iosRegistry);
+    try {
+      final info = await iosEngine.openExisting(
+        dbPath: dbPath,
+        anchorPath: anchorPath,
+        masterKey: masterKey,
+        p2pSeed: p2pSeed,
+      );
+      // Vault opens cleanly offline; Tor is marked failed and no LAN starts.
+      expect(info.transportMode, AppTransportMode.tor);
+      expect(info.transportStatus, AppTransportStatus.failed);
+      expect(info.transportError, contains('not supported'));
+      final groups = await iosEngine.listGroups();
+      expect(groups, hasLength(1));
+      final msgs = await iosEngine.loadMessages(groups.single.groupIdHex);
+      expect(msgs.single.text, 'readable offline on iOS');
+
+      // Switching to Tor throws UnsupportedError; switching to LAN recovers.
+      await expectLater(
+        iosEngine.switchTransportMode(AppTransportMode.tor),
+        throwsA(isA<UnsupportedError>()),
+      );
+      final recovered = await iosEngine.switchTransportMode(
+        AppTransportMode.lan,
+      );
+      expect(recovered.transportMode, AppTransportMode.lan);
+      expect(recovered.transportStatus, AppTransportStatus.ready);
+    } finally {
+      await iosEngine.dispose();
+    }
+  });
+
+  testWidgets(
+    'SettingsScreen hides Retry Tor and shows unsupported reason when Tor is unavailable',
+    (tester) async {
+      final hub = InMemoryP2pHub();
+      final supportDir = Directory('${tempDir.path}/settings_ios_gate')
+        ..createSync(recursive: true);
+      final keystore = InMemoryKeystoreService();
+
+      // Step 1: Initialize an identity in Tor mode and persist it.
+      final desktopRegistry = AppTransportRegistry()
+        ..register(
+          AppTransportMode.lan,
+          (seed) => LoopbackAppP2pTransport(
+            hub: hub,
+            peerId: seed,
+            localAddr: 'loop://lan-settings',
+            mode: AppTransportMode.lan,
+          ),
+        )
+        ..register(
+          AppTransportMode.tor,
+          (seed) => LoopbackAppP2pTransport(
+            hub: hub,
+            peerId: TorP2pTransport.deriveTorSeed(seed),
+            localAddr: 'loop://tor-settings',
+            mode: AppTransportMode.tor,
+          ),
+        );
+      await tester.runAsync(() async {
+        final desktopCtrl = AppController(
+          keystore: keystore,
+          supportDirProvider: () async => supportDir,
+          engineFactory: () async => VaultEngine.inProcess(
+            transportRegistry: desktopRegistry,
+            initialTransportMode: AppTransportMode.tor,
+          ),
+        );
+        await desktopCtrl.initialize();
+        await desktopCtrl.createIdentity(displayName: 'Alice');
+        desktopCtrl.dispose();
+      });
+
+      // Step 2: Reopen in AppController with an iOS-like registry (no Tor).
+      final iosRegistry =
+          AppTransportRegistry.defaults(
+            dataDir: supportDir.path,
+            includeTor: false,
+          )..register(
+            AppTransportMode.lan,
+            (seed) => LoopbackAppP2pTransport(
+              hub: hub,
+              peerId: seed,
+              localAddr: 'loop://lan-settings-ios',
+              mode: AppTransportMode.lan,
+            ),
+          );
+      final iosCtrl = AppController(
+        keystore: keystore,
+        supportDirProvider: () async => supportDir,
+        availableTransportModes: iosRegistry.availableModes,
+        engineFactory: () async =>
+            VaultEngine.inProcess(transportRegistry: iosRegistry),
+      );
+      addTearDown(iosCtrl.dispose);
+
+      await tester.runAsync(() => iosCtrl.initialize());
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: SettingsScreen(controller: iosCtrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('not supported on this platform'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry Tor'), findsNothing);
+      final lanChip = tester.widget<ChoiceChip>(
+        find.widgetWithText(ChoiceChip, 'LAN (mDNS)'),
+      );
+      expect(lanChip.onSelected, isNotNull);
+    },
+  );
 }
