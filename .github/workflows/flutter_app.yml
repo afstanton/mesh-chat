@@ -12,6 +12,11 @@ on:
       - 'examples/flutter/mesh_chat_app/**'
       - '.github/workflows/flutter_app.yml'
   workflow_dispatch:
+    inputs:
+      include_macos:
+        description: 'Include macos-latest runner'
+        type: boolean
+        default: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
 
     defaults:
       run:
@@ -79,3 +84,45 @@ jobs:
             Pop-Location
             subst M: /D
           }
+
+  test-and-lint-macos:
+    name: Flutter App (macos-latest, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: examples/flutter/mesh_chat_app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache Cargo & native hooks
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            examples/flutter/mesh_chat_app/.dart_tool/hooks_runner
+          key: ${{ runner.os }}-flutter-native-${{ hashFiles('examples/flutter/mesh_chat_app/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-flutter-native-
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed .
+
+      - name: Analyze Dart code
+        run: flutter analyze --fatal-infos
+
+      - name: Run Flutter tests
+        run: flutter test

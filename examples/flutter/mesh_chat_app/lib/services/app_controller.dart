@@ -1083,6 +1083,10 @@ class AppController extends ChangeNotifier {
     await initialize();
   }
 
+  /// Note: [ChangeNotifier.dispose] is synchronous and initiates engine
+  /// teardown asynchronously; callers that immediately reopen the same vault
+  /// must `await engine.dispose()` (safe even after `dispose()` has started
+  /// teardown).
   @override
   void dispose() {
     for (final t in _typingTimers.values) {
@@ -1091,7 +1095,7 @@ class AppController extends ChangeNotifier {
     _typingTimers.clear();
     sensitiveClipboard.dispose();
     unawaited(_eventSub?.cancel());
-    unawaited(_engine?.dispose());
+    unawaited(_engine?.dispose().catchError((_) {}));
     super.dispose();
   }
 }

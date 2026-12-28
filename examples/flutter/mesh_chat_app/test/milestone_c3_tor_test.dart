@@ -821,8 +821,8 @@ void main() {
         );
         await desktopCtrl.initialize();
         await desktopCtrl.createIdentity(displayName: 'Alice');
-        desktopCtrl.dispose();
         await desktopEngine.dispose();
+        desktopCtrl.dispose();
       });
 
       // Step 2: Reopen in AppController with an iOS-like registry (no Tor).
@@ -868,4 +868,58 @@ void main() {
       expect(lanChip.onSelected, isNotNull);
     },
   );
+
+  test(
+    'Overlapping VaultEngine.dispose calls share the same completion future',
+    () async {
+      final hub = InMemoryP2pHub();
+      final disposeBlocker = Completer<void>();
+      final engine = VaultEngine.inProcess(
+        transportFactory: (seed) => _SlowDisposeTransport(
+          hub: hub,
+          peerId: seed,
+          localAddr: 'loop://slow-dispose',
+          disposeBlocker: disposeBlocker,
+        ),
+      );
+      await engine.openOrCreate(
+        dbPath: '${tempDir.path}/overlap_dispose.redb',
+        anchorPath: '${tempDir.path}/overlap_dispose.redb.anchor',
+        masterKey: _fill32(0x81),
+        personaSeed: _fill32(0x82),
+        p2pSeed: _fill32(0x83),
+        displayName: 'Alice',
+      );
+
+      var firstDone = false;
+      var secondDone = false;
+      final f1 = engine.dispose().then((_) => firstDone = true);
+      final f2 = engine.dispose().then((_) => secondDone = true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(firstDone, isFalse);
+      expect(secondDone, isFalse);
+
+      disposeBlocker.complete();
+      await Future.wait([f1, f2]);
+      expect(firstDone, isTrue);
+      expect(secondDone, isTrue);
+    },
+  );
+}
+
+class _SlowDisposeTransport extends LoopbackAppP2pTransport {
+  _SlowDisposeTransport({
+    required super.hub,
+    required super.peerId,
+    required super.localAddr,
+    required this.disposeBlocker,
+  }) : super(mode: AppTransportMode.lan);
+
+  final Completer<void> disposeBlocker;
+
+  @override
+  Future<void> dispose() async {
+    await disposeBlocker.future;
+    await super.dispose();
+  }
 }

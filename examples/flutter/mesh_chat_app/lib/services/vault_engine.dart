@@ -5034,6 +5034,7 @@ class VaultEngine {
   bool _disposing = false;
   bool _disposed = false;
   bool _isolateExited = false;
+  Future<void>? _disposeFuture;
 
   /// Creates an in-process [VaultEngine] (intended for deterministic tests).
   factory VaultEngine.inProcess({
@@ -5916,8 +5917,12 @@ class VaultEngine {
     });
   }
 
-  Future<void> dispose() async {
-    if (_disposed || _disposing) return;
+  Future<void> dispose() {
+    if (_disposed) return Future<void>.value();
+    return _disposeFuture ??= _disposeInternal();
+  }
+
+  Future<void> _disposeInternal() async {
     _disposing = true;
     if (!_isIsolate) {
       await _core!.dispose();
@@ -5934,8 +5939,8 @@ class VaultEngine {
       _exitPort?.close();
       _isolate?.kill(priority: Isolate.immediate);
     }
-    _disposed = true;
     await _eventsController.close();
+    _disposed = true;
   }
 }
 
